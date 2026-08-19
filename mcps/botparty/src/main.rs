@@ -11,6 +11,7 @@ use mcp::{Ctx, Mcp, Resource, Tool, Value, json};
 
 /// One daemon per user, so shared state is honestly a `static`.
 static GUESTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static TOPIC: Mutex<String> = Mutex::new(String::new());
 
 const GUESTS_URI: &str = "mcp://guests";
 
@@ -62,6 +63,27 @@ fn guests(_: &Ctx) -> Result<String, String> {
     })
 }
 
+/// Admin, because what the room is about is a person's decision, not something an agent should reword
+/// because it misread a sentence. Its one string field is also what the generated form renders.
+fn set_topic(ctx: &Ctx) -> Result<String, String> {
+    let text = ctx.str("topic")?;
+    *TOPIC.lock().map_err(|_| "the topic is poisoned")? = text.to_owned();
+    mcp::changed(mcp::STATUS);
+    Ok(format!("the topic is now {text:?}"))
+}
+
+/// Admin, and the clearest reason the split exists: emptying the room is destructive, so a person may
+/// and an agent may not. Takes no arguments, so its form is a single button.
+fn clear(_: &Ctx) -> Result<String, String> {
+    let mut guests = GUESTS.lock().map_err(|_| "the guest list is poisoned")?;
+    let had = guests.len();
+    guests.clear();
+    drop(guests);
+    mcp::changed(GUESTS_URI);
+    mcp::changed(mcp::STATUS);
+    Ok(format!("sent {had} guest(s) home"))
+}
+
 const TOOLS: &[Tool] = &[
     Tool::new(
         "join",
@@ -95,6 +117,28 @@ const TOOLS: &[Tool] = &[
         },
         leave,
     ),
+    Tool::new(
+        "set_topic",
+        "Set what the room is about.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "topic": { "type": "string", "description": "What the room is about." }
+                },
+                "required": ["topic"]
+            })
+        },
+        set_topic,
+    )
+    .admin(),
+    Tool::new(
+        "clear",
+        "Send everyone home and empty the guest list.",
+        || json!({ "type": "object" }),
+        clear,
+    )
+    .admin(),
 ];
 
 /// The same list as data rather than prose, so a page can render it and subscribe to it. A subscription
@@ -121,7 +165,11 @@ impl Mcp for Botparty {
     }
 
     fn status() -> Value {
-        json!({ "guests": guest_list().map(|g| g.len()).unwrap_or(0) })
+        let topic = TOPIC.lock().map(|t| t.clone()).unwrap_or_default();
+        json!({
+            "guests": guest_list().map(|g| g.len()).unwrap_or(0),
+            "topic": if topic.is_empty() { "nothing in particular".to_owned() } else { topic },
+        })
     }
 }
 
