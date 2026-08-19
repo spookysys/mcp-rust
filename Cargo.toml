@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["mcp_shim", "mcps/*"]
+members = ["mcp_shim", "mcps/*", "xtask"]
+# xtask is a build task, not something that ships: `cargo build` should not build it.
+default-members = ["mcp_shim", "mcps/*"]
 
 [workspace.package]
 version = "0.1.0"

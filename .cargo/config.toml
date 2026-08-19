@@ -1,0 +1,3 @@
+# `cargo xtask …` — the Rust convention for build tasks, in place of a Makefile. See xtask/src/main.rs.
+[alias]
+xtask = "run --quiet --package xtask --"

@@ -16,29 +16,31 @@ cargo build --release          # binaries land in target/release/
 cargo test
 ```
 
-## Install one backend
+## Install
 
 ```sh
-install -d ~/.local/libexec/mcp
-install -m755 target/release/{mcp_shim,botparty} ~/.local/libexec/mcp/
-install -m644 mcps/botparty/deploy/*.socket mcps/botparty/deploy/*.service ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now mcp-botparty.socket mcp-botparty-admin.socket
+cargo xtask install              # every backend
+cargo xtask install botparty     # or just one
+cargo xtask status               # what is installed, enabled and running
+cargo xtask uninstall botparty   # reverse it
 ```
 
-**Nothing here goes on `PATH`.** Every caller uses an absolute path already: systemd's `ExecStart` never
-consults `PATH`, and an agent registration names `mcp_shim` in full — an agent launched from a desktop
-session may have almost no `PATH`, so a bare name there is a gamble. Putting a daemon on `PATH` would
-also mean a stray tab-complete could start a second one, fighting over the same sockets.
+That is the whole instruction — nobody should have to remember where things go, and the answers are not
+obvious. For the record, what it does:
 
-`mcp_shim` is no exception, tempting as it is: the only person who ever *types* it is someone developing
-this, and that is a personal convenience rather than a property of the software — make a symlink or an
-alias if you want one. If it ever grows a diagnostic a user would genuinely run when something is
-broken, that is the moment to reconsider, and not before.
+| what | where | why |
+|---|---|---|
+| `mcp_shim`, the daemons | `~/.local/libexec/mcp/` | nothing here is meant to be typed, and a daemon on `PATH` is one tab-complete away from starting a second copy of itself |
+| units | `~/.config/systemd/user/` | two sockets and one service per backend |
+| Cockpit pages | `$XDG_DATA_HOME/cockpit/<backend>/` | built with `bun`, skipped if it is not installed |
 
-The **sockets** are enabled, not the service: the first connection starts the daemon, and it may exit
-when idle without anything being lost. A backend that must keep running to receive (Signal) also enables
-its service.
+It **enables the sockets, not the service**: the first connection starts the daemon, and it may exit when
+idle without anything being lost. A backend that must keep running to receive (Signal) adds
+`WantedBy=default.target` to its service. Then it prints the exact `claude mcp add` lines.
+
+Two details it gets right that are easy to get wrong by hand. Binaries are replaced by **rename**, since
+writing over a running one fails with `ETXTBSY`. And anything already running is **restarted** onto what
+was just installed, so what runs is what you built.
 
 Each backend listens on two paths, and which one a connection arrives at decides what it may do:
 
@@ -97,16 +99,14 @@ computed, the asking connection had already gone. Hold the connection open to se
 
 ## Uninstall
 
-Name every file. **Do not use a wildcard in `~/.config/systemd/user/`** — other MCP daemons on the same
-machine share the `mcp-` prefix there, often as symlinks, and a wildcard makes systemd forget all of them.
-
 ```sh
-systemctl --user disable --now mcp-botparty.socket mcp-botparty-admin.socket
-rm ~/.config/systemd/user/mcp-botparty.socket \
-   ~/.config/systemd/user/mcp-botparty-admin.socket \
-   ~/.config/systemd/user/mcp-botparty.service
-rm ~/.local/libexec/mcp/botparty ~/.local/libexec/mcp/mcp_shim
-systemctl --user daemon-reload
+cargo xtask uninstall            # or name one backend
 ```
+
+It disables the sockets, removes each file **by name**, drops the Cockpit page, and keeps `mcp_shim` as
+long as any backend still needs it. Never by wildcard: other MCP daemons on this machine share the
+`mcp-` prefix in `~/.config/systemd/user/`, several as symlinks into another repo, so
+`rm ~/.config/systemd/user/mcp-*` would make systemd forget eleven live units. `xtask` derives its file
+names from the backends in *this* workspace, so it cannot reach them even if asked to.
 
 Conventions, and the reasoning behind them: [AGENTS.md](AGENTS.md).
