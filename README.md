@@ -79,4 +79,18 @@ echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"guests","a
 For an interactive session, `socat - UNIX-CONNECT:$XDG_RUNTIME_DIR/mcp-botparty.sock` (Fedora:
 `dnf install socat`) and paste lines.
 
+## Uninstall
+
+Name every file. **Do not use a wildcard in `~/.config/systemd/user/`** — other MCP daemons on the same
+machine share the `mcp-` prefix there, often as symlinks, and a wildcard makes systemd forget all of them.
+
+```sh
+systemctl --user disable --now mcp-botparty.socket mcp-botparty-admin.socket
+rm ~/.config/systemd/user/mcp-botparty.socket \
+   ~/.config/systemd/user/mcp-botparty-admin.socket \
+   ~/.config/systemd/user/mcp-botparty.service
+rm ~/.local/bin/botparty
+systemctl --user daemon-reload
+```
+
 Conventions, and the reasoning behind them: [AGENTS.md](AGENTS.md).

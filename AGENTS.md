@@ -55,6 +55,9 @@ Cockpit page ──────────────────────�
 - **The UI never reads a backend's SQLite.** The backend owns its schema and serves pages; two readers
   with private assumptions about WAL, `busy_timeout` and half-written rows is the bug family above.
 - **Large blobs go by path, not base64.** Same uid, same machine — that is what the boundary is for.
+- **Never use a wildcard against `~/.config/systemd/user/` or `~/.local/bin/`.** Other MCP daemons on
+  this machine share the `mcp-` prefix in both, several as symlinks into another repo, so
+  `rm ~/.config/systemd/user/mcp-*` makes systemd forget eleven live units. Name every file.
 - **A subscription means someone is watching.** Compute live figures only while a page is subscribed;
   no daemon runs a timer for a page nobody has open.
 
