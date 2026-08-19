@@ -58,6 +58,22 @@ Cockpit page ──────────────────────�
 - **A subscription means someone is watching.** Compute live figures only while a page is subscribed;
   no daemon runs a timer for a page nobody has open.
 
+## Measured, so nobody has to argue from intuition
+
+Release build, this machine, 2026-08-19. The perf test in `mcps/botparty/tests/daemon.rs` re-measures the
+round trip and fails if it regresses past a millisecond.
+
+| | |
+|---|---|
+| `tools/call` round trip, through the whole path | **47 µs** |
+| daemon, idle, two doors open | **2.6 MB** RSS |
+| `mcp_shim`, per agent session | **2.2 MB** RSS |
+| binaries | 0.55 MB a backend, 0.36 MB the shim |
+| for comparison, the sibling repo's daemons | 146 MB and 34 MB (Node), 8–29 MB (Python) |
+
+The point of the first row is that transport cost is four orders of magnitude below the 10–100 ms of real
+work in a tool call, which is why threads-not-async and NDJSON-not-HTTP were never performance decisions.
+
 ## Dependencies
 
 `mcp_shim`: **none**. `mcps/libs` and every backend: **`serde_json`**, and nothing else. No derive, so

@@ -1,0 +1,12 @@
+[Unit]
+Description=botparty MCP — the everyday socket
+
+[Socket]
+ListenStream=%t/mcp-botparty.sock
+# The daemon reads LISTEN_FDNAMES to tell its two doors apart: the order systemd passes
+# them in is not ours to assume.
+FileDescriptorName=everyday
+Service=mcp-botparty.service
+
+[Install]
+WantedBy=sockets.target

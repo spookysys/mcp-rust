@@ -1,0 +1,10 @@
+[package]
+name = "liebefechten"
+description = "Chat networks, mail and captions. A skeleton for now."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+mcp = { workspace = true }

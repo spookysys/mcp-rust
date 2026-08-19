@@ -1,0 +1,12 @@
+[Unit]
+Description=botparty MCP — the admin socket (the everyday tools plus the admin ones)
+
+[Socket]
+ListenStream=%t/mcp-botparty-admin.sock
+FileDescriptorName=admin
+Service=mcp-botparty.service
+# A separate path exists so the two surfaces can be given separate permissions.
+SocketMode=0600
+
+[Install]
+WantedBy=sockets.target

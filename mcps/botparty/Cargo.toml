@@ -1,0 +1,10 @@
+[package]
+name = "botparty"
+description = "A room for live agent sessions: who is here, transcripts, and messages between them."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+mcp = { workspace = true }

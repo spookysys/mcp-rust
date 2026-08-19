@@ -1,0 +1,18 @@
+[Unit]
+Description=botparty MCP daemon
+Documentation=file://%h/.local/src/mcp-rust/AGENTS.md
+# Both doors, so whichever socket wakes the daemon it receives them both.
+Requires=mcp-botparty.socket mcp-botparty-admin.socket
+
+[Service]
+ExecStart=%h/.local/bin/botparty
+EnvironmentFile=-%h/.config/mcp-botparty/env
+# Exit 2 is a usage or configuration error: retrying cannot fix it, and a restart loop
+# only hides it.
+RestartPreventExitStatus=2
+Restart=on-failure
+RestartSec=2
+
+# There is no [Install]: the sockets are enabled, not this. The first connection starts
+# it, and it may exit when idle without anything being lost. A backend that must keep
+# running to receive (Signal) adds WantedBy=default.target here.
