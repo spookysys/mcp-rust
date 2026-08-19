@@ -1,8 +1,7 @@
-// One source tree, one build, one Cockpit package per backend.
-//
-// Only the *output* is split, so shared code in libs/ stays an ordinary import and one typecheck covers
-// everything. Packages go to $XDG_DATA_HOME/cockpit, which Cockpit deliberately does not cache — so a
-// rebuild is visible on the next page load, with no restart and no root.
+// One source tree, one typecheck, one build; the split into per-backend Cockpit packages happens only
+// in the output. Because libs/ is bundled rather than pre-split, its code stays a plain import and a
+// single typecheck covers every backend. Packages land in $XDG_DATA_HOME/cockpit, a directory Cockpit
+// deliberately does not cache, so a rebuild is visible on the next page load — no restart, no root.
 
 import { mkdir, readdir, copyFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -11,7 +10,7 @@ const home = process.env.HOME!;
 const outRoot = join(process.env.XDG_DATA_HOME ?? join(home, ".local/share"), "cockpit");
 const here = dirname(Bun.fileURLToPath(import.meta.url));
 
-// Every directory with a manifest.json is a package.
+// A package is simply any directory here that carries a manifest.json.
 const backends: string[] = [];
 for (const entry of await readdir(here, { withFileTypes: true })) {
     if (!entry.isDirectory() || entry.name === "libs" || entry.name === "node_modules") continue;
@@ -26,8 +25,8 @@ for (const backend of backends) {
         entrypoints: [join(here, backend, "main.ts")],
         outdir: out,
         target: "browser",
-        // Readable output: these pages are small, and a stack trace that names a real line is worth
-        // more here than a few saved kilobytes.
+        // Deliberately readable: the pages are too small for size to matter, and a stack trace that
+        // identifies the exact line beats a few saved kilobytes.
         minify: false,
     });
     if (!built.success) {

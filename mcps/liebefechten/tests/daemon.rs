@@ -1,5 +1,5 @@
-//! Drives the real binary over a real socket. What is asserted here is the spine's promises, not this
-//! backend's placeholder tools — when the real tools arrive, these should still hold.
+//! Exercises the real binary over the real socket. The assertions are about the spine's promises, not
+//! about these placeholder tools, so they must keep passing once the real tools land.
 
 use std::thread;
 use std::time::{Duration, Instant};
@@ -52,12 +52,12 @@ fn an_admin_tool_is_invisible_on_the_everyday_socket_and_usable_on_the_admin_one
             .contains("yo")
     );
 
-    // ...and the change is visible on the everyday socket, because two doors are still one daemon
-    // holding one state. Two processes is exactly what this design exists to avoid.
+    // ...and the everyday door sees it too: two sockets, one daemon, one shared state. A second
+    // process would be precisely the failure this design exists to prevent.
     assert_eq!(agent.text("greet", json!({ "who": "you" })), "yo you");
 
-    // The admin door is a superset, not a separate world: everyday tools work there too, so a setup
-    // session can check its own work.
+    // The admin socket is a superset, not a parallel universe: everyday tools work there too, so an
+    // admin session can verify its own setup.
     assert_eq!(admin.text("greet", json!({ "who": "me" })), "yo me");
 }
 
@@ -67,8 +67,8 @@ fn a_slow_call_does_not_block_the_connection_it_arrived_on() {
     let mut probe = d.connect();
     probe.initialize();
 
-    // The slow call gets its own connection, so the measurement below is of a genuinely separate
-    // session rather than of two requests sharing one reader.
+    // The slow request gets a dedicated connection, so the timing that follows measures a truly
+    // independent session rather than two requests queued on one reader.
     let mut worker = d.connect();
     worker.initialize();
     let running = thread::spawn(move || worker.text("slow", json!({ "seconds": 3 })));
@@ -91,7 +91,8 @@ fn two_calls_on_one_connection_come_back_in_whatever_order_they_finish() {
     let mut c = d.connect();
     c.initialize();
 
-    // Both in flight at once, the slow one first: ids, not order, are what match reply to request.
+    // Both requests are live at once, the slow one sent first — replies are matched by id, never
+    // assumed to arrive in send order.
     c.send(
         &json!({ "jsonrpc": "2.0", "id": 100, "method": "tools/call",
                     "params": { "name": "slow", "arguments": { "seconds": 2 } } }),
@@ -139,7 +140,7 @@ fn a_second_daemon_refuses_rather_than_stealing_the_socket() {
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(said.contains("already being served"), "{said}");
 
-    // The first is still the one serving.
+    // The original daemon is untouched and still answering.
     let mut c = d.connect();
     c.initialize();
     assert_eq!(c.text("greet", json!({})), "hello world");

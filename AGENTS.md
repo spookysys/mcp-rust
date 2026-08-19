@@ -1,37 +1,41 @@
 # Rules for agents working in this repo
 
-Local MCP servers: a Rust daemon per user, reached by any agent through one tiny shim, with a web
-surface for configuration and for looking at data.
+Local MCP servers as small Rust daemons: one daemon per user, reached by any agent through one tiny
+shim, with a web surface for configuring it and for looking at its data.
 
-**The principle is elegant simplicity** — beautiful genius that looks dumb or simple. Anyone can hold a
-huge pile of bloat that does something but is too complex to extend. When a change makes something
-shorter *and* the reasoning behind it easier to state, that is the change.
+**The principle is elegant simplicity** — work that looks so plain it could almost be dumb, but is
+plain on purpose. Anyone can pile up something that works yet is too tangled to extend. The change
+worth making is one that makes the code shorter *and* the reasoning behind it easier to state.
 
 ## Shape
 
 ```
-agent ──stdio──▶ mcp_shim [--admin] <name> ──▶ $XDG_RUNTIME_DIR/mcp-<name>.sock ──▶ the daemon
-Cockpit page ──────────────────────────────▶ the same socket, directly (no shim)
+agent ──stdio──▶ mcp_shim <name> ──▶ $XDG_RUNTIME_DIR/mcp-<name>.sock ──▶ the daemon
+Cockpit page ──────────────────────▶ the same socket, directly (no shim)
 ```
 
-- **One daemon per user**, never per session and never per system. A `systemd --user` service, started
-  by socket activation. Per-session is wrong because Signal allows one linked device and an IMAP sync
-  would run N times; per-system is wrong because the data is one person's.
+- **One daemon per user**, never per session and never per system. It is a `systemd --user` service
+  started by socket activation. Per-session is wrong for concrete reasons: Signal allows a single
+  linked device, and an IMAP sync would run once per session instead of once per account. Per-system
+  is wrong because the data belongs to one person.
 - **Newline-delimited JSON-RPC over a Unix socket.** No Rust code in this repo speaks HTTP.
 - **`mcp_shim` exists only because no MCP client can dial a socket.** It parses nothing and never
   modifies a byte of the agent's stream. Anything we write ourselves connects to the socket directly.
-- **The connection is the session.** Nothing to mint, and attached-session count is open connections.
-- **`$XDG_RUNTIME_DIR` is `0700`**, so the socket is per-user by kernel enforcement: no token, no
-  network reach, nothing to DNS-rebind.
+- **The connection is the session.** There is nothing to mint, and the attached-session count is
+  exactly the number of open connections.
+- **`$XDG_RUNTIME_DIR` is `0700`**, so the socket is per-user enforced by the kernel: no token, no
+  network route in, nothing to DNS-rebind.
 
 ## Rules
 
-- **A backend defines a `Tool` literal and a function.** If it ever needs more than that, the lib
-  (`mcps/libs`, packaged `mcp`) is wrong and the lib gets fixed. A backend never writes the handshake,
-  never writes `tools/list`, and never asks at runtime whether it is in admin mode.
-- **Admin is a mode, not a boundary.** `Tool::new(…).admin()` hides a tool from agent connections and
-  the lib refuses it there. An agent registered with `--admin` seeing it is a *feature*. Everything in
-  the uid is the same user, so never design as though the mode contains anything.
+- **A backend defines a `Tool` literal and a function.** If it ever genuinely needs more than that,
+  the bug is in the lib (`mcps/libs`, packaged `mcp`) and the lib gets fixed — the backend does not.
+  A backend never writes the handshake, never writes `tools/list`, and never asks at runtime whether
+  it is on the admin surface.
+- **Admin is a mode, not a boundary.** `Tool::new(…).admin()` removes a tool from agent connections
+  and the lib refuses to serve it there. An agent registered against the admin socket seeing that
+  tool is a *feature*. Everything in this uid is the same user, so never design as though the mode
+  contains anything.
 - **Secrets are write-only.** They go in, the daemon uses them, and no method ever returns one — so
   even full socket access cannot exfiltrate one. Storage is the keyring (`secret-tool`). **Never in
   the tree**, not even in `private/`. No passwords, phone numbers or API hashes in committed files.
@@ -44,33 +48,34 @@ Cockpit page ──────────────────────�
 - **Offline reads are never gated on the network.** With a local store, only sending and fetching-new
   may fail when the far end is down. Never `await` the network on a read path even to enrich: refresh
   behind the response. Test with the far end **hung**, not merely stopped.
-- **Liveness is proven by a protocol round trip**, never by "the process is running". The sibling repo
-  ran a proxy whose dead children left it `active` and green for hours.
+- **Liveness is proven by a protocol round trip**, never by "the process is running". The sibling
+  repo ran a proxy whose dead children left it `active` and green for hours.
 - **A truncated file passes an existence check.** Three separate daemons over there broke in one day
-  from exactly that. Validate content, require the fields that make state usable, and refuse to act on
-  a stub rather than acting on it badly.
+  from exactly that. Validate content, require the fields that make state usable, and refuse to act
+  on a stub rather than acting on it badly.
 - **Tests assert the requirement and drive the path production takes.** A test named after the
   implementation protects a bug as faithfully as it protects a feature; two such tests over there
   stayed green all day while the daemon they described could not start.
-- **The UI never reads a backend's SQLite.** The backend owns its schema and serves pages; two readers
-  with private assumptions about WAL, `busy_timeout` and half-written rows is the bug family above.
+- **The UI never reads a backend's SQLite.** The backend owns its schema and serves pages; two
+  readers with private assumptions about WAL, `busy_timeout` and half-written rows is the bug family
+  above.
 - **Large blobs go by path, not base64.** Same uid, same machine — that is what the boundary is for.
-- **Never use a wildcard against `~/.config/systemd/user/`.** Other MCP daemons on
-  this machine share the `mcp-` prefix in both, several as symlinks into another repo, so
-  `rm ~/.config/systemd/user/mcp-*` makes systemd forget eleven live units. Name every file.
+- **Never use a wildcard against `~/.config/systemd/user/`.** Other MCP daemons on this machine share
+  the `mcp-` prefix in both, several as symlinks into another repo, so `rm ~/.config/systemd/user/mcp-*`
+  makes systemd forget eleven live units. Name every file.
 - **A request outlives its connection.** If the caller disconnects while a tool is running, the tool
   still runs to completion and its reply is written to a channel nobody reads. Harmless for a cheap
   tool; for a mail sync it means work continues after the requester left. This is the second reason
   `notifications/cancelled` lands with the first long-running tool, not later. It also means a one-shot
-  client (`echo … | mcp_shim x`) can see `sessions: 0` in its own status read — the count is correct and
-  the connection really had gone.
+  client (`echo … | mcp_shim x`) can see `sessions: 0` in its own status read — the count is correct
+  and the connection really had gone.
 - **A subscription means someone is watching.** Compute live figures only while a page is subscribed;
   no daemon runs a timer for a page nobody has open.
 
 ## Measured, so nobody has to argue from intuition
 
-Release build, this machine, 2026-08-19. The perf test in `mcps/botparty/tests/daemon.rs` re-measures the
-round trip and fails if it regresses past a millisecond.
+Release build, this machine, 2026-08-19. The perf test in `mcps/botparty/tests/daemon.rs` re-measures
+the round trip and fails if it regresses past a millisecond.
 
 | | |
 |---|---|
@@ -80,8 +85,9 @@ round trip and fails if it regresses past a millisecond.
 | binaries | 0.55 MB a backend, 0.36 MB the shim |
 | for comparison, the sibling repo's daemons | 146 MB and 34 MB (Node), 8–29 MB (Python) |
 
-The point of the first row is that transport cost is four orders of magnitude below the 10–100 ms of real
-work in a tool call, which is why threads-not-async and NDJSON-not-HTTP were never performance decisions.
+The point of the first row is that transport cost is four orders of magnitude below the 10–100 ms of
+real work in a tool call, which is why threads-not-async and NDJSON-not-HTTP were never performance
+decisions.
 
 ## Dependencies
 

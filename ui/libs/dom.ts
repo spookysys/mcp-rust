@@ -1,5 +1,5 @@
-// Enough DOM helpers to write a page without a framework. When a view needs more than this — a message
-// browser with virtualised scrolling, say — that is the moment to bring one in, not before.
+// The minimum DOM surface that keeps a framework unnecessary. The moment to add one is when a view
+// genuinely needs more — a virtualised message browser, say — and it is crossed then, not in advance.
 
 type Attrs = Record<string, string | number | boolean | EventListener>;
 type Child = Node | string | null | undefined | false;
@@ -23,7 +23,7 @@ export function fill(into: HTMLElement, ...children: Child[]): void {
     into.replaceChildren(...children.filter((c): c is Node | string => Boolean(c)));
 }
 
-/** Where a page puts itself, and where it says what went wrong. */
+/** The page's home in the document, plus a hook that replaces its contents with the boot failure. */
 export function shell(title: string): { main: HTMLElement; fail: (e: unknown) => void } {
     document.title = title;
     const main = el("main");

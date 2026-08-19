@@ -1,9 +1,10 @@
-//! Scaffolding for driving a real daemon over a real socket.
+//! Test scaffolding that talks to a real daemon over a real socket.
 //!
-//! It lives in the spine rather than in each backend's tests because it is the same work every time,
-//! and because a spine whose job is to make backends cheap should make their *tests* cheap too. A test
-//! using this drives exactly the path production takes — a spawned binary, a socket, newline-delimited
-//! JSON-RPC — so it cannot pass while the real thing is broken.
+//! It belongs in the spine, not in each backend's tests, because "start the binary and speak to it" is
+//! the same chore for everyone — a spine built to make backends cheap should make their tests cheap too.
+//! Crucially these tests walk the genuine production path: a spawned binary, a real socket,
+//! newline-delimited JSON-RPC. A lie in that path cannot hide behind a faked layer, so a green test
+//! here means the real thing works.
 //!
 //! ```ignore
 //! let daemon = Daemon::start(env!("CARGO_BIN_EXE_botparty"), "botparty");
@@ -22,7 +23,7 @@ use std::{env, fs, thread};
 
 use serde_json::{Value, json};
 
-/// A backend running on a socket of its own, in a runtime directory of its own, killed on drop.
+/// A spawned backend with its own sockets and its own runtime dir; killing and cleanup happen on drop.
 pub struct Daemon {
     child: Child,
     dir: PathBuf,
@@ -31,10 +32,10 @@ pub struct Daemon {
 }
 
 impl Daemon {
-    /// Start `bin` with a private `XDG_RUNTIME_DIR` and wait until it accepts.
+    /// Launch `bin` inside its own `XDG_RUNTIME_DIR` and block until it is accepting connections.
     ///
-    /// A private directory rather than the real one, so a test can never talk to — or stand in the way
-    /// of — the daemon the developer is actually running.
+    /// The runtime dir is private on purpose: a test must never connect to, or obstruct, the daemon
+    /// the developer truly has running.
     pub fn start(bin: &str, name: &str) -> Daemon {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let dir = env::temp_dir().join(format!(
@@ -48,8 +49,9 @@ impl Daemon {
 
         let child = Command::new(bin)
             .env("XDG_RUNTIME_DIR", &dir)
-            // Nothing systemd passed us: the daemon must bind the path itself. Both paths have to work
-            // or the shim's error hints lie, so tests exercise this one and the units exercise the other.
+            // Strip every listener systemd might have passed: the daemon must bind its own sockets.
+            // Both construction paths have to work — the units use the handed-over one, these tests
+            // exercise the by-hand one — or `mcp_shim`'s error hints start lying.
             .env_remove("LISTEN_FDS")
             .env_remove("LISTEN_PID")
             .stdin(Stdio::null())
@@ -73,12 +75,12 @@ impl Daemon {
         }
     }
 
-    /// The everyday door.
+    /// Open a session on the everyday socket.
     pub fn connect(&self) -> Conn {
         Conn::to(&self.sock)
     }
 
-    /// The admin door: the same tools plus the admin ones.
+    /// Open a session on the `-admin` socket, where the admin tools are visible too.
     pub fn connect_admin(&self) -> Conn {
         Conn::to(&self.admin_sock)
     }
@@ -92,7 +94,7 @@ impl Drop for Daemon {
     }
 }
 
-/// One session on a daemon: the same thing an agent's shim or a page holds.
+/// A single session against a daemon: the same object an agent's `mcp_shim` or a page holds.
 pub struct Conn {
     stream: UnixStream,
     reader: BufReader<UnixStream>,
@@ -126,8 +128,8 @@ impl Conn {
         reply
     }
 
-    /// One request, and the reply that carries its id. Notifications arriving meanwhile are kept for
-    /// [`Conn::notifications`] rather than being mistaken for the answer.
+    /// Write one request, then block until the reply bearing its id arrives. Any notifications seen in
+    /// between are parked for [`Conn::notifications`], never confused with the answer.
     pub fn call(&mut self, method: &str, params: Value) -> Value {
         self.next_id += 1;
         let id = self.next_id;
@@ -141,12 +143,12 @@ impl Conn {
         }
     }
 
-    /// Shorthand for the call every test makes most.
+    /// Convenience for `tools/call`, the request tests use the most.
     pub fn tool(&mut self, name: &str, args: Value) -> Value {
         self.call("tools/call", json!({ "name": name, "arguments": args }))
     }
 
-    /// The text a tool answered with, whether it succeeded or not.
+    /// The tool reply's text payload, success or `isError` alike.
     pub fn text(&mut self, name: &str, args: Value) -> String {
         let reply = self.tool(name, args);
         reply["result"]["content"][0]["text"]
@@ -155,7 +157,7 @@ impl Conn {
             .to_owned()
     }
 
-    /// Read a resource and parse it. The shape a page works in.
+    /// Fetch a resource and return it parsed as JSON — the form a page consumes.
     pub fn resource(&mut self, uri: &str) -> Value {
         let reply = self.call("resources/read", json!({ "uri": uri }));
         let text = reply["result"]["contents"][0]["text"]
@@ -170,7 +172,7 @@ impl Conn {
         self.stream.write_all(&line).expect("write");
     }
 
-    /// The next message, whatever it is. Panics rather than hanging if the daemon has gone.
+    /// Block for whatever message arrives next. If the daemon is dead this panics instead of hanging.
     pub fn recv(&mut self) -> Value {
         let mut line = String::new();
         let read = self.reader.read_line(&mut line).expect("read");
@@ -178,13 +180,13 @@ impl Conn {
         serde_json::from_str(&line).unwrap_or_else(|e| panic!("not JSON: {line:?}: {e}"))
     }
 
-    /// Notifications seen so far, plus any waiting to be read.
+    /// Every notification collected on this connection, including any not yet read off the socket.
     pub fn notifications(&mut self) -> &[Value] {
         &self.pub_notifications
     }
 
-    /// Wait for a `notifications/resources/updated` naming `uri`, or panic. Proves a push arrived
-    /// rather than assuming it did.
+    /// Block — or after a bounded wait, panic — until a `notifications/resources/updated` for `uri`
+    /// turns up, already-seen ones included. This asserts a push existed; it does not assume one.
     pub fn expect_update(&mut self, uri: &str) {
         let names = |v: &Value| {
             v["method"] == "notifications/resources/updated" && v["params"]["uri"] == uri

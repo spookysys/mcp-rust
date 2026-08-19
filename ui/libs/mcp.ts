@@ -1,5 +1,5 @@
-// An MCP client, the same protocol the agents speak. There is no second API: whatever a page can do,
-// an agent could do too, which is why the two can never drift apart.
+// A thin MCP client speaking the identical protocol the agents speak. The page has no private API of
+// its own, so the two sides cannot drift out of sync.
 
 import type { Wire } from "./transport.ts";
 
@@ -49,7 +49,7 @@ export class Mcp {
         return (await this.request("tools/list", {})).tools ?? [];
     }
 
-    /** A tool's answer as text, and whether the tool considered it a failure. */
+    /** A tool answer: the text, and whether the tool itself counted the call a failure. */
     async call(name: string, args: Record<string, unknown>): Promise<{ text: string; failed: boolean }> {
         const result = await this.request("tools/call", { name, arguments: args });
         return {
@@ -58,15 +58,16 @@ export class Mcp {
         };
     }
 
-    /** A resource, parsed. Resources carry JSON here by convention. */
+    /** Fetch a resource and parse it; by convention every resource here is JSON. */
     async resource(uri: string): Promise<any> {
         const result = await this.request("resources/read", { uri });
         return JSON.parse(result.contents?.[0]?.text ?? "null");
     }
 
     /**
-     * Watch a resource. The daemon pushes when it changes, so nothing polls — and because a
-     * subscription is how it knows anyone is watching, it does no work for a page nobody has open.
+     * Subscribe to a resource and fire the callback with its initial value. The daemon pushes on
+     * change; nothing polls. The subscription is itself the daemon's sign that a page is looking, so
+     * with none, it does no work for a page nobody has open.
      */
     async watch(uri: string, onChange: () => void): Promise<void> {
         this.watching.set(uri, onChange);

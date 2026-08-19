@@ -1,9 +1,9 @@
-//! Nothing yet but a greeting — this is the skeleton the real thing grows into: the four chat networks,
-//! mail, and the caption backend behind one vocabulary rather than four.
+//! Today it greets; tomorrow it is four chat networks, mail, and a caption backend sitting behind one
+//! vocabulary instead of four. This file is the skeleton that whole thing grows out of.
 //!
-//! Its tools exist to prove one property of the spine each, so keep them until the real ones replace
-//! them: `slow` proves concurrency, `fail` proves that a failing tool reaches the model as text, and
-//! `set_greeting` proves the admin split.
+//! Each placeholder tool proves a single claim about the spine, so they stay until the real tools push
+//! them out: `slow` demonstrates concurrency, `fail` shows a failing tool reaching the model as text,
+//! and `set_greeting` proves the admin split.
 
 use std::sync::Mutex;
 use std::thread;
@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use mcp::{Ctx, Mcp, Tool, Value, json};
 
-/// One daemon per user, so shared state is honestly a `static`. `Mutex::new` is const, so this needs no
-/// initialiser, no `OnceLock` and no dependency.
+/// A per-user daemon makes a plain `static` honest state — and `Mutex::new` being `const` means it
+/// needs no lazy init, no `OnceLock`, and no dependency.
 static GREETING: Mutex<String> = Mutex::new(String::new());
 
 fn greeting() -> Result<String, String> {
@@ -29,8 +29,8 @@ fn greet(ctx: &Ctx) -> Result<String, String> {
     Ok(format!("{} {who}", greeting()?))
 }
 
-/// Sleeps, so that `tools/list` answering instantly while this runs *is* the proof that requests are
-/// handled concurrently and that replies may come back in any order.
+/// Blocks deliberately. If `tools/list` still answers while this sleeps, requests are concurrent and
+/// replies may finish in any order — exactly what this tool exists to show.
 fn slow(ctx: &Ctx) -> Result<String, String> {
     let seconds = ctx.i64("seconds")?.clamp(0, 60);
     thread::sleep(Duration::from_secs(seconds as u64));
@@ -39,13 +39,13 @@ fn slow(ctx: &Ctx) -> Result<String, String> {
     ))
 }
 
-/// Always fails, on purpose: the caller should see a readable result carrying `isError`, not a dead
-/// transport and not a JSON-RPC error.
+/// A guaranteed failure, on purpose: the caller must receive a readable `isError` result — never a
+/// dead connection, never a JSON-RPC fault.
 fn fail(_: &Ctx) -> Result<String, String> {
     Err("this tool always fails, deliberately — you are reading an isError result".to_owned())
 }
 
-/// Admin-only, so an agent registered the ordinary way cannot see it or call it, and a page can.
+/// Admin-only: an ordinarily-registered agent can neither list nor invoke it, while a page can.
 fn set_greeting(ctx: &Ctx) -> Result<String, String> {
     let text = ctx.str("text")?;
     *GREETING.lock().map_err(|_| "the greeting is poisoned")? = text.to_owned();

@@ -1,5 +1,5 @@
-// The status card. Every backend has one without asking for it, because the spine synthesises
-// `mcp://status` from its `status()` and adds what only the spine knows: name, version, sessions.
+// The free status card: the spine synthesises `mcp://status` from the backend's `status()` plus what
+// only the spine knows — name, version, sessions — so no backend has to ask for one.
 
 import { el, fill } from "./dom.ts";
 import type { Mcp } from "./mcp.ts";
@@ -29,7 +29,7 @@ export async function statusCard(mcp: Mcp): Promise<HTMLElement> {
             ),
         );
     };
-    // Watched, not polled: the daemon says when this changed.
+    // The daemon announces real changes; the card redraws on the push, never on a timer.
     await mcp.watch(STATUS, () => {
         draw().catch(() => {});
     });

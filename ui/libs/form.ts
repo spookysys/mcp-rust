@@ -1,5 +1,5 @@
-// A tool's JSON Schema already describes its inputs, so the form is generated rather than written.
-// Adding a configuration field to a backend means adding a property to a schema — no HTML.
+// The schema already describes every input, so forms are produced, never written by hand. A new
+// configuration field on a backend is a new schema property and nothing else — no HTML appears.
 
 import { el, fill } from "./dom.ts";
 import type { Mcp, Schema, Tool } from "./mcp.ts";
@@ -44,8 +44,8 @@ function input(name: string, schema: Schema, required: boolean): HTMLElement {
             ...schema.enum.map((value) => el("option", { value }, value)),
         );
     }
-    // "format": "password" is what keeps a secret out of the page's own display. It only ever goes in:
-    // no method ever hands one back.
+    // Masks secret fields so the page itself never displays a credential. That is the only direction
+    // of travel: values go in, and no method ever returns one.
     const type =
         schema.format === "password"
             ? "password"

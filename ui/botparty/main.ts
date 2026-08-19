@@ -1,5 +1,5 @@
-// The free page, plus the one thing a generated form cannot express: a live list. It updates because
-// the daemon pushes when the list changes — nothing here polls.
+// The free page plus the one thing a generated form cannot show: a list that stays live. Freshness
+// comes from the daemon pushing on change; nothing in this file polls.
 
 import { el, fill } from "../libs/dom.ts";
 import { page, type Page } from "../libs/page.ts";

@@ -1,14 +1,14 @@
-//! The sockets, and one session on one of them.
+//! Two sockets per backend — `mcp-<name>.sock` for everyday traffic, `mcp-<name>-admin.sock` for the
+//! admin surface — and one session per connection on either.
 //!
-//! A backend listens on **two** paths: `mcp-<name>.sock` for everyday use and `mcp-<name>-admin.sock`
-//! for the admin surface. Which door a connection arrived at is what decides the tools it may see — a
-//! property of the socket rather than a claim in a message, so nothing has to be trusted and there is no
-//! handshake of our own on top of MCP. It also means the two can be given different permissions.
+//! The socket is the authority on admin-ness. It is decided by which door your connection came through,
+//! recorded nowhere on the wire and never re-confirmed, so there is no extra handshake layered over MCP
+//! and nothing for a caller to claim or spoof. Because permissions attach to the socket file, the two
+//! surfaces can be locked differently.
 //!
-//! systemd's `.socket` units normally own the listening sockets and hand them over as file descriptors,
-//! so the daemon starts on the first connection and may exit when idle without anything being lost.
-//! Binding the paths ourselves is the by-hand path, and both must keep working or `mcp_shim`'s error
-//! hints lie.
+//! Normally systemd's `.socket` units hold the listeners and pass them to us at startup, which is what
+//! lets the daemon sleep idle and be woken by the first connection. We also support binding the paths
+//! ourselves (the by-hand path), and both have to keep working or `mcp_shim`'s error hints will lie.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::io::FromRawFd;
@@ -24,22 +24,24 @@ use serde_json::Value;
 use crate::rpc::{self, Session};
 use crate::{Mcp, subs};
 
-/// Generous on purpose. The only realistic way to reach it is abandoned long work holding slots, and at
-/// a human's interaction rate that cannot starve anything. Refusing honestly beats forking ten thousand
-/// threads.
+/// 64 in-flight calls is plenty. The only realistic route to the cap is long-lived requests that were
+/// abandoned, and no human paces fast enough to hit it. Overflow answers a plain `BUSY` instead of
+/// spawning unbounded threads — refusing openly beats silently ballooning into thousands.
 const MAX_INFLIGHT: usize = 64;
 
-/// One request may not be larger than this. A local peer in our own uid is not a threat, but a runaway
-/// loop in a page is a plausible accident, and an unbounded `read_line` is how that becomes an OOM.
+/// Ceiling on a single request. A neighbour in our own uid is trusted, but a page running a runaway
+/// loop is an ordinary accident, and an uncapped `read_line` is exactly how that becomes an OOM.
+/// `take` hands `read_until` this byte budget.
 const MAX_LINE: u64 = 1 << 20;
 
-/// What the admin socket's `.socket` unit calls itself in `FileDescriptorName=`.
+/// What the admin socket's unit declares in `FileDescriptorName=`; we match on it to tell the doors
+/// apart.
 const ADMIN_FD: &str = "admin";
 
 const PARSE_ERROR: i32 = -32700;
 const BUSY: i32 = -32000;
 
-/// One way in.
+/// One of the two listeners, remembering which door it belongs to.
 struct Door {
     listener: UnixListener,
     admin: bool,
@@ -60,8 +62,8 @@ pub(crate) fn serve<T: Mcp>() -> ! {
         .map(|door| thread::spawn(move || accept_forever::<T>(door)))
         .collect();
 
-    // An accept loop only ends if its listener is unrecoverable, and then there is nothing left to
-    // serve: better to die and let systemd say so than to sit here with one door shut.
+    // An accept loop returns on its own only when its listener is broken, and then no traffic can be
+    // served anymore: quit and let systemd report the failure rather than staying up with a dead door.
     while let Some(handle) = accepting.pop() {
         let _ = handle.join();
     }
@@ -71,8 +73,8 @@ pub(crate) fn serve<T: Mcp>() -> ! {
 fn accept_forever<T: Mcp>(door: Door) {
     loop {
         match door.listener.accept() {
-            // One thread per connection, one connection per session: a session's identity, lifetime and
-            // isolation are all just this socket.
+            // Connection and session are the same thing: one thread per connection hands the session
+            // its identity, its concurrency, and its isolation for free.
             Ok((conn, _)) => {
                 let admin = door.admin;
                 thread::spawn(move || session::<T>(conn, admin));
@@ -90,8 +92,9 @@ fn listen<T: Mcp>() -> Result<Vec<Door>, String> {
     let mut doors = Vec::new();
     for (suffix, admin) in [("", false), ("-admin", true)] {
         let path = socket_path::<T>(suffix)?;
-        // A stale socket file left by a killed daemon must go, but stealing the name from a *live* one
-        // would silently split the state this whole design exists to keep single. So ask first.
+        // A leftover socket file (dead daemon) should be cleared — but never by grabbing a name a live
+        // daemon holds: two writers would quietly tear apart the single state this whole design exists
+        // to keep. So connect and refuse first, and only clear what is provably stale.
         if UnixStream::connect(&path).is_ok() {
             return Err(format!(
                 "{} is already being served — another {} is running",
@@ -107,12 +110,12 @@ fn listen<T: Mcp>() -> Result<Vec<Door>, String> {
     Ok(doors)
 }
 
-/// The sockets systemd is already listening on, if it started us.
+/// The listeners systemd handed us, if it was the one that started us.
 ///
-/// Passed descriptors begin at 3, and `LISTEN_FDNAMES` says which is which: the order they arrive in is
-/// not ours to assume, so the units set `FileDescriptorName=` and we read it. More than one descriptor
-/// without names is a misconfiguration worth refusing — an admin socket silently serving the everyday
-/// tool set is exactly the kind of quietly-wrong state that is worse than being down.
+/// Descriptors come from fd 3 upward and `LISTEN_FDNAMES` names them: their numeric order is not a
+/// guarantee, so the units pin `FileDescriptorName=` and that is what we trust. Two or more unnamed
+/// descriptors is configuration to refuse outright — an admin socket left serving the plain tool set
+/// is a silently-wrong state, and those are worse than not running.
 fn handed_over() -> Result<Option<Vec<Door>>, String> {
     let ours = env::var("LISTEN_PID")
         .ok()
@@ -140,8 +143,8 @@ fn handed_over() -> Result<Option<Vec<Door>>, String> {
                  the .socket units must each set FileDescriptorName= (one of them `{ADMIN_FD}`)"
             ));
         }
-        // SAFETY: systemd passes its listening sockets as consecutive descriptors from 3, and this
-        // process has not touched them. `ours` has already checked LISTEN_PID names us.
+        // SAFETY: the descriptors arrive consecutive from 3, untouched by us, and LISTEN_PID has
+        // already confirmed they are for this process — the systemd contract for passed sockets.
         let listener = unsafe { UnixListener::from_raw_fd(3 + offset) };
         doors.push(Door {
             listener,
@@ -165,15 +168,16 @@ fn fatal<T: Mcp>(msg: &str) -> ! {
     process::exit(1)
 }
 
-// Who may connect is settled before we see them: `$XDG_RUNTIME_DIR` is `0700` and ours, so the kernel
-// has already refused every other user, and nothing on the network can reach a Unix socket at all.
+// Who can connect is settled before we ever see a peer: `$XDG_RUNTIME_DIR` is ours and `0700`, so the
+// kernel has already turned away every other user, and no Unix socket is reachable over the network.
 //
-// A `SO_PEERCRED` check on top of that would be belt and braces, and it is deliberately absent:
-// `UnixStream::peer_cred` is still unstable (rust-lang/rust#42839), and pulling in `libc` — which would
-// be the only dependency in the whole Rust tree — to re-derive a guarantee we already hold would be a
-// poor trade. Revisit if it stabilises; it costs three lines then.
+// A `SO_PEERCRED` check would only re-prove that, so it is deliberately absent. `UnixStream::peer_cred`
+// is still unstable (rust-lang/rust#42839), and adopting `libc` — the one dependency that would exist
+// in the whole Rust tree — to re-derive a guarantee we already hold is a poor trade. If it stabilises,
+// it is a three-line change and worth revisiting.
 
-/// One session: read lines, answer each in its own thread, write through one sender.
+/// Run one connection to completion: a reader loop hands each request to its own thread, and every
+/// reply is queued through a single writer.
 fn session<T: Mcp>(conn: UnixStream, admin: bool) {
     let id = subs::next_id();
     let Ok(write_half) = conn.try_clone() else {
@@ -181,8 +185,8 @@ fn session<T: Mcp>(conn: UnixStream, admin: bool) {
     };
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
 
-    // The sole writer. One `write_all` per message, so two answers finishing at once cannot interleave,
-    // and no lock is held across a write.
+    // A dedicated writer owns the socket. Each reply is one `write_all`, so simultaneous answers
+    // cannot interleave mid-line — and because only this thread ever writes, no lock spans an I/O call.
     thread::spawn(move || {
         let mut out = write_half;
         for line in rx {
@@ -199,9 +203,10 @@ fn session<T: Mcp>(conn: UnixStream, admin: bool) {
 
     loop {
         let mut buf = Vec::new();
-        // `take` bounds the allocation: `read_until` alone would grow for as long as bytes arrive.
+        // `take` gives `read_until` a byte budget, so the buffer cannot grow without bound as bytes
+        // keep arriving.
         match reader.by_ref().take(MAX_LINE).read_until(b'\n', &mut buf) {
-            Ok(0) => break, // the peer is done; a half-close means "finish what you owe, then close"
+            Ok(0) => break, // EOF is just the reader's half closing: finish what we owe, then close
             Ok(_) if !buf.ends_with(b"\n") => {
                 eprintln!("{}: a message exceeded {MAX_LINE} bytes; closing", T::NAME);
                 break;
@@ -247,8 +252,9 @@ fn session<T: Mcp>(conn: UnixStream, admin: bool) {
         });
     }
 
-    // Forget the subscriptions first, then drop our own sender: the writer thread ends once the last
-    // sender is gone, and a request still in flight legitimately keeps it alive until it answers.
+    // Teardown order matters: forget the subscription first, drop our own sender second. The writer
+    // persists until the very last sender is gone, so an in-flight request's sender clone keeps it
+    // alive until that reply is written — even after the peer has left.
     subs::forget(id);
     drop(tx);
 }

@@ -1,15 +1,16 @@
-//! A guest list, which is the smallest thing that demonstrates why any of this is per-user: every agent
-//! session talks to this one process, so a guest who joins in one session is visible in all the others,
-//! and to a page at the same time. A per-session server cannot do that, and that is the whole point.
+//! A guest list — deliberately the smallest thing that still proves the per-user design: every agent
+//! session talks to this one process, so a guest joining in one session is already visible in every
+//! other, and in a page, at the same instant. A per-session server simply cannot do that; that is the
+//! whole point.
 //!
-//! What it grows into: a room where every live agent session is present, can say what it is doing, can
-//! read its own transcript, and — with or without asking, which is an open experiment — each other's.
+//! The plan is to grow it into a chat room for **active** agent sessions, with peer-to-peer messages
+//! between them, and access to the transcripts of both live and inactive sessions.
 
 use std::sync::Mutex;
 
 use mcp::{Ctx, Mcp, Resource, Tool, Value, json};
 
-/// One daemon per user, so shared state is honestly a `static`.
+/// Per-user daemon means the data belongs to one person only, so a plain `static` is honest state.
 static GUESTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static TOPIC: Mutex<String> = Mutex::new(String::new());
 
@@ -31,7 +32,8 @@ fn join(ctx: &Ctx) -> Result<String, String> {
     guests.push(name.to_owned());
     let here = guests.join(", ");
     let count = guests.len();
-    // Do not hold the lock across the notification: a subscriber's reader may call straight back in.
+    // Notify with the lock released. A subscriber's reader can re-enter this same function to fetch
+    // the list, and calling `changed` while locked would deadlock against that read.
     drop(guests);
     mcp::changed(GUESTS_URI);
     mcp::changed(mcp::STATUS);
@@ -63,8 +65,8 @@ fn guests(_: &Ctx) -> Result<String, String> {
     })
 }
 
-/// Admin, because what the room is about is a person's decision, not something an agent should reword
-/// because it misread a sentence. Its one string field is also what the generated form renders.
+/// Admin-only: what a room is about is a person's call, not a thing an agent should reword after
+/// misreading a sentence. The single string field also drives the generated form.
 fn set_topic(ctx: &Ctx) -> Result<String, String> {
     let text = ctx.str("topic")?;
     *TOPIC.lock().map_err(|_| "the topic is poisoned")? = text.to_owned();
@@ -72,8 +74,8 @@ fn set_topic(ctx: &Ctx) -> Result<String, String> {
     Ok(format!("the topic is now {text:?}"))
 }
 
-/// Admin, and the clearest reason the split exists: emptying the room is destructive, so a person may
-/// and an agent may not. Takes no arguments, so its form is a single button.
+/// Admin-only, and the most pointed justification for the split at all: emptying the room is
+/// destructive, so a person is allowed and an agent is not. No arguments, hence a one-button form.
 fn clear(_: &Ctx) -> Result<String, String> {
     let mut guests = GUESTS.lock().map_err(|_| "the guest list is poisoned")?;
     let had = guests.len();
@@ -141,8 +143,8 @@ const TOOLS: &[Tool] = &[
     .admin(),
 ];
 
-/// The same list as data rather than prose, so a page can render it and subscribe to it. A subscription
-/// is what tells this daemon anyone is watching at all.
+/// The guest list exposed as data, so a page can render it and — crucially — subscribe to it. The
+/// subscription is what makes this daemon do any work at all.
 const RESOURCES: &[Resource] = &[Resource::new(
     GUESTS_URI,
     "guests",

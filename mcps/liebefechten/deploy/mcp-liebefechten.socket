@@ -3,8 +3,8 @@ Description=liebefechten MCP — the everyday socket
 
 [Socket]
 ListenStream=%t/mcp-liebefechten.sock
-# The daemon reads LISTEN_FDNAMES to tell its two doors apart: the order systemd passes
-# them in is not ours to assume.
+# Names this descriptor so the daemon can tell the doors apart — systemd gives no ordering guarantee,
+# so each unit states its own FileDescriptorName=.
 FileDescriptorName=everyday
 SocketMode=0600
 Service=mcp-liebefechten.service

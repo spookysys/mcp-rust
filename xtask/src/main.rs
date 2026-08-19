@@ -1,14 +1,11 @@
-//! `cargo xtask <task>` — what a Makefile would have done, as a program.
+//! All the install/uninstall/status chores live here as `cargo xtask <task>`, because the places
+//! things go are not guessable and should not have to be remembered: the daemons sit in `libexec`,
+//! off `PATH`; only the `.socket` units get enabled, never the service; and the Cockpit pages land
+//! somewhere else entirely. `cargo xtask install` is the whole manual.
 //!
-//! Nobody should have to remember where things go, and the answers are not obvious: daemons belong in
-//! `libexec` rather than on `PATH`, the *sockets* get enabled while the service does not, and the
-//! Cockpit packages go somewhere else again. So this knows, and `cargo xtask install` is the whole
-//! instruction.
-//!
-//! One safety property worth stating, because uninstalling is where this could go wrong: the file names
-//! are derived from the backends **in this workspace**, so it can only ever touch `mcp-<ours>.socket`.
-//! It cannot reach `mcp-signal.service` or any other daemon that happens to share the prefix, and it
-//! never uses a wildcard.
+//! The one invariant that keeps uninstall safe: every file name it touches is derived from a backend
+//! **in this workspace**. It therefore can never hit `mcp-signal.service` or anything else that merely
+//! shares the `mcp-` prefix, because there is no wildcard anywhere — every path is spelled out.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -68,8 +65,8 @@ fn home() -> PathBuf {
     PathBuf::from(std::env::var("HOME").expect("HOME"))
 }
 
-/// Daemons and the shim. Not `bin`: nothing here is meant to be typed, and a daemon on `PATH` is a
-/// tab-complete away from starting a second copy of itself.
+/// Where the shim and the daemons land. Deliberately not a `bin` dir: nothing here is for typing at
+/// a prompt, and a daemon that sits on `PATH` is one tab-complete away from a second copy of itself.
 fn libexec() -> PathBuf {
     home().join(".local/libexec/mcp")
 }
@@ -86,14 +83,15 @@ fn cockpit() -> PathBuf {
 }
 
 fn root() -> PathBuf {
-    // xtask lives one level down, so the workspace is its parent.
+    // This crate is a subdirectory of the workspace, so the root sits one level up.
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("workspace root")
         .to_path_buf()
 }
 
-/// Every backend in the workspace: a directory under `mcps/` with a `Cargo.toml`, except the library.
+/// Discovers all backends: sorted names of the `mcps/` subdirectories that carry a `Cargo.toml`,
+/// minus the shared `libs` crate.
 fn backends() -> Vec<String> {
     let mut found: Vec<String> = fs::read_dir(root().join("mcps"))
         .expect("mcps/")
@@ -126,7 +124,7 @@ fn install(chosen: &[String], ui: bool) -> Result<(), String> {
     fs::create_dir_all(libexec()).map_err(|e| format!("{}: {e}", libexec().display()))?;
     fs::create_dir_all(units()).map_err(|e| format!("{}: {e}", units().display()))?;
 
-    // The shim is shared: every backend is reached through it.
+    // One front binary for them all — drop the shim beside the backends it fronts.
     place(&target.join("mcp_shim"), &libexec().join("mcp_shim"), 0o755)?;
 
     for name in chosen {
@@ -142,8 +140,8 @@ fn install(chosen: &[String], ui: bool) -> Result<(), String> {
 
     run("systemctl", &["--user", "daemon-reload"])?;
     for name in chosen {
-        // The *sockets* are enabled, never the service: the first connection starts the daemon, and it
-        // may exit when idle without anything being lost.
+        // Socket units get enabled, services do not: the daemon wakes on the first connection and may
+        // exit when idle without anything being lost.
         run(
             "systemctl",
             &[
@@ -156,9 +154,10 @@ fn install(chosen: &[String], ui: bool) -> Result<(), String> {
         )?;
     }
 
-    // What is running should be what was just installed. `try-restart` touches only what is already
-    // up, so this does not start anything the user had deliberately stopped. It does drop a daemon's
-    // in-memory state, which for now is the honest outcome: nothing persists it yet.
+    // Bring the running state in line with the install — but never switch anything on. `try-restart`
+    // only acts on units that are already active, so a daemon the user deliberately stopped stays
+    // stopped. It does discard a daemon's in-memory state; that is the right outcome for now, since
+    // nothing persists it yet.
     for name in chosen {
         let _ = Command::new("systemctl")
             .args(["--user", "try-restart", &format!("mcp-{name}.service")])
@@ -190,7 +189,7 @@ fn install(chosen: &[String], ui: bool) -> Result<(), String> {
 
 fn uninstall(chosen: &[String]) -> Result<(), String> {
     for name in chosen {
-        // Failures are reported and skipped: something already gone is not a reason to stop.
+        // Already-absent units and files are fine: note it, skip it, keep removing the rest.
         let _ = Command::new("systemctl")
             .args([
                 "--user",
@@ -208,7 +207,7 @@ fn uninstall(chosen: &[String]) -> Result<(), String> {
         remove(&cockpit().join(name));
     }
 
-    // The shim goes only when no backend is left to reach through it.
+    // The shim survives as long as any remaining backend still shuttles traffic through it.
     let left: Vec<String> = backends()
         .into_iter()
         .filter(|b| !chosen.contains(b))
@@ -262,11 +261,13 @@ fn unit_files(name: &str) -> [String; 3] {
     ]
 }
 
-/// Copy beside the target and rename over it, rather than writing in place.
+/// Install a file by copying it to a scratch name next to the target and renaming over the target —
+/// never by writing the destination directly.
 ///
-/// Two reasons, one of which is not optional: writing over a binary that is *running* fails with
-/// `ETXTBSY`, and rename works because unlinking a directory entry does not disturb the process holding
-/// the inode. It is also atomic, so a failure part-way through cannot leave half a binary behind.
+/// Direct overwrite is not merely riskier, it often cannot work at all: writing over a *running*
+/// binary fails with `ETXTBSY`. Rename sidesteps that, since it only unlinks a directory entry and
+/// leaves the process holding the inode alone. It is also atomic, so an interrupted install can never
+/// strand a half-written file in the target slot.
 fn place(from: &Path, to: &Path, mode: u32) -> Result<(), String> {
     let staged = to.with_extension("xtask-new");
     fs::copy(from, &staged)

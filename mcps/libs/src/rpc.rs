@@ -1,5 +1,6 @@
-//! The one dispatcher. Everything that speaks MCP goes through here — an agent's connection and a
-//! page's connection alike — so no capability can exist twice or drift between the two.
+//! The one place every MCP message is answered — agent connections and page connections alike. Because
+//! both go through this same code, a capability is implemented once or not at all, and the two can
+//! never drift apart.
 
 use std::panic::{self, AssertUnwindSafe};
 
@@ -7,25 +8,29 @@ use serde_json::{Value, json};
 
 use crate::{Ctx, Mcp, Resource, STATUS, subs};
 
-/// Newest first. Negotiation is no more than answering the client's own version when we know it.
+/// The versions we speak, newest first. Negotiation answers the client with its own version when that
+/// version is here; an unknown one falls back to the first entry.
 const PROTOCOLS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
-/// Marks an admin tool in `tools/list`. Prefixed, as the spec asks of `_meta` keys.
+/// Key under which `tools/list` flags an admin tool. Namespaced with `mcp-rust/` because `_meta` keys
+/// are expected to be implementation-prefixed.
 const ADMIN_META: &str = "mcp-rust/admin";
 
 const METHOD_NOT_FOUND: i32 = -32601;
 const INVALID_PARAMS: i32 = -32602;
 
-/// What the connection is, from the dispatcher's point of view.
+/// Everything the dispatcher knows about one connection.
 pub(crate) struct Session {
-    /// Set by the `$/mode` line. Decides which tools exist for this connection.
+    /// Admin-ness comes from the door the connection arrived on, decided in `sock` and passed in here —
+    /// never from a message, and nothing in this codebase reads a `$/mode` or similar. Gates which
+    /// tools the connection may see.
     pub admin: bool,
-    /// Which connection to attach a `resources/subscribe` to.
+    /// Identifies the connection to the subscription registry.
     pub id: u64,
 }
 
-/// One request in, at most one response out. `None` for a notification — which is what makes
-/// `notifications/initialized` need no case of its own.
+/// Turn one request into at most one response. A notification (no `id`) yields `None`; that single
+/// rule is why `notifications/initialized` needs no branch of its own.
 pub(crate) fn answer<T: Mcp>(req: &Value, session: &Session) -> Option<Value> {
     let id = req.get("id")?.clone();
     let method = req
@@ -42,7 +47,7 @@ pub(crate) fn answer<T: Mcp>(req: &Value, session: &Session) -> Option<Value> {
                 "resources": { "subscribe": true, "listChanged": false },
             },
             "serverInfo": { "name": T::NAME, "version": T::VERSION },
-            // Omitted entirely when the backend has nothing to say, rather than sent empty.
+            // Present only when the backend has instructions; never an empty string in the payload.
             "instructions": T::instructions(),
         })),
         "ping" => Ok(json!({})),
@@ -57,13 +62,12 @@ pub(crate) fn answer<T: Mcp>(req: &Value, session: &Session) -> Option<Value> {
                         "description": t.description,
                         "inputSchema": (t.schema)(),
                     });
-                    // `_meta` is the spec's place for implementation-specific data, and a page does
-                    // need to know which tools are the admin ones so it can offer them as settings.
-                    // Only ever written when true, which means only ever on an admin connection: on
-                    // the everyday socket every remaining tool is non-admin by construction, so the
-                    // field would carry no information while costing ~30 bytes per tool in every
-                    // context window that lists them — and quietly advertising that an admin surface
-                    // exists.
+                    // A page needs to know which tools are admin so it can offer them as settings, and
+                    // the spec's `_meta` slot is the sanctioned place for that. The key appears only on
+                    // admin connections — where some tool actually is admin — because on the everyday
+                    // socket every listed tool is non-admin by construction, so the field would be pure
+                    // noise: ~30 wasted bytes per tool in every context window that lists tools, plus a
+                    // quiet hint that an admin surface is waiting to be found.
                     if t.admin {
                         listed["_meta"] = json!({ ADMIN_META: true });
                     }
@@ -95,7 +99,8 @@ pub(crate) fn answer<T: Mcp>(req: &Value, session: &Session) -> Option<Value> {
             json!({})
         }),
 
-        // Everything else, including prompts/* and completion/*, which we never advertised.
+        // Nothing else is registered. prompts/* and completion/* land here too — they were never in our
+        // `capabilities`, so answering them at all would only confuse a client.
         other => Err(Fault {
             code: METHOD_NOT_FOUND,
             message: format!("method not found: {other}"),
@@ -113,9 +118,11 @@ struct Fault {
     message: String,
 }
 
-/// A tool that fails is a *result* carrying `isError`, never a JSON-RPC error: the model is meant to
-/// read what went wrong and try something else, which a transport-level failure would hide from it. A
-/// tool that *panics* is the same thing — it must not take the connection with it.
+/// Failure is data, not a fault. A failing tool comes back as a result whose `isError` is true, never
+/// as a JSON-RPC error, so the model can read why and pick a different move — a transport-level refusal
+/// would blind it. A *panicking* tool is treated the same way: `panic = "abort"` is deliberately not
+/// set and the call is caught here, so one bad tool degrades into a failed call instead of taking the
+/// connection — or the daemon — down with it.
 fn call_tool<T: Mcp>(params: &Value, session: &Session) -> Result<Value, Fault> {
     let name = params
         .get("name")
@@ -129,9 +136,10 @@ fn call_tool<T: Mcp>(params: &Value, session: &Session) -> Result<Value, Fault> 
         .find(|t| t.name == name)
         .ok_or_else(|| Fault {
             code: INVALID_PARAMS,
-            // Deliberately the same answer whether the tool does not exist or is admin-only. Not for
-            // secrecy — the mode is not a boundary — but because "no such tool" is the truth from this
-            // connection's point of view, and a hint about a tool it cannot call helps nobody.
+            // Deliberately the same answer whether the tool never existed or is merely admin-only. Not
+            // for secrecy — the admin mode is a permission, not a boundary — but because "no such tool"
+            // is the honest truth from this connection's viewpoint, and hinting at a tool it may never
+            // call serves nobody.
             message: format!("no such tool: {name}"),
         })?;
 
@@ -194,7 +202,7 @@ fn with_uri(params: &Value, f: impl FnOnce(&str) -> Value) -> Result<Value, Faul
     }
 }
 
-/// The backend's resources plus the one every backend has: its status.
+/// The backend's declared resources, plus the mandatory status resource that every backend shares.
 fn resources<T: Mcp>() -> Vec<Resource> {
     let status = Resource {
         uri: STATUS,
@@ -218,7 +226,8 @@ fn resources<T: Mcp>() -> Vec<Resource> {
     all
 }
 
-/// The backend's own fields, plus the two only the spine can know.
+/// Adds what only the spine can compute to the backend's own status: name, version, and the live
+/// session count.
 fn status_json<T: Mcp>() -> Value {
     let mut v = T::status();
     if let Some(obj) = v.as_object_mut() {
@@ -279,8 +288,8 @@ mod tests {
         }
     }
 
-    /// Drive the dispatcher the way a connection does, so a test cannot pass while the real path is
-    /// broken.
+    /// Exercise the dispatcher through the same entry a socket uses, so a passing test means the real
+    /// request path works.
     fn ask(method: &str, params: Value, admin: bool) -> Value {
         let req = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
         answer::<Dummy>(&req, &Session { admin, id: 7 }).expect("a request must be answered")
@@ -347,8 +356,9 @@ mod tests {
                 .clone()
         };
         assert_eq!(listed("shut")["_meta"][super::ADMIN_META], json!(true));
-        // Absent, not false: on an agent connection no tool is admin, so the field would be noise in
-        // every listing. A page reads it as "=== true", which absence answers correctly.
+        // The contract is absent, not false: on an agent connection no tool is admin, so emitting
+        // `false` would litter every tools/list with noise. A page reads `_meta` as `=== true`, which
+        // an omission answers correctly.
         assert_eq!(listed("open").get("_meta"), None);
     }
 
@@ -360,7 +370,7 @@ mod tests {
         assert_eq!(hidden["error"]["message"], "no such tool: shut");
         assert_eq!(absent["error"]["code"], INVALID_PARAMS);
 
-        // ...and an admin connection may call it.
+        // The same tool, through the admin door, is simply callable.
         let allowed = ask("tools/call", json!({ "name": "shut" }), true);
         assert_eq!(allowed["result"]["isError"], false);
     }

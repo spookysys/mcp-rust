@@ -9,7 +9,7 @@
     "skipLibCheck": true,
     "allowImportingTsExtensions": true
   },
-  // build.ts runs under Bun, whose globals would need @types/bun and therefore node_modules. The
-  // browser code is what benefits from checking, and it checks with no dependencies at all.
+  // Only the browser code is worth checking, and it checks with zero dependencies. build.ts is
+  // excluded: its Bun globals would require @types/bun, and therefore node_modules.
   "exclude": ["build.ts", "node_modules"]
 }

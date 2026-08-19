@@ -5,7 +5,8 @@ Description=botparty MCP — the admin socket (the everyday tools plus the admin
 ListenStream=%t/mcp-botparty-admin.sock
 FileDescriptorName=admin
 Service=mcp-botparty.service
-# A separate path exists so the two surfaces can be given separate permissions.
+# A distinct path exists purely so the admin surface can be permissioned independently of the
+# everyday one.
 SocketMode=0600
 
 [Install]

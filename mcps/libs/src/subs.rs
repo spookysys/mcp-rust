@@ -1,8 +1,9 @@
-//! Who is connected, and who is watching what.
+//! Tracks the live connections and what each one is subscribed to.
 //!
-//! One entry per live connection, holding the sender its writer thread drains. A subscription is a uri
-//! on that entry, so **a subscription means "someone is watching"**: [`changed`] reaches exactly the
-//! pages that asked, and a daemon with no subscribers does no work for a page nobody has open.
+//! Each entry pairs a connection with the sender its writer thread empties, and a subscription is just
+//! a uri recorded on that entry. That underlies the rule the whole design rests on: **a subscription is
+//! evidence someone is watching**. [`changed`] fans out only to the entries that asked, so when nobody
+//! is subscribed the daemon does zero work for a page nobody has open.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
@@ -14,12 +15,13 @@ struct Conn {
     uris: Vec<String>,
 }
 
-/// A `Vec` rather than a `HashMap` because `Vec::new` is const — no lazy init, no dependency — and a
-/// per-user daemon has a handful of connections, never thousands.
+/// A `Vec`, not a `HashMap`: `Vec::new` is `const`, so this `static` needs no `OnceLock`, no
+/// initialiser, and no dependency — and a per-user daemon never holds more than a handful of entries.
 static CONNS: Mutex<Vec<Conn>> = Mutex::new(Vec::new());
 
 fn conns() -> std::sync::MutexGuard<'static, Vec<Conn>> {
-    // A poisoned registry must not take the daemon down with it: the worst case is one stale entry.
+    // If a thread panicked while holding the lock, use the poisoned guard anyway: daemon survival
+    // beats registry hygiene, and the damage is bounded at one stale entry.
     CONNS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -54,13 +56,13 @@ pub(crate) fn unsubscribe(id: u64, uri: &str) {
     }
 }
 
-/// How many connections are attached. What a status card means by "sessions".
+/// Number of live connections — what a status card reports as `sessions`.
 pub(crate) fn attached() -> usize {
     conns().len()
 }
 
-/// Tell every subscriber that a resource moved. Cheap and safe to call often — with no subscribers it
-/// does nothing at all, which is the point.
+/// Notify the subscribers of a resource that it changed. Cheap and safe to call often — with no
+/// subscribers the fan-out loop never runs — so err on the side of calling it.
 pub fn changed(uri: &str) {
     let mut line = serde_json::json!({
         "jsonrpc": "2.0",
@@ -71,7 +73,8 @@ pub fn changed(uri: &str) {
     .into_bytes();
     line.push(b'\n');
 
-    // A closed channel means that connection's writer is already gone; `forget` will follow.
+    // A send into a closed channel simply fails; that connection's writer is already gone and
+    // `forget` is about to drop the entry.
     for c in conns().iter().filter(|c| c.uris.iter().any(|u| u == uri)) {
         let _ = c.tx.send(line.clone());
     }

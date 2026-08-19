@@ -7,5 +7,5 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
-# No dependencies here either. It copies files and calls systemctl.
+# Still no dependencies: the work here is copying files and letting systemctl do the rest.
 [dependencies]

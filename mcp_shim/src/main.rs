@@ -1,24 +1,33 @@
-//! `mcp_shim` — the one binary an agent spawns, whichever backend it wants.
+//! The one program an agent ever launches, for whatever backend it wants. An
+//! MCP client speaks stdio or HTTP and nothing else, so a Unix socket is out
+//! of its reach unless something relays — this shim is that relay, and it
+//! refuses to be anything more.
 //!
-//! An MCP client speaks stdio or HTTP and nothing else, so this is the only way to reach a per-user
-//! daemon over a Unix socket. It is deliberately *empty*: MCP's stdio framing is newline-delimited
-//! JSON-RPC and so is the socket's, so there is nothing to translate. Bytes in, bytes out, both
-//! directions, never a look inside — which is why one binary serves every backend.
+//! One binary serves every backend because it parses nothing. The client's
+//! stdio framing is newline-delimited JSON-RPC and so is the daemon's socket,
+//! so moving bytes between them needs no translation and no inspection:
+//! whatever shows up on one side goes straight out the other.
 //!
-//! Lifecycle belongs to systemd socket activation: the `.socket` unit listens, the kernel queues our
-//! connection, and systemd starts the service if it is not running. Hence no spawning, no polling, no
-//! timeout and no start-up race here — only `connect`.
+//! Starting the daemon is someone else's problem, and socket activation
+//! handles it: the `.socket` unit holds the listen socket, the kernel queues
+//! the connection, and systemd starts the service on first contact if it is
+//! not up. The shim only ever runs `connect` — no spawning, no polling, no
+//! timeout, no racing a daemon that is still coming up.
 //!
-//! Two things worth knowing before "improving" this:
+//! Three properties are load-bearing; weaken one and the design quietly stops
+//! holding:
 //!
-//! * It cannot corrupt, reorder or drop a message, because it never parses one — and it has no flags,
-//!   because which tools a connection may see is decided by *which socket* it reaches. The admin
-//!   surface is a different socket, so `mcp_shim liebefechten-admin` is the whole mechanism.
-//! * It cannot invent a polite error when the daemon dies mid-call, and does not try: the socket ends,
-//!   we exit, our stdout closes, and the client fails its pending calls rather than hanging. Faking a
-//!   nicer answer would be lying to the agent.
-//! * Nothing may ever reach stdout but daemon bytes. One stray `println!` corrupts the stream.
-//!   Diagnostics go to stderr, which the agent captures and ignores.
+//! * No parsing means no way to corrupt, reorder or drop a message — and no
+//!   flags at all. Which tools a connection may see is fixed by the socket it
+//!   was accepted on, so the admin surface is merely a second socket reached
+//!   by name; `mcp_shim liebefechten-admin` is the whole mechanism.
+//! * When the daemon dies mid-call there is no politeness the shim can fake,
+//!   nor does it try: the socket ends, the process exits, stdout closes, and
+//!   the agent's pending calls fail rather than hang. Inventing a nicer
+//!   outcome would be lying to the client.
+//! * stdout carries daemon bytes and only daemon bytes. One stray `println!`
+//!   garbles the protocol stream; diagnostics belong on stderr, which the
+//!   agent captures and ignores.
 
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
@@ -44,7 +53,7 @@ own, so it is reached by name like any other: <backend>-admin.
   mcp_shim /run/user/1000/mcp-botparty.sock
 ";
 
-/// Matches Linux's default pipe capacity, so a whole reply usually moves in one read.
+/// A whole reply usually fits in one read, because this equals the kernel's default pipe capacity.
 const CHUNK: usize = 64 * 1024;
 
 fn main() {
@@ -53,7 +62,7 @@ fn main() {
         Args::Help => return print!("{USAGE}"),
         Args::Usage => {
             eprint!("{USAGE}");
-            process::exit(2) // a usage error, distinct from anything that goes wrong later
+            process::exit(2) // 2 is reserved for usage slips, kept apart from the 1 every later failure gets
         }
     };
 
@@ -75,8 +84,8 @@ fn parse(args: impl Iterator<Item = String>) -> Args {
     for arg in args {
         match arg.as_str() {
             "-h" | "--help" => return Args::Help,
-            // A second positional, or an unknown flag, is a mistake worth refusing rather than
-            // guessing at.
+            // More than one name, or any `-` flag, means the caller is confused — refuse instead of
+            // second-guessing them.
             _ if target.is_some() || arg.starts_with('-') => return Args::Usage,
             _ => target = Some(arg),
         }
@@ -90,24 +99,25 @@ fn parse(args: impl Iterator<Item = String>) -> Args {
 fn splice(sock: &Path) -> Result<i32, String> {
     let daemon = UnixStream::connect(sock).map_err(|e| unreachable(sock, &e))?;
 
-    // `try_clone` shares the socket rather than duplicating it, so the half-close below is visible to
-    // the reader on the other handle.
+    // One socket, two descriptors: `try_clone` points both threads at the same open connection, and
+    // that shared state is exactly what lets the half-close below reach the daemon's read side.
     let upstream = daemon
         .try_clone()
         .map_err(|e| format!("cannot split the socket: {e}"))?;
 
-    // Set when the agent lets go of us first — the difference between a normal end of session and a
-    // daemon that vanished underneath a live one, which is worth an honest exit code a week later.
+    // Who hung up first — the agent, or the daemon under a live session? Setting this only on a clean
+    // agent-side close is what lets the final exit code tell the two apart.
     let agent_left = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&agent_left);
 
     thread::spawn(move || {
-        // `io::stdin()`, not `.lock()`: `StdinLock` holds a `MutexGuard` and is not `Send`. The
-        // per-call lock costs nothing at this traffic.
+        // Deliberately not `.lock()`: a `StdinLock` holds a `MutexGuard`, which is not `Send`, so it
+        // could not move into this thread. Taking the per-call lock via `io::stdin()` is free at this
+        // traffic level.
         match pump(io::stdin(), &upstream) {
             Ok(()) => flag.store(true, Ordering::Relaxed),
             Err((Half::Read, e)) => {
-                flag.store(true, Ordering::Relaxed); // our stdin broke: the agent is gone
+                flag.store(true, Ordering::Relaxed); // a broken stdin means only the agent is gone
                 if !ended(&e) {
                     eprintln!("mcp_shim: reading stdin: {e}");
                 }
@@ -118,42 +128,44 @@ fn splice(sock: &Path) -> Result<i32, String> {
                 }
             }
         }
-        // Say the session is over, but leave the read half open so a reply already in flight still
-        // arrives. The daemon's side of that bargain: EOF on read means "finish what you owe, then
-        // close", never "abort now".
+        // Close only the write half: a reply already in flight must still get through. To the daemon,
+        // EOF on our read side is "finish what you owe, then close" — never "abort this instant".
         let _ = upstream.shutdown(Shutdown::Write);
     });
 
-    // Downstream runs on this thread on purpose: when the daemon closes, the session is over and this
-    // process should end. The stdin thread is left blocked in `read` and dies with us — a chunk read
-    // but not forwarded belonged to a request that can no longer be answered anyway.
+    // This thread owns the daemon-to-stdout leg on purpose. The daemon closing ends the session, so
+    // this process should end with it. The stdin thread is simply left inside `read` and killed
+    // alongside — whatever chunk it had taken belonged to a request that is past answering.
     match pump(&daemon, io::stdout()) {
         Ok(()) => Ok(if agent_left.load(Ordering::Relaxed) {
             0
         } else {
             1
         }),
-        // Our stdout is gone, so the agent is too, whatever the flag has managed to record by now.
+        // stdout gave out, so the agent is gone with it — exit clean regardless of the flag.
         Err((Half::Write, _)) => Ok(0),
-        // The daemon dropped us mid-session. Nothing to report; the client will say so itself.
+        // The daemon vanished under a live session: status 1, no message — the client's own calls
+        // already spell out the failure.
         Err((Half::Read, e)) if ended(&e) => Ok(1),
         Err((Half::Read, e)) => Err(format!("reading from the daemon: {e}")),
     }
 }
 
-/// Which side of a `pump` failed. The caller knows what each side is, and both the exit code and the
-/// wording depend on getting this right.
+/// Records whether `pump` died reading its source or writing its sink. Callers treat the two very
+/// differently — one means a peer vanished, the other a sink broke — and both the error text and the
+/// exit status depend on getting this half right.
 enum Half {
     Read,
     Write,
 }
 
-/// Move bytes one way until the source ends.
+/// Relay one stream to another: fill the buffer from `from`, hand it to `to`, repeat until EOF.
 ///
-/// Unbuffered and flushed per chunk on purpose: a reply has to reach the other side the moment it is
-/// read, and `Stdout` is a `LineWriter`, so leaving the flush implicit would make latency depend on
-/// where newlines fall against a chunk boundary. The buffer is on the heap so it stays independent of
-/// any thread's stack size.
+/// The per-chunk flush is a latency call, not tidiness. `Stdout` is a `LineWriter` that withholds
+/// data until it sees a newline, so leaning on its implicit flush would make forwarding latency a
+/// function of where a newline happened to land inside a chunk. Flushing here pins it to the instant
+/// the bytes were read. And the buffer is on the heap (`vec!`) so its size has nothing to do with
+/// whatever thread's stack happens to be running this.
 fn pump(mut from: impl Read, mut to: impl Write) -> Result<(), (Half, io::Error)> {
     let mut buf = vec![0u8; CHUNK];
     loop {
@@ -169,7 +181,7 @@ fn pump(mut from: impl Read, mut to: impl Write) -> Result<(), (Half, io::Error)
     }
 }
 
-/// The other end going away is an ordinary end of session, not something to report.
+/// A peer closing the connection is the everyday way a session ends — not an error worth logging.
 fn ended(e: &io::Error) -> bool {
     matches!(
         e.kind(),
@@ -182,15 +194,17 @@ fn die(msg: &str) -> ! {
     process::exit(1)
 }
 
-/// The socket to talk to: a name, or a path if it looks like one. One argument, so no precedence rules.
-/// Kept pure — the runtime dir is passed in — so it can be tested without touching the environment.
+/// A bare word names a backend (socket under `$XDG_RUNTIME_DIR`); a word containing `/` is taken as
+/// an explicit path. With only one argument there are no precedence rules to get wrong. The runtime
+/// dir is passed in rather than read here, keeping the function pure and unit tests free of env
+/// fiddling.
 fn resolve(target: &str, runtime_dir: Option<OsString>) -> Result<PathBuf, String> {
     if target.contains('/') {
         return Ok(PathBuf::from(target));
     }
-    // No guessing at /run/user/<uid>: without XDG_RUNTIME_DIR we are outside a login session, that
-    // directory may not even be mounted, and a wrong path fails as "No such file or directory" — which
-    // hides the real diagnosis.
+    // Guessing /run/user/<uid> would be a lie three ways over: no XDG_RUNTIME_DIR means no login
+    // session, that directory may not be mounted at all, and a wrong guess dies as "No such file or
+    // directory", burying what actually went wrong. Better to refuse loudly.
     runtime_dir
         .map(|dir| PathBuf::from(dir).join(format!("mcp-{target}.sock")))
         .ok_or_else(|| {
@@ -202,7 +216,8 @@ fn resolve(target: &str, runtime_dir: Option<OsString>) -> Result<PathBuf, Strin
         })
 }
 
-/// Turn a failed `connect` into something worth reading at 2 a.m.
+/// Makes a failed `connect` readable at 2 a.m., appending the exact remedy for the two error kinds
+/// an operator will actually meet.
 fn unreachable(sock: &Path, e: &io::Error) -> String {
     let head = format!("cannot reach the daemon at {}: {e}", sock.display());
     match e.kind() {

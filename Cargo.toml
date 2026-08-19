@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["mcp_shim", "mcps/*", "xtask"]
-# xtask is a build task, not something that ships: `cargo build` should not build it.
+# xtask is dev tooling, not a deliverable — keep it out of a plain `cargo build`.
 default-members = ["mcp_shim", "mcps/*"]
 
 [workspace.package]
@@ -18,5 +18,5 @@ mcp = { path = "mcps/libs" }
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
-# panic = "abort" is deliberately NOT set: a panic in one request's thread must not
-# take the daemon down. See AGENTS.md.
+# `panic = "abort"` stays unset for a reason: one request's thread panicking must cost that thread,
+# not the whole daemon. See AGENTS.md.

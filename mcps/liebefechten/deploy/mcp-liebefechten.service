@@ -1,18 +1,19 @@
 [Unit]
 Description=liebefechten MCP daemon
 Documentation=https://github.com/spookysys/mcp-rust
-# Both doors, so whichever socket wakes the daemon it receives them both.
+# Requires both sockets: whichever one takes the first connection, the daemon ends up with both
+# listeners handed over.
 Requires=mcp-liebefechten.socket mcp-liebefechten-admin.socket
 
 [Service]
 ExecStart=%h/.local/libexec/mcp/liebefechten
 EnvironmentFile=-%h/.config/mcp-liebefechten/env
-# Exit 2 is a usage or configuration error: retrying cannot fix it, and a restart loop
-# only hides it.
+# Exit 2 means the daemon is misconfigured, not that it crashed: retrying cannot cure it, and a
+# restart loop would only paper over it.
 RestartPreventExitStatus=2
 Restart=on-failure
 RestartSec=2
 
-# There is no [Install]: the sockets are enabled, not this. The first connection starts
-# it, and it may exit when idle without anything being lost. A backend that must keep
-# running to receive (Signal) adds WantedBy=default.target here.
+# No [Install] on purpose: the sockets are the enabled units, this one is not. The first connection
+# starts the daemon, and it may exit when idle with nothing lost. A backend that must keep running to
+# receive (e.g. Signal) adds WantedBy=default.target here.

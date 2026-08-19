@@ -1,12 +1,11 @@
-// The only file in this tree that knows Cockpit exists.
+// This file is the whole Cockpit boundary: no other file in the tree may mention it.
 //
-// Everything above it sees `Wire`: send a JSON-RPC message, get messages back. That is deliberate and
-// load-bearing — replacing Cockpit with something of our own means rewriting this file and adding a
-// small WebSocket relay on the server side, and no view changes at all. So: no `cockpit.spawn` (the
-// daemon does everything, never the page), no `cockpit.file` (configuration goes through admin tools),
-// and no Cockpit i18n.
+// Everything above it sees `Wire` — push a JSON-RPC message in, get messages out. That is why swapping
+// Cockpit costs only this file plus a small server-side WebSocket relay and zero view changes. The
+// daemon does all real work, so `cockpit.spawn` never appears; configuration goes through admin tools,
+// so `cockpit.file` never appears; and Cockpit i18n is unused.
 
-/** What we use of the global that `../base1/cockpit.js` installs. */
+/** The slice of the `../base1/cockpit.js` global this transport actually touches. */
 declare const cockpit: {
     channel(options: Record<string, unknown>): {
         send(data: string): void;
@@ -27,10 +26,8 @@ export interface Wire {
 }
 
 /**
- * Open the admin socket of a backend.
- *
- * The admin door rather than the everyday one: a page wants the whole surface, and the admin door is a
- * superset, so one connection is enough.
+ * Open a backend's admin socket. One connection suffices for everything a page wants, because the
+ * admin door is a superset of the agent door.
  */
 export async function openAdmin(backend: string): Promise<Wire> {
     const user = await cockpit.user();
@@ -42,8 +39,8 @@ export function open(path: string): Wire {
 
     const handlers: ((msg: any) => void)[] = [];
     const closers: ((why: string) => void)[] = [];
-    // A stream channel delivers whatever arrived, which is not necessarily whole lines: the newline is
-    // the frame, so hold the tail until one turns up.
+    // A stream channel delivers arbitrary chunks, not lines: the newline is the frame and a chunk may
+    // split one, so hold the trailing fragment until a newline completes it.
     let tail = "";
 
     channel.addEventListener("message", (_event, payload) => {

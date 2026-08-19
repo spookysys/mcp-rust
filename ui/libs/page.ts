@@ -1,5 +1,6 @@
-// What every backend gets for free: a status card, and a form for each admin tool, generated from that
-// tool's own JSON Schema. A backend with no UI code of its own still has a usable page.
+// The free page every backend gets: a status card plus one form per admin tool, each form built from
+// that tool's own JSON Schema. Even a backend that ships no UI code at all still ends up with a
+// page worth using.
 
 import { statusCard } from "./card.ts";
 import { el, shell } from "./dom.ts";
@@ -13,9 +14,10 @@ export interface Page {
 }
 
 /**
- * Boot a page against a backend's admin socket and render the free part.
+ * Connect to a backend's admin socket and render the free part of its page.
  *
- * `extra` is where a bespoke view goes — see botparty. Anything it returns is appended.
+ * Views a form cannot express go in `extra`, in the manner of botparty: whatever it returns is
+ * appended after the status card.
  */
 export async function page(
     backend: string,
@@ -29,8 +31,9 @@ export async function page(
 
         if (extra) main.append(await extra({ mcp, main }));
 
-        // Everyday tools are the agent's business, not a form's; the admin ones are exactly the things
-        // a person came here to change. The daemon marks them, so this is a filter rather than a guess.
+        // Only daemon-marked tools become forms: `_meta["mcp-rust/admin"] === true` is the source of
+        // truth, so this filters instead of guessing. Everyday tools belong to the agents; the admin
+        // ones are what a person came here to change.
         const admin = (await mcp.tools()).filter(isAdmin);
         if (admin.length) {
             main.append(el("h2", {}, "Settings"));

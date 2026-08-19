@@ -1,5 +1,5 @@
-//! What botparty exists to prove: one daemon, one state, several sessions — and a page that hears about
-//! a change instead of asking for it.
+//! These tests exist to demonstrate botparty's reason for being: a single daemon sharing one state
+//! across many sessions, and a page that learns of changes by push, not by polling.
 
 use mcp::json;
 use mcp::testing::Daemon;
@@ -57,7 +57,8 @@ fn a_subscriber_is_told_when_the_list_changes_without_asking() {
     page.initialize();
     page.call("resources/subscribe", json!({ "uri": GUESTS }));
 
-    // The change arrives from somebody else entirely, which is the whole point.
+    // The page is not the one who changed anything; where the notification comes from is the point of
+    // this test.
     let mut agent = d.connect();
     agent.initialize();
     agent.text("join", json!({ "name": "claude" }));
@@ -78,7 +79,8 @@ fn nobody_is_told_about_a_resource_they_did_not_subscribe_to() {
     agent.initialize();
     agent.text("join", json!({ "name": "claude" }));
 
-    // Ask for something, so any notification that was going to arrive has had its chance to.
+    // Force a round trip first, so any notification that was destined for `quiet` has had time to
+    // land.
     quiet.call("tools/list", json!({}));
     assert!(
         quiet.notifications().is_empty(),
@@ -99,7 +101,8 @@ fn the_status_resource_counts_the_sessions_that_are_really_attached() {
         two.initialize();
         assert_eq!(two.resource(mcp::STATUS)["sessions"], 2);
     }
-    // `two` is closed; the daemon should have noticed rather than counting a ghost.
+    // `two` is gone now; the registry must have noticed. A closed session counted forever would be a
+    // ghost squatting in a slot.
     for _ in 0..50 {
         if one.resource(mcp::STATUS)["sessions"] == 1 {
             return;
@@ -152,8 +155,8 @@ fn a_watching_page_hears_about_an_admin_change_it_did_not_make() {
     assert_eq!(page.resource(mcp::STATUS)["topic"], "what we are all doing");
 }
 
-/// The plan's provisional figures were measured in Python; this is the real one, through the real path —
-/// read, parse, dispatch, reply, write — and it doubles as a regression guard. Printed with
+/// Real measurement where the plan only guessed (in Python): the full round trip — read, parse,
+/// dispatch, reply, write — over the genuine path, and a regression guard on top. Timings print with
 /// `cargo test -- --nocapture perf`.
 #[test]
 fn a_tool_call_costs_well_under_a_millisecond() {

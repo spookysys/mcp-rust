@@ -1,7 +1,7 @@
-//! Drives the real shim binary with a fake daemon, so what is tested is the thing agents run.
-//!
-//! The "daemon" is a `UnixListener` in the test process: the shim's whole job is to move bytes between
-//! a pipe and a socket, so anything on the other end of the socket will do.
+//! These tests exercise the compiled shim itself, not a re-implementation of it: each one spawns the
+//! real binary and has it talk to a pretend daemon. A pretend daemon only needs to be a
+//! `UnixListener` inside the test process — the shim moves bytes between a pipe and a socket, so
+//! whatever occupies the socket's far end is interchangeable.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -42,7 +42,8 @@ impl Drop for Fixture {
 }
 
 impl Fixture {
-    /// Start the shim pointed at our socket and accept its connection.
+    /// Start the shim against our socket and immediately accept the connection it dials, handing
+    /// back the child's stdio plus our end of the socket.
     fn start(&self, args: &[&str]) -> (Child, ChildStdin, BufReader<ChildStdout>, UnixStream) {
         let mut child = Command::new(SHIM)
             .args(args)
@@ -70,7 +71,8 @@ fn bytes_go_both_ways_unchanged() {
     let (mut child, mut stdin, mut stdout, daemon) = f.start(&[]);
     let mut from_daemon = BufReader::new(daemon.try_clone().unwrap());
 
-    // Exactly what the client wrote, byte for byte: the shim parses nothing, so it can change nothing.
+    // The daemon receives exactly the bytes the client sent — with no parser in the path, there is
+    // nothing that could rewrite them.
     let request = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#;
     writeln!(stdin, "{request}").unwrap();
     assert_eq!(read_line(&mut from_daemon), request);
@@ -88,8 +90,8 @@ fn nothing_of_ours_is_ever_added_to_the_stream() {
     let (mut child, mut stdin, _stdout, daemon) = f.start(&[]);
     let mut from_daemon = BufReader::new(daemon.try_clone().unwrap());
 
-    // The client's first message must be the daemon's first message. The shim has no handshake of its
-    // own — which door it connected to is what says whether admin tools exist.
+    // What the daemon should see first is the client's own `initialize` — the shim contributes no
+    // greeting. Whether the admin tools are offered is decided entirely by which socket it attached to.
     writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize"}}"#).unwrap();
     assert!(read_line(&mut from_daemon).contains("initialize"));
 
@@ -101,10 +103,11 @@ fn a_daemon_that_vanishes_mid_session_ends_the_shim_and_says_so_in_its_exit_code
     let f = fixture();
     let (mut child, _stdin, mut stdout, daemon) = f.start(&[]);
 
-    drop(daemon); // the daemon dies while the agent is still attached
+    drop(daemon); // the daemon collapses while the agent is still connected
 
-    // stdout closing is what the client reads as "the server is gone", so it must actually close
-    // rather than the shim sitting there holding it open.
+    // For the agent, a closed stdout is the sign the server is dead — so EOF must genuinely arrive.
+    // If the shim lingered holding the pipe open, the client would wait forever for a reply that
+    // never comes.
     let mut rest = String::new();
     stdout.read_to_string(&mut rest).unwrap();
     assert!(rest.is_empty(), "unexpected output: {rest:?}");
@@ -123,16 +126,16 @@ fn the_agent_letting_go_is_a_clean_exit() {
     let (mut child, stdin, _stdout, daemon) = f.start(&[]);
     let mut from_daemon = BufReader::new(daemon.try_clone().unwrap());
 
-    drop(stdin); // the agent closed us
+    drop(stdin); // the agent hangs up on us
 
-    // The daemon must see EOF — that is the shim's half-close, and it is what tells a real daemon the
-    // session is over while leaving it free to finish what it owes.
+    // The shim's half-close has to reach the daemon as EOF, and that EOF is precisely how a real
+    // daemon knows the session ended while it still owes a reply.
     let mut left = String::new();
     from_daemon.read_to_string(&mut left).unwrap();
     assert!(left.is_empty());
 
-    // Both handles must go: while any clone is open the socket is open, and the shim would sit here
-    // waiting for a reply that is never coming.
+    // Every descriptor has to drop. A single surviving clone keeps the socket open, and the shim
+    // would block here awaiting a reply nobody will ever send.
     drop(from_daemon);
     drop(daemon);
     assert_eq!(child.wait().unwrap().code(), Some(0));

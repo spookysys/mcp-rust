@@ -6,6 +6,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
-# No dependencies, and there is no reason for that to change: this program moves
-# bytes and never looks at them.
+# Deliberately no dependencies, and no excuse for adding one: this program
+# moves bytes and never so much as looks at them.
 [dependencies]
