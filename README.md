@@ -27,10 +27,15 @@ systemctl --user daemon-reload
 systemctl --user enable --now mcp-botparty.socket mcp-botparty-admin.socket
 ```
 
-**Daemons go in `libexec`, not `bin`.** `bin` is for what a person types, and nothing but systemd ever
-starts a daemon — `ExecStart` takes an absolute path and never consults `PATH`. Keeping them off `PATH`
-also means a stray tab-complete cannot start a second one by accident. Only `mcp_shim` belongs in `bin`:
-you run it to debug, and agents spawn it from their config.
+**Daemons go in `libexec`, not `bin`**, and the test is what an *accidental* invocation does. Typing
+`botparty` binds two sockets and becomes a service, so one stray tab-complete gets you a second daemon
+fighting over the same paths. Typing `mcp_shim` prints usage and exits. `PATH` is for programs whose
+accidental invocation is harmless.
+
+Nothing needs the daemons on `PATH` anyway: `ExecStart` takes an absolute path and never consults it,
+and agent registrations name `mcp_shim` by absolute path too — an agent launched from a desktop session
+may have almost no `PATH`, so a bare name there is a gamble. `mcp_shim` is in `bin` for one reason: you
+type it.
 
 The **sockets** are enabled, not the service: the first connection starts the daemon, and it may exit
 when idle without anything being lost. A backend that must keep running to receive (Signal) also enables
