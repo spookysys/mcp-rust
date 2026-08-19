@@ -1,6 +1,6 @@
 [Unit]
 Description=botparty MCP daemon
-Documentation=file://%h/.local/src/mcp-rust/AGENTS.md
+Documentation=https://github.com/spookysys/mcp-rust
 # Both doors, so whichever socket wakes the daemon it receives them both.
 Requires=mcp-botparty.socket mcp-botparty-admin.socket
 
