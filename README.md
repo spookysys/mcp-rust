@@ -76,8 +76,12 @@ echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"guests","a
   | mcp_shim botparty
 ```
 
-For an interactive session, `socat - UNIX-CONNECT:$XDG_RUNTIME_DIR/mcp-botparty.sock` (Fedora:
-`dnf install socat`) and paste lines.
+For an interactive session, `socat - UNIX-CONNECT:$XDG_RUNTIME_DIR/mcp-botparty.sock` and paste lines.
+
+One thing that looks like a bug and is not: a one-shot pipe closes the connection as soon as its input
+ends, so a `mcp://status` read that way can answer `"sessions": 0` — by the time the answer was
+computed, the asking connection had already gone. Hold the connection open to see the real count:
+`{ printf '%s\n' "$REQUEST"; sleep 2; } | socat - UNIX-CONNECT:…`
 
 ## Uninstall
 

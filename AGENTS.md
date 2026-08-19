@@ -58,6 +58,12 @@ Cockpit page ──────────────────────�
 - **Never use a wildcard against `~/.config/systemd/user/` or `~/.local/bin/`.** Other MCP daemons on
   this machine share the `mcp-` prefix in both, several as symlinks into another repo, so
   `rm ~/.config/systemd/user/mcp-*` makes systemd forget eleven live units. Name every file.
+- **A request outlives its connection.** If the caller disconnects while a tool is running, the tool
+  still runs to completion and its reply is written to a channel nobody reads. Harmless for a cheap
+  tool; for a mail sync it means work continues after the requester left. This is the second reason
+  `notifications/cancelled` lands with the first long-running tool, not later. It also means a one-shot
+  client (`echo … | mcp_shim x`) can see `sessions: 0` in its own status read — the count is correct and
+  the connection really had gone.
 - **A subscription means someone is watching.** Compute live figures only while a page is subscribed;
   no daemon runs a timer for a page nobody has open.
 
