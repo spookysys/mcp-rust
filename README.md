@@ -19,23 +19,22 @@ cargo test
 ## Install one backend
 
 ```sh
-install -d ~/.local/bin ~/.local/libexec/mcp
-install -m755 target/release/mcp_shim ~/.local/bin/          # you run this one
-install -m755 target/release/botparty ~/.local/libexec/mcp/  # systemd runs this one
+install -d ~/.local/libexec/mcp
+install -m755 target/release/{mcp_shim,botparty} ~/.local/libexec/mcp/
 install -m644 mcps/botparty/deploy/*.socket mcps/botparty/deploy/*.service ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user enable --now mcp-botparty.socket mcp-botparty-admin.socket
 ```
 
-**Daemons go in `libexec`, not `bin`**, and the test is what an *accidental* invocation does. Typing
-`botparty` binds two sockets and becomes a service, so one stray tab-complete gets you a second daemon
-fighting over the same paths. Typing `mcp_shim` prints usage and exits. `PATH` is for programs whose
-accidental invocation is harmless.
+**Nothing here goes on `PATH`.** Every caller uses an absolute path already: systemd's `ExecStart` never
+consults `PATH`, and an agent registration names `mcp_shim` in full — an agent launched from a desktop
+session may have almost no `PATH`, so a bare name there is a gamble. Putting a daemon on `PATH` would
+also mean a stray tab-complete could start a second one, fighting over the same sockets.
 
-Nothing needs the daemons on `PATH` anyway: `ExecStart` takes an absolute path and never consults it,
-and agent registrations name `mcp_shim` by absolute path too — an agent launched from a desktop session
-may have almost no `PATH`, so a bare name there is a gamble. `mcp_shim` is in `bin` for one reason: you
-type it.
+`mcp_shim` is no exception, tempting as it is: the only person who ever *types* it is someone developing
+this, and that is a personal convenience rather than a property of the software — make a symlink or an
+alias if you want one. If it ever grows a diagnostic a user would genuinely run when something is
+broken, that is the moment to reconsider, and not before.
 
 The **sockets** are enabled, not the service: the first connection starts the daemon, and it may exit
 when idle without anything being lost. A backend that must keep running to receive (Signal) also enables
@@ -55,25 +54,25 @@ needs no option: the admin surface is reached by name like anything else.
 
 ```sh
 # Claude Code
-claude mcp add botparty -- ~/.local/bin/mcp_shim botparty
+claude mcp add botparty -- ~/.local/libexec/mcp/mcp_shim botparty
 
 # ...or the admin surface, for setting accounts up from the agent. Register this one only
 # when you want it: the everyday socket keeps the model's tool list short, and keeps it
 # from wandering into an account change it misread a request for.
-claude mcp add botparty-admin -- ~/.local/bin/mcp_shim botparty-admin
+claude mcp add botparty-admin -- ~/.local/libexec/mcp/mcp_shim botparty-admin
 ```
 
 ```jsonc
 // OpenCode — ~/.config/opencode/opencode.jsonc
 "mcp": {
-  "botparty": { "type": "local", "command": ["/home/you/.local/bin/mcp_shim", "botparty"] }
+  "botparty": { "type": "local", "command": ["/home/you/.local/libexec/mcp/mcp_shim", "botparty"] }
 }
 ```
 
 ```toml
 # Codex — ~/.codex/config.toml
 [mcp_servers.botparty]
-command = "/home/you/.local/bin/mcp_shim"
+command = "/home/you/.local/libexec/mcp/mcp_shim"
 args = ["botparty"]
 ```
 
@@ -83,9 +82,10 @@ args = ["botparty"]
 answers comes back:
 
 ```sh
-echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | mcp_shim botparty
+S=~/.local/libexec/mcp/mcp_shim
+echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | $S botparty
 echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"guests","arguments":{}}}' \
-  | mcp_shim botparty
+  | ~/.local/libexec/mcp/mcp_shim botparty
 ```
 
 For an interactive session, `socat - UNIX-CONNECT:$XDG_RUNTIME_DIR/mcp-botparty.sock` and paste lines.
@@ -105,7 +105,7 @@ systemctl --user disable --now mcp-botparty.socket mcp-botparty-admin.socket
 rm ~/.config/systemd/user/mcp-botparty.socket \
    ~/.config/systemd/user/mcp-botparty-admin.socket \
    ~/.config/systemd/user/mcp-botparty.service
-rm ~/.local/libexec/mcp/botparty
+rm ~/.local/libexec/mcp/botparty ~/.local/libexec/mcp/mcp_shim
 systemctl --user daemon-reload
 ```
 

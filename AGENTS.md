@@ -55,7 +55,7 @@ Cockpit page ──────────────────────�
 - **The UI never reads a backend's SQLite.** The backend owns its schema and serves pages; two readers
   with private assumptions about WAL, `busy_timeout` and half-written rows is the bug family above.
 - **Large blobs go by path, not base64.** Same uid, same machine — that is what the boundary is for.
-- **Never use a wildcard against `~/.config/systemd/user/` or `~/.local/bin/`.** Other MCP daemons on
+- **Never use a wildcard against `~/.config/systemd/user/`.** Other MCP daemons on
   this machine share the `mcp-` prefix in both, several as symlinks into another repo, so
   `rm ~/.config/systemd/user/mcp-*` makes systemd forget eleven live units. Name every file.
 - **A request outlives its connection.** If the caller disconnects while a tool is running, the tool
@@ -96,15 +96,16 @@ need it to run.
 |---|---|
 | directory | `mcps/<name>/` |
 | binary | `<name>` — the `mcps/` path already says what it is |
-| installed to | `~/.local/libexec/mcp/<name>`; only `mcp_shim` goes in `~/.local/bin` |
+| installed to | `~/.local/libexec/mcp/` — the daemons and `mcp_shim` alike |
 | socket | `$XDG_RUNTIME_DIR/mcp-<name>.sock` |
 | units | `mcp-<name>.socket`, `mcp-<name>.service` |
 | config | `~/.config/mcp-<name>/env` (0600), environment only — there is no config-file parser |
 
-**`PATH` is for programs whose accidental invocation is harmless.** Running a daemon binds sockets and
-becomes a service, so a tab-complete must not be able to start one; running `mcp_shim` prints usage and
-exits. Nothing needs a daemon on `PATH` regardless — `ExecStart` and agent registrations both use
-absolute paths, since an agent started from a desktop session may have almost no `PATH`.
+**Nothing this project installs goes on `PATH`.** Every caller already uses an absolute path: systemd's
+`ExecStart` never consults `PATH`, and an agent registration names `mcp_shim` in full, because an agent
+started from a desktop session may have almost no `PATH`. `mcp_shim` is not an exception — the only
+person who types it is someone developing this, which is a personal convenience (make an alias) and not
+a property of the software. One rule with no exception beats one rule and a story about why.
 
 ## Layout
 
