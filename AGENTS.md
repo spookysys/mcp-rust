@@ -96,6 +96,7 @@ need it to run.
 |---|---|
 | directory | `mcps/<name>/` |
 | binary | `<name>` — the `mcps/` path already says what it is |
+| installed to | `~/.local/libexec/mcp/<name>` — a daemon is never typed, so it is not on `PATH`; only `mcp_shim` goes in `~/.local/bin` |
 | socket | `$XDG_RUNTIME_DIR/mcp-<name>.sock` |
 | units | `mcp-<name>.socket`, `mcp-<name>.service` |
 | config | `~/.config/mcp-<name>/env` (0600), environment only — there is no config-file parser |

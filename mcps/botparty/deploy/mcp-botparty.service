@@ -5,7 +5,7 @@ Documentation=file://%h/.local/src/mcp-rust/AGENTS.md
 Requires=mcp-botparty.socket mcp-botparty-admin.socket
 
 [Service]
-ExecStart=%h/.local/bin/botparty
+ExecStart=%h/.local/libexec/mcp/botparty
 EnvironmentFile=-%h/.config/mcp-botparty/env
 # Exit 2 is a usage or configuration error: retrying cannot fix it, and a restart loop
 # only hides it.

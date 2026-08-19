@@ -19,11 +19,18 @@ cargo test
 ## Install one backend
 
 ```sh
-install -m755 target/release/botparty target/release/mcp_shim ~/.local/bin/
+install -d ~/.local/bin ~/.local/libexec/mcp
+install -m755 target/release/mcp_shim ~/.local/bin/          # you run this one
+install -m755 target/release/botparty ~/.local/libexec/mcp/  # systemd runs this one
 install -m644 mcps/botparty/deploy/*.socket mcps/botparty/deploy/*.service ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user enable --now mcp-botparty.socket mcp-botparty-admin.socket
 ```
+
+**Daemons go in `libexec`, not `bin`.** `bin` is for what a person types, and nothing but systemd ever
+starts a daemon — `ExecStart` takes an absolute path and never consults `PATH`. Keeping them off `PATH`
+also means a stray tab-complete cannot start a second one by accident. Only `mcp_shim` belongs in `bin`:
+you run it to debug, and agents spawn it from their config.
 
 The **sockets** are enabled, not the service: the first connection starts the daemon, and it may exit
 when idle without anything being lost. A backend that must keep running to receive (Signal) also enables
@@ -93,7 +100,7 @@ systemctl --user disable --now mcp-botparty.socket mcp-botparty-admin.socket
 rm ~/.config/systemd/user/mcp-botparty.socket \
    ~/.config/systemd/user/mcp-botparty-admin.socket \
    ~/.config/systemd/user/mcp-botparty.service
-rm ~/.local/bin/botparty
+rm ~/.local/libexec/mcp/botparty
 systemctl --user daemon-reload
 ```
 

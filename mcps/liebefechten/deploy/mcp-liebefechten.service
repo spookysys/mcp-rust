@@ -5,7 +5,7 @@ Documentation=file://%h/.local/src/mcp-rust/AGENTS.md
 Requires=mcp-liebefechten.socket mcp-liebefechten-admin.socket
 
 [Service]
-ExecStart=%h/.local/bin/liebefechten
+ExecStart=%h/.local/libexec/mcp/liebefechten
 EnvironmentFile=-%h/.config/mcp-liebefechten/env
 # Exit 2 is a usage or configuration error: retrying cannot fix it, and a restart loop
 # only hides it.
