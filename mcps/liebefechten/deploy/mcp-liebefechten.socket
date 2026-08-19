@@ -6,6 +6,7 @@ ListenStream=%t/mcp-liebefechten.sock
 # The daemon reads LISTEN_FDNAMES to tell its two doors apart: the order systemd passes
 # them in is not ours to assume.
 FileDescriptorName=everyday
+SocketMode=0600
 Service=mcp-liebefechten.service
 
 [Install]
