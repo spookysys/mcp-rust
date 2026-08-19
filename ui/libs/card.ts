@@ -1,0 +1,44 @@
+// The status card. Every backend has one without asking for it, because the spine synthesises
+// `mcp://status` from its `status()` and adds what only the spine knows: name, version, sessions.
+
+import { el, fill } from "./dom.ts";
+import type { Mcp } from "./mcp.ts";
+
+const STATUS = "mcp://status";
+
+export async function statusCard(mcp: Mcp): Promise<HTMLElement> {
+    const card = el("section", { class: "card" });
+    const draw = async () => {
+        const status = await mcp.resource(STATUS);
+        const { name, version, sessions, ...rest } = status ?? {};
+        fill(
+            card,
+            el(
+                "h2",
+                {},
+                String(name ?? "unknown"),
+                el("span", { class: "muted" }, ` ${version ?? ""}`),
+            ),
+            el(
+                "dl",
+                {},
+                ...rows({
+                    sessions: `${sessions ?? 0} attached`,
+                    ...rest,
+                }),
+            ),
+        );
+    };
+    // Watched, not polled: the daemon says when this changed.
+    await mcp.watch(STATUS, () => {
+        draw().catch(() => {});
+    });
+    return card;
+}
+
+function rows(fields: Record<string, unknown>): HTMLElement[] {
+    return Object.entries(fields).flatMap(([key, value]) => [
+        el("dt", {}, key.replace(/_/g, " ")),
+        el("dd", {}, typeof value === "object" ? JSON.stringify(value) : String(value)),
+    ]);
+}

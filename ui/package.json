@@ -1,0 +1,10 @@
+{
+  "name": "mcp-ui",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "bun run build.ts",
+    "watch": "bun run build.ts --watch",
+    "check": "tsc --noEmit"
+  }
+}

@@ -1,0 +1,35 @@
+/* Deliberately small and unbranded. Cockpit's own look comes from PatternFly, which we neither adopt
+   nor fight: these rules only lay things out, so a page still reads correctly inside its shell. */
+:root { color-scheme: light dark; }
+
+main { font: 1rem/1.5 system-ui, sans-serif; margin: 0 auto; max-width: 46rem; padding: 1.5rem; }
+h2 { font-size: 1.25rem; margin: 0 0 .5rem; }
+h3 { font-size: 1rem; margin: 0 0 .25rem; }
+.muted { color: color-mix(in srgb, currentColor 55%, transparent); font-weight: 400; }
+
+.card, form, .problem { border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+    border-radius: .5rem; margin-bottom: 1rem; padding: 1rem; }
+
+dl { display: grid; gap: .25rem 1rem; grid-template-columns: auto 1fr; margin: 0; }
+dt { color: color-mix(in srgb, currentColor 60%, transparent); }
+dd { margin: 0; }
+
+label { display: block; margin: .75rem 0; }
+label span { display: block; font-size: .875rem; margin-bottom: .25rem; }
+.required { color: color-mix(in srgb, currentColor 50%, transparent); font-style: normal; }
+input, select { border: 1px solid color-mix(in srgb, currentColor 30%, transparent);
+    border-radius: .25rem; font: inherit; padding: .35rem .5rem; width: 100%; }
+input[type="checkbox"] { width: auto; }
+button { border: 0; border-radius: .25rem; cursor: pointer; font: inherit;
+    padding: .4rem .9rem; }
+
+.answer:empty { display: none; }
+.answer { background: color-mix(in srgb, currentColor 8%, transparent); border-radius: .25rem;
+    margin: .75rem 0 0; padding: .5rem .75rem; }
+.answer.failed { background: color-mix(in srgb, #c00 18%, transparent); }
+
+ul.guests { list-style: none; margin: 0; padding: 0; }
+ul.guests li { border-bottom: 1px solid color-mix(in srgb, currentColor 12%, transparent);
+    padding: .35rem 0; }
+ul.guests li:last-child { border-bottom: 0; }
+.empty { color: color-mix(in srgb, currentColor 55%, transparent); }

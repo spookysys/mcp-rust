@@ -10,6 +10,9 @@ use crate::{Ctx, Mcp, Resource, STATUS, subs};
 /// Newest first. Negotiation is no more than answering the client's own version when we know it.
 const PROTOCOLS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
+/// Marks an admin tool in `tools/list`. Prefixed, as the spec asks of `_meta` keys.
+const ADMIN_META: &str = "mcp-rust/admin";
+
 const METHOD_NOT_FOUND: i32 = -32601;
 const INVALID_PARAMS: i32 = -32602;
 
@@ -52,6 +55,11 @@ pub(crate) fn answer<T: Mcp>(req: &Value, session: &Session) -> Option<Value> {
                     "name": t.name,
                     "description": t.description,
                     "inputSchema": (t.schema)(),
+                    // `_meta` is the spec's place for implementation-specific data. A page needs to
+                    // know which tools are the admin ones so it can offer them as settings, and the
+                    // daemon is the only thing that knows — asking it beats deducing it by comparing
+                    // two connections' tool lists.
+                    "_meta": { ADMIN_META: t.admin },
                 }))
                 .collect::<Vec<_>>(),
         })),
@@ -317,6 +325,21 @@ mod tests {
         assert!(agent.contains(&"open".to_owned()));
         assert!(!agent.contains(&"shut".to_owned()), "{agent:?}");
         assert!(tool_names(true).contains(&"shut".to_owned()));
+    }
+
+    #[test]
+    fn tools_list_says_which_tools_are_admin_so_a_page_need_not_guess() {
+        let listed = ask("tools/list", json!({}), true);
+        let tools = listed["result"]["tools"].as_array().unwrap();
+        let flag = |name: &str| {
+            tools
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap_or_else(|| panic!("{name} missing"))["_meta"][super::ADMIN_META]
+                .clone()
+        };
+        assert_eq!(flag("shut"), json!(true));
+        assert_eq!(flag("open"), json!(false));
     }
 
     #[test]
