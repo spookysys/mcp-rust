@@ -51,16 +51,24 @@ pub(crate) fn answer<T: Mcp>(req: &Value, session: &Session) -> Option<Value> {
             "tools": T::tools()
                 .iter()
                 .filter(|t| session.admin || !t.admin)
-                .map(|t| json!({
-                    "name": t.name,
-                    "description": t.description,
-                    "inputSchema": (t.schema)(),
-                    // `_meta` is the spec's place for implementation-specific data. A page needs to
-                    // know which tools are the admin ones so it can offer them as settings, and the
-                    // daemon is the only thing that knows — asking it beats deducing it by comparing
-                    // two connections' tool lists.
-                    "_meta": { ADMIN_META: t.admin },
-                }))
+                .map(|t| {
+                    let mut listed = json!({
+                        "name": t.name,
+                        "description": t.description,
+                        "inputSchema": (t.schema)(),
+                    });
+                    // `_meta` is the spec's place for implementation-specific data, and a page does
+                    // need to know which tools are the admin ones so it can offer them as settings.
+                    // Only ever written when true, which means only ever on an admin connection: on
+                    // the everyday socket every remaining tool is non-admin by construction, so the
+                    // field would carry no information while costing ~30 bytes per tool in every
+                    // context window that lists them — and quietly advertising that an admin surface
+                    // exists.
+                    if t.admin {
+                        listed["_meta"] = json!({ ADMIN_META: true });
+                    }
+                    listed
+                })
                 .collect::<Vec<_>>(),
         })),
         "tools/call" => call_tool::<T>(params, session),
@@ -331,15 +339,17 @@ mod tests {
     fn tools_list_says_which_tools_are_admin_so_a_page_need_not_guess() {
         let listed = ask("tools/list", json!({}), true);
         let tools = listed["result"]["tools"].as_array().unwrap();
-        let flag = |name: &str| {
+        let listed = |name: &str| {
             tools
                 .iter()
                 .find(|t| t["name"] == name)
-                .unwrap_or_else(|| panic!("{name} missing"))["_meta"][super::ADMIN_META]
+                .unwrap_or_else(|| panic!("{name} missing"))
                 .clone()
         };
-        assert_eq!(flag("shut"), json!(true));
-        assert_eq!(flag("open"), json!(false));
+        assert_eq!(listed("shut")["_meta"][super::ADMIN_META], json!(true));
+        // Absent, not false: on an agent connection no tool is admin, so the field would be noise in
+        // every listing. A page reads it as "=== true", which absence answers correctly.
+        assert_eq!(listed("open").get("_meta"), None);
     }
 
     #[test]
