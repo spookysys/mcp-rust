@@ -40,16 +40,25 @@ pub(crate) fn answer<T: Mcp>(req: &Value, session: &Session) -> Option<Value> {
     let params = req.get("params").unwrap_or(&Value::Null);
 
     let result = match method {
-        "initialize" => Ok(json!({
-            "protocolVersion": negotiate(params),
-            "capabilities": {
-                "tools": {},
-                "resources": { "subscribe": true, "listChanged": false },
-            },
-            "serverInfo": { "name": T::NAME, "version": T::VERSION },
-            // Present only when the backend has instructions; never an empty string in the payload.
-            "instructions": T::instructions(),
-        })),
+        "initialize" => {
+            let mut result = json!({
+                "protocolVersion": negotiate(params),
+                "capabilities": {
+                    "tools": {},
+                    "resources": { "subscribe": true, "listChanged": false },
+                },
+                "serverInfo": { "name": T::NAME, "version": T::VERSION },
+            });
+            // Absent, not null, when a backend stays silent. `instructions` is an optional *string*
+            // in the schema, so a null is a type error — and a strict client rejects the whole
+            // handshake over it, which is a dead server rather than a missing hint. Writing
+            // `"instructions": T::instructions()` inside the literal above emits exactly that null,
+            // because `json!` renders `None` rather than dropping the key.
+            if let Some(text) = T::instructions() {
+                result["instructions"] = json!(text);
+            }
+            Ok(result)
+        }
         "ping" => Ok(json!({})),
 
         "tools/list" => Ok(json!({
@@ -324,6 +333,42 @@ mod tests {
             None,
         );
         assert_eq!(unknown["result"]["protocolVersion"], PROTOCOLS[0]);
+    }
+
+    /// A backend that does have something to say, to prove the field still arrives when it should.
+    struct Talkative;
+    impl Mcp for Talkative {
+        const NAME: &'static str = "talkative";
+        const VERSION: &'static str = "1.0.0";
+        fn doors() -> &'static [Door] {
+            DOORS
+        }
+        fn instructions() -> Option<&'static str> {
+            Some("mind the step")
+        }
+    }
+
+    /// A silent backend must **omit** `instructions`, never send `null`.
+    ///
+    /// `instructions` is an optional string in the schema, so a null is a type error, and a strict
+    /// client refuses the entire handshake over it — the server is simply dead, with no hint that one
+    /// unset field did it. This shipped broken: `json!` renders `None` as `null` rather than dropping
+    /// the key, so every backend that never set instructions was unusable.
+    #[test]
+    fn a_backend_with_nothing_to_say_omits_instructions_rather_than_nulling_it() {
+        let quiet = ask("initialize", json!({}), None);
+        assert_eq!(quiet["result"].get("instructions"), None, "{quiet}");
+
+        let req = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} });
+        let loud = answer::<Talkative>(
+            &req,
+            &Session {
+                door: door(None),
+                id: 7,
+            },
+        )
+        .expect("a request must be answered");
+        assert_eq!(loud["result"]["instructions"], "mind the step");
     }
 
     #[test]
