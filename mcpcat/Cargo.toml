@@ -1,5 +1,5 @@
 [package]
-name = "mcp_shim"
+name = "mcpcat"
 description = "Pipes an MCP client's stdio to a per-user backend daemon over a Unix socket."
 version.workspace = true
 edition.workspace = true
@@ -7,5 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 
 # Deliberately no dependencies, and no excuse for adding one: this program
-# moves bytes and never so much as looks at them.
+# moves bytes and never so much as looks at them. The emptiness is also the
+# argument for keeping it over `ncat -U`, which links twelve libraries and
+# costs about five times the memory for each session.
 [dependencies]

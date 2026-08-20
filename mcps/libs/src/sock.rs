@@ -7,7 +7,7 @@
 //!
 //! Normally systemd's `.socket` units hold the listeners and pass them to us at startup, which is what
 //! lets the daemon sleep idle and be woken by the first connection. We also support binding the paths
-//! ourselves (the by-hand path), and both have to keep working or `mcp_shim`'s error hints will lie.
+//! ourselves (the by-hand path), and both have to keep working or `mcpcat`'s error hints will lie.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::io::FromRawFd;

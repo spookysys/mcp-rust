@@ -6,5 +6,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+# The executable carries the daemon `d`, so `~/.local/libexec/mcp/` says plainly which files are
+# daemons and which is the thing you dial. The package keeps the plain name, matching `mcps/botparty/`,
+# and `Mcp::NAME` is untouched — so every socket, unit and door name is unaffected.
+[[bin]]
+name = "botpartyd"
+path = "src/main.rs"
+
 [dependencies]
 mcp = { workspace = true }

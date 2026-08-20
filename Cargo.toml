@@ -1,8 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["mcp_shim", "mcps/*", "xtask"]
+members = ["mcpcat", "mcps/*", "xtask"]
 # xtask is dev tooling, not a deliverable — keep it out of a plain `cargo build`.
-default-members = ["mcp_shim", "mcps/*"]
+default-members = ["mcpcat", "mcps/*"]
 
 [workspace.package]
 version = "0.1.0"

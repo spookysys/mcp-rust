@@ -7,7 +7,7 @@
 //! here means the real thing works.
 //!
 //! ```ignore
-//! let daemon = Daemon::start(env!("CARGO_BIN_EXE_botparty"), "botparty");
+//! let daemon = Daemon::start(env!("CARGO_BIN_EXE_botpartyd"), "botparty");
 //! let mut conn = daemon.connect();          // or door("admin") for a named one
 //! conn.initialize();
 //! assert_eq!(conn.call("tools/call", json!({ "name": "guests" }))["result"]["isError"], false);
@@ -53,7 +53,7 @@ impl Daemon {
             .env("XDG_RUNTIME_DIR", &dir)
             // Strip every listener systemd might have passed: the daemon must bind its own sockets.
             // Both construction paths have to work — the units use the handed-over one, these tests
-            // exercise the by-hand one — or `mcp_shim`'s error hints start lying.
+            // exercise the by-hand one — or `mcpcat`'s error hints start lying.
             .env_remove("LISTEN_FDS")
             .env_remove("LISTEN_PID")
             .stdin(Stdio::null())
@@ -102,7 +102,7 @@ impl Drop for Daemon {
     }
 }
 
-/// A single session against a daemon: the same object an agent's `mcp_shim` or a page holds.
+/// A single session against a daemon: the same object an agent's `mcpcat` or a page holds.
 pub struct Conn {
     stream: UnixStream,
     reader: BufReader<UnixStream>,

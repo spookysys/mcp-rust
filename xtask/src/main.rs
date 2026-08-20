@@ -65,7 +65,7 @@ fn home() -> PathBuf {
     PathBuf::from(std::env::var("HOME").expect("HOME"))
 }
 
-/// Where the shim and the daemons land. Deliberately not a `bin` dir: nothing here is for typing at
+/// Where `mcpcat` and the daemons land. Deliberately not a `bin` dir: nothing here is for typing at
 /// a prompt, and a daemon that sits on `PATH` is one tab-complete away from a second copy of itself.
 fn libexec() -> PathBuf {
     home().join(".local/libexec/mcp")
@@ -124,11 +124,14 @@ fn install(chosen: &[String], ui: bool) -> Result<(), String> {
     fs::create_dir_all(libexec()).map_err(|e| format!("{}: {e}", libexec().display()))?;
     fs::create_dir_all(units()).map_err(|e| format!("{}: {e}", units().display()))?;
 
-    // One front binary for them all — drop the shim beside the backends it fronts.
-    place(&target.join("mcp_shim"), &libexec().join("mcp_shim"), 0o755)?;
+    // One front binary for them all — drop it beside the daemons it fronts.
+    place(&target.join("mcpcat"), &libexec().join("mcpcat"), 0o755)?;
 
     for name in chosen {
-        place(&target.join(name), &libexec().join(name), 0o755)?;
+        // The daemon carries a `d`, so the directory says which files are daemons and which is the
+        // one you dial. The package keeps the plain name; only the executable is `<name>d`.
+        let daemon = format!("{name}d");
+        place(&target.join(&daemon), &libexec().join(&daemon), 0o755)?;
         for unit in unit_files(name) {
             place(
                 &root().join(format!("mcps/{name}/deploy/{unit}")),
@@ -168,7 +171,7 @@ fn install(chosen: &[String], ui: bool) -> Result<(), String> {
     }
 
     println!("\nRegister with an agent:\n");
-    let shim = libexec().join("mcp_shim");
+    let mcpcat = libexec().join("mcpcat");
     for name in chosen {
         // One line per door, because each door is its own MCP: register against the one that agent
         // should have, not against all of them.
@@ -177,12 +180,12 @@ fn install(chosen: &[String], ui: bool) -> Result<(), String> {
                 Some(door) => format!("{name}-{door}"),
                 None => name.clone(),
             };
-            println!("  claude mcp add {target} -- {} {target}", shim.display());
+            println!("  claude mcp add {target} -- {} {target}", mcpcat.display());
         }
     }
     println!(
-        "\nOpenCode: {{\"type\": \"local\", \"command\": [\"{}\", \"<backend>\"]}}",
-        shim.display()
+        "\nOpenCode: {{\"type\": \"local\", \"command\": [\"{}\", \"<backend-door>\"]}}",
+        mcpcat.display()
     );
     Ok(())
 }
@@ -201,20 +204,20 @@ fn uninstall(chosen: &[String]) -> Result<(), String> {
         for unit in unit_files(name) {
             remove(&units().join(unit));
         }
-        remove(&libexec().join(name));
+        remove(&libexec().join(format!("{name}d")));
         remove(&cockpit().join(name));
     }
 
-    // The shim survives as long as any remaining backend still shuttles traffic through it.
+    // `mcpcat` survives as long as any remaining backend still shuttles traffic through it.
     let left: Vec<String> = backends()
         .into_iter()
         .filter(|b| !chosen.contains(b))
-        .filter(|b| libexec().join(b).exists())
+        .filter(|b| libexec().join(format!("{b}d")).exists())
         .collect();
     if left.is_empty() {
-        remove(&libexec().join("mcp_shim"));
+        remove(&libexec().join("mcpcat"));
     } else {
-        println!("kept mcp_shim: still used by {left:?}");
+        println!("kept mcpcat: still used by {left:?}");
     }
 
     run("systemctl", &["--user", "daemon-reload"])
@@ -227,7 +230,7 @@ fn status(chosen: &[String]) -> Result<(), String> {
         "backend", "installed", "sockets", "daemon", "page"
     );
     for name in chosen {
-        let installed = libexec().join(name).exists();
+        let installed = libexec().join(format!("{name}d")).exists();
         let units = socket_units(name);
         // Every door must be up. One dead socket is the whole daemon refusing to start, so reporting
         // a partial set as healthy would be the exact lie this column exists to prevent.

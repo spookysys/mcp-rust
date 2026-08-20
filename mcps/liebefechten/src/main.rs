@@ -202,7 +202,7 @@ const SETTINGS: &[Tool] = &[
     ),
 ];
 
-/// No bare door on purpose: there is no sensible "everything" surface here, so `mcp_shim liebefechten`
+/// No bare door on purpose: there is no sensible "everything" surface here, so `mcpcat liebefechten`
 /// reaches nothing and you name the door you want.
 const DOORS: &[Door] = &[
     Door::new(Some("readonly"), READ),

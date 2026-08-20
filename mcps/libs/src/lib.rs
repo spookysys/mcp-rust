@@ -72,7 +72,7 @@ pub trait Mcp {
 ///
 /// **Nothing in this crate knows what "admin" means.** A door named `admin` is a convention among the
 /// people who write backends and the page that opens it, not a mode the lib implements. Each door is
-/// simply its own MCP: `mcp_shim` dials it by name and an agent registers against the one it should
+/// simply its own MCP: `mcpcat` dials it by name and an agent registers against the one it should
 /// have. Which door a connection arrived on is decided by the kernel, recorded nowhere on the wire and
 /// never re-confirmed, so there is nothing for a caller to claim or spoof.
 pub struct Door {
@@ -205,7 +205,7 @@ impl Resource {
 /// Serve `T` on its doors until the process dies; the type is `!` because it never returns.
 ///
 /// A startup failure prints to stderr and exits — it never falls back. A daemon that is alive but not
-/// listening where `mcp_shim` goes looking is harder to diagnose than one that is plainly down.
+/// listening where `mcpcat` goes looking is harder to diagnose than one that is plainly down.
 pub fn run<T: Mcp>() -> ! {
     sock::serve::<T>()
 }

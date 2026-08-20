@@ -5,7 +5,7 @@ agent session and the web page talk to the same Unix socket. No Rust process spe
 web thing is a Cockpit page, and it dials the same socket as everyone else.
 
 ```
-agent ──stdio──▶ mcp_shim <name> ──▶ $XDG_RUNTIME_DIR/mcp-<name>.sock ──▶ the daemon
+agent ──stdio──▶ mcpcat <name>-<door> ──▶ $XDG_RUNTIME_DIR/mcp-<name>-<door>.sock ──▶ the daemon
 Cockpit page ──────────────────────▶ the same socket, directly
 ```
 
@@ -29,7 +29,7 @@ things to three places, none of them `PATH`:
 
 | what | where | why |
 |---|---|---|
-| `mcp_shim` + the daemons | `~/.local/libexec/mcp/` | nothing here is meant to be typed; a daemon on `PATH` is a stray tab-complete away from a second copy of itself |
+| `mcpcat` + the daemons (`botpartyd`, `liebefechtend`) | `~/.local/libexec/mcp/` | nothing here is meant to be typed; a daemon on `PATH` is a stray tab-complete away from a second copy of itself |
 | systemd units | `~/.config/systemd/user/` | one socket per door + one service per backend |
 | Cockpit pages | `$XDG_DATA_HOME/cockpit/<backend>/` | built with `bun`; skipped if bun is missing |
 
@@ -52,8 +52,8 @@ on it. Liebefechten has four:
 
 Doors do not nest, and none is a superset of another. You register an agent against the door it should
 have; an agent that needs two registers twice. That buys three things: each tool list stays short and
-sharp, the sockets can carry different permissions, and the shim still needs no option, since a door
-is just another name (`mcp_shim <name>-<door>`).
+sharp, the sockets can carry different permissions, and `mcpcat` still needs no option, since a door
+is just another name (`mcpcat <name>-<door>`).
 
 The `readonly`/`live` split is the one that earns the design. *Offline reads are never gated on the
 network* stops being a rule someone has to remember and becomes structural — an agent on `readonly`
@@ -64,47 +64,63 @@ Simpler backends want fewer. Botparty has two: a bare `mcp-botparty.sock` for th
 
 ## Tell an agent about it
 
+`mcpcat` connects a client's stdio to a door's socket. It does the same work as `ncat -U <socket>`,
+but it is smaller. A client can start a program, and no client we use can open a socket, so this
+program is the missing part.
+
 ```sh
 # Claude Code — one line per door you want that agent to have.
-claude mcp add botparty -- ~/.local/libexec/mcp/mcp_shim botparty
+claude mcp add botparty -- ~/.local/libexec/mcp/mcpcat botparty
 
 # Reading chat history, with no way to send anything or touch the network.
-claude mcp add liebefechten-readonly -- ~/.local/libexec/mcp/mcp_shim liebefechten-readonly
+claude mcp add liebefechten-readonly -- ~/.local/libexec/mcp/mcpcat liebefechten-readonly
 
 # The admin door, only if you want it — leaving it out keeps the model's tool list short and keeps it
 # out of account changes it might misread.
-claude mcp add liebefechten-admin -- ~/.local/libexec/mcp/mcp_shim liebefechten-admin
+claude mcp add liebefechten-admin -- ~/.local/libexec/mcp/mcpcat liebefechten-admin
 ```
 
 ```jsonc
 // OpenCode — ~/.config/opencode/opencode.jsonc
 "mcp": {
-  "botparty": { "type": "local", "command": ["/home/you/.local/libexec/mcp/mcp_shim", "botparty"] }
+  "botparty": { "type": "local", "command": ["/home/you/.local/libexec/mcp/mcpcat", "botparty"] }
 }
 ```
 
 ```toml
 # Codex — ~/.codex/config.toml
 [mcp_servers.botparty]
-command = "/home/you/.local/libexec/mcp/mcp_shim"
+command = "/home/you/.local/libexec/mcp/mcpcat"
 args = ["botparty"]
 ```
 
 ## Talk to it by hand
 
-`mcp_shim` is also the debug client: everything you pipe in reaches the daemon, everything it answers
+`mcpcat` is also the debug client: everything you pipe in reaches the daemon, everything it answers
 comes back out.
 
 ```sh
-S=~/.local/libexec/mcp/mcp_shim
+S=~/.local/libexec/mcp/mcpcat
 echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | $S botparty
 echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"guests","arguments":{}}}' \
-  | ~/.local/libexec/mcp/mcp_shim botparty
+  | ~/.local/libexec/mcp/mcpcat botparty
 ```
 
-For something interactive, `socat - UNIX-CONNECT:$XDG_RUNTIME_DIR/mcp-botparty.sock` and paste lines.
+Stock tools do the same thing, and `mcpcat -U <socket>` accepts the `ncat` spelling so a command
+written for one works with the other:
 
-A quirk that is correct, not a bug: a one-shot pipe (`echo … | mcp_shim x`) disconnects the moment the
+```sh
+S=$XDG_RUNTIME_DIR/mcp-liebefechten-readonly.sock
+echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | ncat -U "$S"
+echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | socat -t60 STDIO "UNIX-CONNECT:$S"
+```
+
+Give `socat` the `-t60` option. Without it, `socat` closes the connection 0.5 seconds after the input
+ends, and a tool that operates for more time than that loses its result. Do not use the `ncat
+--no-shutdown` option: the daemon then never sees the end of the input, and the command stops and
+waits. For an interactive session, use `socat -t60 - UNIX-CONNECT:$S` and type lines into it.
+
+A quirk that is correct, not a bug: a one-shot pipe (`echo … | mcpcat x`) disconnects the moment the
 input ends, so a `mcp://status` read through it can answer `"sessions": 0` — by the time the answer was
 computed, the asking connection was already gone. Keep the connection open to see the real count:
 `{ printf '%s\n' "$REQUEST"; sleep 2; } | socat - UNIX-CONNECT:…`
@@ -115,7 +131,7 @@ computed, the asking connection was already gone. Keep the connection open to se
 cargo xtask uninstall <backend>
 ```
 
-It disables the sockets, removes every file **by name**, drops the Cockpit page, and keeps `mcp_shim`
+It disables the sockets, removes every file **by name**, drops the Cockpit page, and keeps `mcpcat`
 as long as any leftover backend reaches through it. Never a wildcard: other MCP daemons on this
 machine share the `mcp-` prefix in `~/.config/systemd/user/` (several as symlinks into another repo),
 so a wildcard would make systemd forget eleven live units. `xtask` names files from the backends in

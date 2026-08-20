@@ -30,7 +30,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "mcp_shim"
+name = "mcpcat"
 version = "0.1.0"
 
 [[package]]

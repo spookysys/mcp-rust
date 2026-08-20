@@ -6,7 +6,7 @@ Documentation=https://github.com/spookysys/mcp-rust
 Requires=mcp-liebefechten-readonly.socket mcp-liebefechten-live.socket mcp-liebefechten-caption.socket mcp-liebefechten-admin.socket
 
 [Service]
-ExecStart=%h/.local/libexec/mcp/liebefechten
+ExecStart=%h/.local/libexec/mcp/liebefechtend
 EnvironmentFile=-%h/.config/mcp-liebefechten/env
 # Exit 2 means the daemon is misconfigured, not that it crashed: retrying cannot cure it, and a
 # restart loop would only paper over it.

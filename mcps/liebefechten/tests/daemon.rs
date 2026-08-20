@@ -8,7 +8,7 @@ use mcp::json;
 use mcp::testing::Daemon;
 
 fn daemon() -> Daemon {
-    Daemon::start(env!("CARGO_BIN_EXE_liebefechten"), "liebefechten")
+    Daemon::start(env!("CARGO_BIN_EXE_liebefechtend"), "liebefechten")
 }
 
 #[test]
@@ -141,7 +141,7 @@ fn a_failing_tool_reaches_the_caller_as_a_readable_result() {
 #[test]
 fn a_second_daemon_refuses_rather_than_stealing_the_socket() {
     let d = daemon();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_liebefechten"))
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_liebefechtend"))
         .env("XDG_RUNTIME_DIR", &d.dir)
         .env_remove("LISTEN_FDS")
         .output()

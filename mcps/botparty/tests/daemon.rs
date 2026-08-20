@@ -7,7 +7,7 @@ use mcp::testing::Daemon;
 const GUESTS: &str = "mcp://guests";
 
 fn daemon() -> Daemon {
-    Daemon::start(env!("CARGO_BIN_EXE_botparty"), "botparty")
+    Daemon::start(env!("CARGO_BIN_EXE_botpartyd"), "botparty")
 }
 
 #[test]

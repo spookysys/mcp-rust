@@ -28,7 +28,7 @@ The project has three moving parts:
 
 - `mcps/libs/` (the `mcp` crate) — the **spine** every backend is built on;
 - `mcps/botparty`, `mcps/liebefechten` — concrete **backends**;
-- `mcp_shim/` — a tiny bridge so agents can reach the daemons;
+- `mcpcat/` — a tiny relay so agents can reach the daemons;
 - `xtask/` — install/uninstall/status as `cargo xtask`; `ui/` — the Cockpit web surface.
 
 ---
@@ -36,18 +36,18 @@ The project has three moving parts:
 ## 2. The big picture
 
 ```
-agent ──stdio──▶ mcp_shim <name> ──▶ $XDG_RUNTIME_DIR/mcp-<name>.sock ──▶ the daemon
-Cockpit page ──────────────────────▶ the same socket, directly (no shim)
+agent ──stdio──▶ mcpcat <name>-<door> ──▶ $XDG_RUNTIME_DIR/mcp-<name>-<door>.sock ──▶ the daemon
+Cockpit page ──────────────────────▶ the same socket, directly (no mcpcat)
 ```
 
 Read it left to right:
 
 - An **agent** (Claude Code, OpenCode, Codex, …) speaks MCP over stdio.
-- `mcp_shim` is a pure pipe between that stdio and a **Unix socket**. It parses nothing; it just moves
+- `mcpcat` is a pure pipe between that stdio and a **Unix socket**. It parses nothing; it just moves
   bytes. (An MCP client can talk stdio or HTTP and nothing else — it cannot dial a Unix socket, so this
   bridge is why any agent can reach any backend.)
 - The **daemon** listens on the socket. Everything we write ourselves — the Cockpit page above all —
-  connects to that same socket directly, no shim.
+  connects to that same socket directly, no mcpcat.
 
 Three consequences you'll meet again and again:
 
@@ -71,7 +71,7 @@ no answer. The relevant methods: `initialize` (version negotiation + handshake),
 so nothing else is answered.
 
 Because the framing is just "lines of JSON", and because both the agent side and the socket side use
-the same framing, `mcp_shim` has nothing to translate. That's the entire trick of the whole project:
+the same framing, `mcpcat` has nothing to translate. That's the entire trick of the whole project:
 **no HTTP anywhere in the Rust, and no per-session server.**
 
 ---
@@ -86,7 +86,7 @@ file descriptors. So the daemon *never* starts before someone needs it, and may 
 anything being lost — the sockets outlive the process. "The first connection starts it" is literal.
 
 **By hand (what the tests use).** With no `LISTEN_PID`/`LISTEN_FDS`, the daemon binds the socket paths
-itself in `$XDG_RUNTIME_DIR`. Both paths have to keep working, or the shim's error hints would lie —
+itself in `$XDG_RUNTIME_DIR`. Both paths have to keep working, or `mcpcat`'s error hints would lie —
 so the tests exercise the by-hand path and the systemd units exercise the handed-over one.
 
 One subtlety in the systemd handover: the daemon gets **one socket per door** and must tell them apart.
@@ -102,7 +102,7 @@ systemd names the descriptor after the unit file, `.socket` suffix and all.
 ## 5. Doors: several MCPs, one daemon
 
 A backend declares one or more **doors**. A door is a socket suffix plus the tools served on it, and
-each one is its own MCP — `mcp_shim` dials it by name and an agent registers against the one it should
+each one is its own MCP — `mcpcat` dials it by name and an agent registers against the one it should
 have. Liebefechten declares four:
 
 | socket | tools |
@@ -114,14 +114,14 @@ have. Liebefechten declares four:
 
 Botparty wants fewer: a **bare** door (`mcp-botparty.sock`, a null suffix) for the party, and
 `mcp-botparty-admin.sock` for the knobs. A backend need not have a bare door at all — liebefechten has
-none, so `mcp_shim liebefechten` reaches nothing and you name the door you want.
+none, so `mcpcat liebefechten` reaches nothing and you name the door you want.
 
 Which door a connection arrived at decides what it may do. Four payoffs:
 
 1. **It's a property of the socket, not a claim in a message.** No handshake of our own layered on top
    of MCP, nothing to forge, nothing to trust.
 2. **The paths can carry different permissions** (separate systemd units with their own `SocketMode=`).
-3. **The shim needs no flag.** `mcp_shim liebefechten-readonly` is the whole mechanism.
+3. **`mcpcat` needs no flag.** `mcpcat liebefechten-readonly` is the whole mechanism.
 4. **A short tool list is a better tool list.** An agent offered four tools it can actually use beats
    one offered twenty it has to choose between.
 
@@ -264,14 +264,14 @@ entry) rather than taken as a reason to die.
 
 ---
 
-## 7. The shim: `mcp_shim`
+## 7. The relay: `mcpcat`
 
 ```
 stdin ──▶ ──▶ socket        (agent → daemon)
 stdout ◀── ◀── socket        (daemon → agent)
 ```
 
-The shim is two `pump` loops and nothing else. Worth knowing before improving it:
+`mcpcat` is two `pump` loops and nothing else. Worth knowing before improving it:
 
 - **It cannot corrupt, reorder, or drop a message**, because it never parses one. And it has no flags —
   which tools a connection may see is decided by *which socket* it reaches.
@@ -280,11 +280,14 @@ The shim is two `pump` loops and nothing else. Worth knowing before improving it
   Faking a nicer answer would be lying to the agent.
 - **Nothing may ever reach stdout but daemon bytes.** One stray `println!` corrupts the stream.
   Diagnostics go to stderr, which the agent captures and ignores.
-- **Exit codes tell the story.** `0` = the agent let go (a clean end; the read half stays open so a
-  reply already in flight still arrives). `1` = the daemon vanished under a live session (honest, and
-  distinguishable a week later). `2` = a usage error (so a unit can tell a crash from a
-  misconfiguration). "The other end went away" (`BrokenPipe`/`ConnectionReset`/`UnexpectedEof`) is an
-  ordinary end of session, not an error to report.
+- **The exit codes are the `ncat` exit codes**, so that `mcpcat` can replace `ncat -U`: `0` for no
+  error, `1` for a connection error, `2` for an incorrect command line. A daemon that closes the
+  socket correctly gives `0`, even if the client is still there — that is a correct end of a session,
+  not a failure. Only a connection that the far end stops gives `1`. A Unix socket has no RST, so the
+  kernel reports this as `ConnectionReset` when a socket closes while data that nobody read is still
+  in its queue, which is what a daemon that stops in the middle of a request does.
+- **`-U` is accepted** because `ncat` uses it. `mcpcat -U <socket>` and `mcpcat <socket>` do the same
+  thing, so a command written for one program operates with the other.
 - **It never guesses `/run/user/<uid>`.** Without `XDG_RUNTIME_DIR` you're outside a login session; a
   wrong path would fail as "No such file" and hide the real diagnosis. So it resolves names only
   through `XDG_RUNTIME_DIR`, and prints a useful hint when that's missing, plus pointed advice for the
@@ -293,6 +296,52 @@ The shim is two `pump` loops and nothing else. Worth knowing before improving it
 - **Buffering is deliberate.** The chunk is 64 KiB (Linux's default pipe capacity, so a whole reply
   usually moves in one read), and the pump flushes after every chunk — `stdout` is a `LineWriter`, so
   leaving the flush implicit would make latency depend on where newlines fall against a chunk boundary.
+
+### Why this program exists at all
+
+`mcpcat` moves bytes between stdio and a socket, and `ncat -U <socket>` already does that. Three facts
+decide the question, and they are written here so that nobody has to find them again.
+
+**The specification permits this transport.** The stdio binding says:
+
+> Standard streams are the canonical channel, but nothing in this binding depends on them except the
+> process lifecycle. The wire format (one newline-delimited JSON-RPC message per line over a reliable
+> bidirectional byte stream) works unchanged over **Unix domain sockets**, TCP connections, or any
+> similar channel.
+
+and the transports page tells a custom transport on a byte stream to use that same format instead of
+a new one. Newline-delimited JSON-RPC over a Unix socket is thus the recommended shape, not a trick.
+
+**No client implements it.** stdio and Streamable HTTP are the only *standard* transports. A Unix
+socket is a custom transport, which a client can support and no client we use does. `mcpcat` supplies
+the missing part. The gap is in the clients, not in the protocol — so **when a client can open a Unix
+socket, delete `mcpcat`.**
+
+**The stock tools work, and they are larger.** Both of these give the same result as `mcpcat`:
+
+```sh
+S=$XDG_RUNTIME_DIR/mcp-liebefechten-readonly.sock
+ncat -U "$S"
+socat -t60 STDIO "UNIX-CONNECT:$S"
+```
+
+Measured for one live session:
+
+| program | PSS | RSS | libraries |
+|---|---|---|---|
+| `mcpcat` | **0.6 MB** | 2.3 MB | 4 |
+| `socat -t60` | 1.3 MB | 4.0 MB | 8 |
+| `ncat -U` | 2.9 MB | 7.9 MB | 12 |
+
+PSS is the column to read: RSS counts shared library pages, and `ncat` links twelve of them. `ncat`
+costs about five times more for each session, which is the range that the table in AGENTS.md exists
+to argue against. The `ncat` figure moves between 2.9 MB and 3.5 MB from run to run; the lower value
+is written here. That is the whole reason we keep our own program.
+
+Two warnings if you use the stock tools to examine a daemon. Give `socat` the `-t60` option: without
+it, `socat` closes the connection 0.5 seconds after the input ends, and a tool that operates for more
+time than that loses its result. Do not use the `ncat --no-shutdown` option: `ncat` then does not
+close the write half, the daemon never sees the end of the input, and the command stops and waits.
 
 ---
 
@@ -397,8 +446,8 @@ The agent asks the `join` tool to add a guest:
 {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"join","arguments":{"name":"alice"}}}
 ```
 
-1. The agent writes this to the shim's stdin.
-2. `mcp_shim` connects to `$XDG_RUNTIME_DIR/mcp-botparty.sock` (the bare door) and forwards the line
+1. The agent writes this to `mcpcat`'s stdin.
+2. `mcpcat` connects to `$XDG_RUNTIME_DIR/mcp-botparty.sock` (the bare door) and forwards the line
    unchanged.
 3. The daemon's accept loop hands the connection to a session thread, which reads the line, parses it,
    and spawns a request thread that calls `rpc::answer::<Botparty>(…)` with the `&'static Door` that
@@ -408,7 +457,7 @@ The agent asks the `join` tool to add a guest:
 5. `join` locks the guest list, appends `alice`, drops the lock, then calls `changed(guests)` and
    `changed(status)` — so any subscribed page is told right away.
 6. The reply is wrapped as a JSON-RPC result and written through the session's single writer thread;
-   the shim forwards it to its stdout, where the agent reads it.
+   `mcpcat` forwards it to its stdout, where the agent reads it.
 7. Because the connection came in on the bare door, `clear` is not in that door's tool list at all:
    `tools/list` would never have shown it, and a call would have answered `no such tool: clear`.
 
@@ -441,17 +490,19 @@ response to the sibling repo's tests that stayed green while the daemon couldn't
   arrived on; two calls on one connection come back in
   whatever order they finish (ids match request to reply, not order); a failing tool reaches the caller
   as a readable result; a second daemon refuses rather than stealing the socket.
-- `mcp_shim/tests/pipe.rs` — drives the real shim binary against a fake daemon (a `UnixListener` in the
-  test process — the shim's whole job is moving bytes, so anything on the other end will do): bytes go
-  both ways unchanged; nothing of ours is ever added to the stream; a daemon that vanishes mid-session
-  ends the shim and says so in its exit code; the agent letting go is a clean exit and the daemon sees
-  EOF; a missing socket explains itself; a usage error exits 2 so a unit can tell it from a crash.
+- `mcpcat/tests/pipe.rs` — drives the real `mcpcat` binary against a fake daemon (a `UnixListener` in the
+  test process — its whole job is moving bytes, so anything on the other end will do): bytes go both
+  ways unchanged; nothing of ours is ever added to the stream; a daemon that closes correctly is a
+  clean exit while one that stops with a request unread exits 1; the agent letting go is a clean exit
+  and the daemon sees EOF; a missing socket explains itself; a usage error exits 2 so a unit can tell
+  it from a crash; and `-U <path>` parses the same as a bare path, which is what makes the claim that
+  `mcpcat` replaces `ncat -U` literally true.
 
 ---
 
 ## 13. Quirks that look like bugs (and are not)
 
-- **A one-shot `echo … | mcp_shim x` can see `"sessions": 0` in its own status read.** The pipe closes
+- **A one-shot `echo … | mcpcat x` can see `"sessions": 0` in its own status read.** The pipe closes
   the connection as soon as the input ends; by the time the daemon computed the count, that connection
   had already gone. The count is correct. Hold the connection open (e.g. `{ printf …; sleep 2; } |
   socat - …`) to see the real number.
@@ -497,7 +548,7 @@ to state.
 
 | path | what it is |
 |---|---|
-| `mcp_shim/src/main.rs` | the pure-pipe bridge agent ↔ socket |
+| `mcpcat/src/main.rs` | the pure-pipe relay agent ↔ socket |
 | `mcps/libs/` (crate `mcp`) | the spine: trait, tools, dispatcher, sockets, subscriptions, testing |
 | `mcps/libs/src/lib.rs` | `Mcp`, `Tool`, `Resource`, `Ctx`, `Call`, `STATUS`, `run` |
 | `mcps/libs/src/rpc.rs` | the one MCP dispatcher (both agent and page connections) |

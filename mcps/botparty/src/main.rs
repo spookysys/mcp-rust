@@ -155,7 +155,7 @@ const RESOURCES: &[Resource] = &[Resource::new(
     |_| Ok(json!({ "guests": guest_list()? }).to_string()),
 )];
 
-/// Botparty keeps a bare door, so `mcp_shim botparty` reaches the party itself and the settings sit
+/// Botparty keeps a bare door, so `mcpcat botparty` reaches the party itself and the settings sit
 /// behind their own socket. Both can read the guest list; only one can empty it.
 const DOORS: &[Door] = &[
     Door::new(None, EVERYDAY).reading(RESOURCES),

@@ -1,57 +1,79 @@
-//! The one program an agent ever launches, for whatever backend it wants. An
-//! MCP client speaks stdio or HTTP and nothing else, so a Unix socket is out
-//! of its reach unless something relays — this shim is that relay, and it
-//! refuses to be anything more.
+//! `mcpcat` connects an MCP client to a daemon that listens on a Unix socket.
 //!
-//! One binary serves every backend because it parses nothing. The client's
-//! stdio framing is newline-delimited JSON-RPC and so is the daemon's socket,
-//! so moving bytes between them needs no translation and no inspection:
-//! whatever shows up on one side goes straight out the other.
+//! It does the same work as `ncat -U <socket>`, but it is smaller. Use it when a client can start a
+//! program but cannot open a socket.
 //!
-//! Starting the daemon is someone else's problem, and socket activation
-//! handles it: the `.socket` unit holds the listen socket, the kernel queues
-//! the connection, and systemd starts the service on first contact if it is
-//! not up. The shim only ever runs `connect` — no spawning, no polling, no
-//! timeout, no racing a daemon that is still coming up.
+//! # Why this program is necessary
 //!
-//! Three properties are load-bearing; weaken one and the design quietly stops
-//! holding:
+//! The MCP specification has two standard transports: stdio and Streamable HTTP. The specification
+//! also says that the stdio message format operates without changes over a Unix socket:
 //!
-//! * No parsing means no way to corrupt, reorder or drop a message — and no
-//!   flags at all. Which tools a connection may see is fixed by the socket it
-//!   was accepted on, so a backend's every door is just another socket reached
-//!   by name; `mcp_shim liebefechten-caption` is the whole mechanism.
-//! * When the daemon dies mid-call there is no politeness the shim can fake,
-//!   nor does it try: the socket ends, the process exits, stdout closes, and
-//!   the agent's pending calls fail rather than hang. Inventing a nicer
-//!   outcome would be lying to the client.
-//! * stdout carries daemon bytes and only daemon bytes. One stray `println!`
-//!   garbles the protocol stream; diagnostics belong on stderr, which the
-//!   agent captures and ignores.
+//! > The wire format (one newline-delimited JSON-RPC message per line over a reliable bidirectional
+//! > byte stream) works unchanged over Unix domain sockets, TCP connections, or any similar channel.
+//!
+//! A Unix socket is thus a permitted transport, but it is a custom transport. A client can support
+//! one, and no client that this project uses does. This program supplies the missing part. When a
+//! client can open a Unix socket, delete this program.
+//!
+//! # Why not `ncat` or `socat`
+//!
+//! Both programs do this work correctly. `ncat -U <socket>` needs no options. `socat` needs the
+//! `-t60` option, because `socat` closes the connection 0.5 seconds after the input ends. A tool
+//! that operates for more time than that loses its result. Do not use the `ncat --no-shutdown`
+//! option: `ncat` then does not close the write half, the daemon does not see the end of the input,
+//! and the client stops.
+//!
+//! This program is smaller than both. These are the measured values for one session:
+//!
+//! | program | PSS | libraries |
+//! |---|---|---|
+//! | `mcpcat` | 0.6 MB | 4 |
+//! | `socat -t60` | 1.3 MB | 8 |
+//! | `ncat -U` | 2.9 MB | 12 |
+//!
+//! # Rules
+//!
+//! Three properties are necessary. If you weaken one, the design fails:
+//!
+//! * This program does not read the messages. Thus it cannot damage a message, change the sequence
+//!   of the messages, or discard one. The socket that accepts the connection selects which tools the
+//!   connection can use. Each door of a backend is a different socket with a different name, and
+//!   `mcpcat liebefechten-caption` is the full mechanism.
+//! * If the daemon stops during a call, this program does not conceal it. The socket closes, the
+//!   process exits, the output closes, and the calls of the client fail. The calls do not stop and
+//!   wait. A more agreeable result would be incorrect data.
+//! * The output carries the bytes of the daemon and no other bytes. One incorrect `println!` makes
+//!   the protocol data unusable. Send diagnostic messages to the error output, which the client
+//!   captures or ignores.
+//!
+//! The exit codes are the same as the `ncat` exit codes: 0 for no error, 1 for a connection error,
+//! and 2 for an incorrect command line.
 
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::{env, process, thread};
 
 const USAGE: &str = "\
-usage: mcp_shim <backend|socket-path>
+usage: mcpcat <backend-door|socket-path>
+       mcpcat -U <socket-path>
 
-Pipes an MCP client's stdio to a per-user backend daemon over a Unix socket.
-An argument containing '/' is used as the socket path; anything else names a
-backend, whose socket is $XDG_RUNTIME_DIR/mcp-<backend>.sock.
+Connects an MCP client's stdio to a daemon that listens on a Unix socket.
+Equivalent to `ncat -U <socket>`, but smaller.
 
-A backend can serve several doors, each its own socket and its own set of
-tools. A door is reached by name like anything else: <backend>-<door>.
+An argument that has '/' in it is a socket path; any other argument names a
+backend door, whose socket is $XDG_RUNTIME_DIR/mcp-<backend-door>.sock.
+The -U option is accepted, so that a command written for ncat also operates
+here.
 
-  mcp_shim botparty
-  mcp_shim liebefechten-readonly
-  mcp_shim liebefechten-admin
-  mcp_shim /run/user/1000/mcp-botparty.sock
+Exit codes are the ncat exit codes: 0 no error, 1 connection error, 2 command
+line error.
+
+  mcpcat botparty
+  mcpcat liebefechten-readonly
+  mcpcat -U /run/user/1000/mcp-botparty.sock
 ";
 
 /// A whole reply usually fits in one read, because this equals the kernel's default pipe capacity.
@@ -80,20 +102,29 @@ enum Args {
     Usage,
 }
 
+/// Reads the command line. `-U` is accepted because `ncat` uses it, so that a command written for
+/// `ncat` also operates here. Any other option, or a second target, is an error: the caller is
+/// confused, and this program must not select one of the possible meanings for them.
 fn parse(args: impl Iterator<Item = String>) -> Args {
     let mut target = None;
+    let mut after_u = false;
     for arg in args {
+        if after_u {
+            after_u = false;
+            target = Some(arg);
+            continue;
+        }
         match arg.as_str() {
             "-h" | "--help" => return Args::Help,
-            // More than one name, or any `-` flag, means the caller is confused — refuse instead of
-            // second-guessing them.
+            "-U" | "--unixsock" if target.is_none() => after_u = true,
             _ if target.is_some() || arg.starts_with('-') => return Args::Usage,
             _ => target = Some(arg),
         }
     }
     match target {
-        Some(target) => Args::Run { target },
-        None => Args::Usage,
+        // `-U` with no path after it is as incomplete as no argument at all.
+        Some(target) if !after_u => Args::Run { target },
+        _ => Args::Usage,
     }
 }
 
@@ -106,26 +137,20 @@ fn splice(sock: &Path) -> Result<i32, String> {
         .try_clone()
         .map_err(|e| format!("cannot split the socket: {e}"))?;
 
-    // Who hung up first — the agent, or the daemon under a live session? Setting this only on a clean
-    // agent-side close is what lets the final exit code tell the two apart.
-    let agent_left = Arc::new(AtomicBool::new(false));
-    let flag = Arc::clone(&agent_left);
-
     thread::spawn(move || {
         // Deliberately not `.lock()`: a `StdinLock` holds a `MutexGuard`, which is not `Send`, so it
         // could not move into this thread. Taking the per-call lock via `io::stdin()` is free at this
         // traffic level.
         match pump(io::stdin(), &upstream) {
-            Ok(()) => flag.store(true, Ordering::Relaxed),
+            Ok(()) => {}
             Err((Half::Read, e)) => {
-                flag.store(true, Ordering::Relaxed); // a broken stdin means only the agent is gone
                 if !ended(&e) {
-                    eprintln!("mcp_shim: reading stdin: {e}");
+                    eprintln!("mcpcat: reading stdin: {e}");
                 }
             }
             Err((Half::Write, e)) => {
                 if !ended(&e) {
-                    eprintln!("mcp_shim: writing to the daemon: {e}");
+                    eprintln!("mcpcat: writing to the daemon: {e}");
                 }
             }
         }
@@ -137,17 +162,17 @@ fn splice(sock: &Path) -> Result<i32, String> {
     // This thread owns the daemon-to-stdout leg on purpose. The daemon closing ends the session, so
     // this process should end with it. The stdin thread is simply left inside `read` and killed
     // alongside — whatever chunk it had taken belonged to a request that is past answering.
+    // The exit codes are the `ncat` exit codes, so that this program is a replacement for `ncat -U`.
+    // 0 shows a correct end of the session, and 1 shows a connection error. The daemon that closes
+    // the socket correctly is a correct end, even if the client is still there: the client sends the
+    // end of its input, or the daemon exits when it has no work. Only a connection that the far end
+    // stops is an error, and the kernel identifies that as `ConnectionReset`.
     match pump(&daemon, io::stdout()) {
-        Ok(()) => Ok(if agent_left.load(Ordering::Relaxed) {
-            0
-        } else {
-            1
-        }),
-        // stdout gave out, so the agent is gone with it — exit clean regardless of the flag.
+        Ok(()) => Ok(0),
+        // The output stopped, thus the client is gone. That is a correct end of the session.
         Err((Half::Write, _)) => Ok(0),
-        // The daemon vanished under a live session: status 1, no message — the client's own calls
-        // already spell out the failure.
-        Err((Half::Read, e)) if ended(&e) => Ok(1),
+        Err((Half::Read, e)) if e.kind() == io::ErrorKind::ConnectionReset => Ok(1),
+        Err((Half::Read, e)) if ended(&e) => Ok(0),
         Err((Half::Read, e)) => Err(format!("reading from the daemon: {e}")),
     }
 }
@@ -191,7 +216,7 @@ fn ended(e: &io::Error) -> bool {
 }
 
 fn die(msg: &str) -> ! {
-    eprintln!("mcp_shim: {msg}");
+    eprintln!("mcpcat: {msg}");
     process::exit(1)
 }
 
@@ -212,7 +237,7 @@ fn resolve(target: &str, runtime_dir: Option<OsString>) -> Result<PathBuf, Strin
             format!(
                 "XDG_RUNTIME_DIR is not set, so there is no per-user runtime directory to look in — \
                  usually this means we are not inside a login session. Pass the socket path instead: \
-                 mcp_shim /run/user/<uid>/mcp-{target}.sock"
+                 mcpcat /run/user/<uid>/mcp-{target}.sock"
             )
         })
 }
@@ -224,7 +249,7 @@ fn unreachable(sock: &Path, e: &io::Error) -> String {
     match e.kind() {
         io::ErrorKind::NotFound => format!(
             "{head}\n  Nothing is listening there. Enable the backend's socket unit \
-             (`systemctl --user enable --now mcp-<backend>.socket`), or run the daemon by hand."
+             (`systemctl --user enable --now mcp-<backend>-<door>.socket`), or run the daemon by hand."
         ),
         io::ErrorKind::ConnectionRefused => format!(
             "{head}\n  The socket exists but nothing is accepting on it. A unit that has failed too \
@@ -278,9 +303,35 @@ mod tests {
         );
     }
 
+    /// `mcpcat -U <path>` must give the same result as `mcpcat <path>`, or the statement that this
+    /// program is a replacement for `ncat -U` is not true.
+    #[test]
+    fn the_ncat_option_gives_the_same_result_as_a_bare_path() {
+        let bare = match args(&["/run/user/1000/mcp-botparty.sock"]) {
+            Args::Run { target } => target,
+            _ => panic!("a bare path must parse"),
+        };
+        for spelling in [
+            vec!["-U", "/run/user/1000/mcp-botparty.sock"],
+            vec!["--unixsock", "/run/user/1000/mcp-botparty.sock"],
+        ] {
+            match args(&spelling) {
+                Args::Run { target } => assert_eq!(target, bare, "{spelling:?}"),
+                _ => panic!("{spelling:?} must parse"),
+            }
+        }
+    }
+
     #[test]
     fn a_missing_name_a_flag_or_a_second_name_is_a_usage_error() {
-        for list in [vec![], vec!["--admin", "botparty"], vec!["a", "b"]] {
+        for list in [
+            vec![],
+            vec!["--admin", "botparty"],
+            vec!["a", "b"],
+            vec!["-U"],
+            vec!["-U", "a", "b"],
+            vec!["botparty", "-U", "a"],
+        ] {
             assert!(
                 matches!(args(&list), Args::Usage),
                 "should have refused {list:?}"

@@ -6,7 +6,7 @@ Documentation=https://github.com/spookysys/mcp-rust
 Requires=mcp-botparty.socket mcp-botparty-admin.socket
 
 [Service]
-ExecStart=%h/.local/libexec/mcp/botparty
+ExecStart=%h/.local/libexec/mcp/botpartyd
 EnvironmentFile=-%h/.config/mcp-botparty/env
 # Exit 2 means the daemon is misconfigured, not that it crashed: retrying cannot cure it, and a
 # restart loop would only paper over it.
