@@ -1,13 +1,13 @@
 [Unit]
-Description=liebefechten MCP — the admin socket (the everyday tools plus the admin ones)
+Description=liebefechten MCP — the admin door (linking devices and endpoint credentials)
 
 [Socket]
 ListenStream=%t/mcp-liebefechten-admin.sock
+# Pinned, never defaulted: without this systemd names the descriptor after the unit file, suffix and
+# all, and the daemon matches on the door's own name. It refuses to start if the two disagree.
 FileDescriptorName=admin
-Service=mcp-liebefechten.service
-# A distinct path exists purely so the admin surface can be permissioned independently of the
-# everyday one.
 SocketMode=0600
+Service=mcp-liebefechten.service
 
 [Install]
 WantedBy=sockets.target

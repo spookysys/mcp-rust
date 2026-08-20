@@ -2,8 +2,8 @@
 //
 // Everything above it sees `Wire` — push a JSON-RPC message in, get messages out. That is why swapping
 // Cockpit costs only this file plus a small server-side WebSocket relay and zero view changes. The
-// daemon does all real work, so `cockpit.spawn` never appears; configuration goes through admin tools,
-// so `cockpit.file` never appears; and Cockpit i18n is unused.
+// daemon does all real work, so `cockpit.spawn` never appears; configuration goes through the admin
+// door's tools, so `cockpit.file` never appears; and Cockpit i18n is unused.
 
 /** The slice of the `../base1/cockpit.js` global this transport actually touches. */
 declare const cockpit: {
@@ -26,12 +26,15 @@ export interface Wire {
 }
 
 /**
- * Open a backend's admin socket. One connection suffices for everything a page wants, because the
- * admin door is a superset of the agent door.
+ * Open one of a backend's doors.
+ *
+ * The daemon has no notion of an "admin" door — every door is just a socket serving what it was
+ * declared with. That `admin` is the one you administer a backend through is a convention, and this
+ * function is the only place in the UI that holds it.
  */
-export async function openAdmin(backend: string): Promise<Wire> {
+export async function openDoor(backend: string, door = "admin"): Promise<Wire> {
     const user = await cockpit.user();
-    return open(`/run/user/${user.id}/mcp-${backend}-admin.sock`);
+    return open(`/run/user/${user.id}/mcp-${backend}-${door}.sock`);
 }
 
 export function open(path: string): Wire {

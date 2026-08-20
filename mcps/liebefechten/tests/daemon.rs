@@ -14,7 +14,7 @@ fn daemon() -> Daemon {
 #[test]
 fn a_fresh_connection_can_handshake_and_call_a_tool() {
     let d = daemon();
-    let mut c = d.connect();
+    let mut c = d.door("readonly");
 
     let reply = c.initialize();
     assert_eq!(reply["result"]["serverInfo"]["name"], "liebefechten");
@@ -25,51 +25,65 @@ fn a_fresh_connection_can_handshake_and_call_a_tool() {
 }
 
 #[test]
-fn an_admin_tool_is_invisible_on_the_everyday_socket_and_usable_on_the_admin_one() {
+fn each_door_serves_its_own_tools_and_they_all_reach_one_daemon() {
     let d = daemon();
 
-    let mut agent = d.connect();
-    agent.initialize();
-    let listed = agent.call("tools/list", json!({}));
-    let names: Vec<_> = listed["result"]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| t["name"].as_str().unwrap())
-        .collect();
-    assert!(names.contains(&"greet"), "{names:?}");
-    assert!(!names.contains(&"set_greeting"), "{names:?}");
+    let names = |c: &mut mcp::testing::Conn| -> Vec<String> {
+        c.call("tools/list", json!({}))["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    let mut read = d.door("readonly");
+    read.initialize();
+    let there = names(&mut read);
+    assert!(there.contains(&"greet".to_owned()), "{there:?}");
+    // The point of the split: nothing that can block on a far end is reachable from here.
+    assert!(!there.contains(&"slow".to_owned()), "{there:?}");
+    assert!(!there.contains(&"set_greeting".to_owned()), "{there:?}");
+
+    let mut live = d.door("live");
+    live.initialize();
+    let there = names(&mut live);
+    assert!(there.contains(&"slow".to_owned()), "{there:?}");
+    assert!(!there.contains(&"greet".to_owned()), "{there:?}");
+
+    let mut caption = d.door("caption");
+    caption.initialize();
+    let there = names(&mut caption);
+    assert!(there.contains(&"caption".to_owned()), "{there:?}");
+    assert!(!there.contains(&"greet".to_owned()), "{there:?}");
+
+    // A tool served elsewhere is refused exactly as one that exists nowhere.
     assert_eq!(
-        agent.tool("set_greeting", json!({ "text": "yo" }))["error"]["message"],
+        read.tool("set_greeting", json!({ "text": "yo" }))["error"]["message"],
         "no such tool: set_greeting"
     );
 
-    let mut admin = d.connect_admin();
+    // ...and the doors are four ways into *one* daemon: a change made through admin is already true
+    // on readonly. A second process would be precisely the failure this design exists to prevent.
+    let mut admin = d.door("admin");
     admin.initialize();
     assert!(
         admin
             .text("set_greeting", json!({ "text": "yo" }))
             .contains("yo")
     );
-
-    // ...and the everyday door sees it too: two sockets, one daemon, one shared state. A second
-    // process would be precisely the failure this design exists to prevent.
-    assert_eq!(agent.text("greet", json!({ "who": "you" })), "yo you");
-
-    // The admin socket is a superset, not a parallel universe: everyday tools work there too, so an
-    // admin session can verify its own setup.
-    assert_eq!(admin.text("greet", json!({ "who": "me" })), "yo me");
+    assert_eq!(read.text("greet", json!({ "who": "you" })), "yo you");
 }
 
 #[test]
 fn a_slow_call_does_not_block_the_connection_it_arrived_on() {
     let d = daemon();
-    let mut probe = d.connect();
+    let mut probe = d.door("live");
     probe.initialize();
 
     // The slow request gets a dedicated connection, so the timing that follows measures a truly
     // independent session rather than two requests queued on one reader.
-    let mut worker = d.connect();
+    let mut worker = d.door("live");
     worker.initialize();
     let running = thread::spawn(move || worker.text("slow", json!({ "seconds": 3 })));
 
@@ -88,7 +102,7 @@ fn a_slow_call_does_not_block_the_connection_it_arrived_on() {
 #[test]
 fn two_calls_on_one_connection_come_back_in_whatever_order_they_finish() {
     let d = daemon();
-    let mut c = d.connect();
+    let mut c = d.door("live");
     c.initialize();
 
     // Both requests are live at once, the slow one sent first — replies are matched by id, never
@@ -99,7 +113,7 @@ fn two_calls_on_one_connection_come_back_in_whatever_order_they_finish() {
     );
     c.send(
         &json!({ "jsonrpc": "2.0", "id": 101, "method": "tools/call",
-                    "params": { "name": "greet", "arguments": {} } }),
+                    "params": { "name": "slow", "arguments": { "seconds": 0 } } }),
     );
 
     let first = c.recv();
@@ -110,7 +124,7 @@ fn two_calls_on_one_connection_come_back_in_whatever_order_they_finish() {
 #[test]
 fn a_failing_tool_reaches_the_caller_as_a_readable_result() {
     let d = daemon();
-    let mut c = d.connect();
+    let mut c = d.door("readonly");
     c.initialize();
 
     let reply = c.tool("fail", json!({}));
@@ -128,7 +142,7 @@ fn a_failing_tool_reaches_the_caller_as_a_readable_result() {
 fn a_second_daemon_refuses_rather_than_stealing_the_socket() {
     let d = daemon();
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_liebefechten"))
-        .env("XDG_RUNTIME_DIR", d.sock.parent().unwrap())
+        .env("XDG_RUNTIME_DIR", &d.dir)
         .env_remove("LISTEN_FDS")
         .output()
         .expect("run a second one");
@@ -141,7 +155,7 @@ fn a_second_daemon_refuses_rather_than_stealing_the_socket() {
     assert!(said.contains("already being served"), "{said}");
 
     // The original daemon is untouched and still answering.
-    let mut c = d.connect();
+    let mut c = d.door("readonly");
     c.initialize();
     assert_eq!(c.text("greet", json!({})), "hello world");
 }

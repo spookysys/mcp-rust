@@ -142,15 +142,11 @@ fn install(chosen: &[String], ui: bool) -> Result<(), String> {
     for name in chosen {
         // Socket units get enabled, services do not: the daemon wakes on the first connection and may
         // exit when idle without anything being lost.
+        let mut args = vec!["--user".to_owned(), "enable".to_owned(), "--now".to_owned()];
+        args.extend(socket_units(name));
         run(
             "systemctl",
-            &[
-                "--user",
-                "enable",
-                "--now",
-                &format!("mcp-{name}.socket"),
-                &format!("mcp-{name}-admin.socket"),
-            ],
+            &args.iter().map(String::as_str).collect::<Vec<_>>(),
         )?;
     }
 
@@ -174,11 +170,15 @@ fn install(chosen: &[String], ui: bool) -> Result<(), String> {
     println!("\nRegister with an agent:\n");
     let shim = libexec().join("mcp_shim");
     for name in chosen {
-        println!("  claude mcp add {name} -- {} {name}", shim.display());
-        println!(
-            "  claude mcp add {name}-admin -- {} {name}-admin   # adds the admin tools",
-            shim.display()
-        );
+        // One line per door, because each door is its own MCP: register against the one that agent
+        // should have, not against all of them.
+        for unit in socket_units(name) {
+            let target = match door_of(name, &unit) {
+                Some(door) => format!("{name}-{door}"),
+                None => name.clone(),
+            };
+            println!("  claude mcp add {target} -- {} {target}", shim.display());
+        }
     }
     println!(
         "\nOpenCode: {{\"type\": \"local\", \"command\": [\"{}\", \"<backend>\"]}}",
@@ -190,15 +190,13 @@ fn install(chosen: &[String], ui: bool) -> Result<(), String> {
 fn uninstall(chosen: &[String]) -> Result<(), String> {
     for name in chosen {
         // Already-absent units and files are fine: note it, skip it, keep removing the rest.
-        let _ = Command::new("systemctl")
-            .args([
-                "--user",
-                "disable",
-                "--now",
-                &format!("mcp-{name}.socket"),
-                &format!("mcp-{name}-admin.socket"),
-            ])
-            .status();
+        let mut args = vec![
+            "--user".to_owned(),
+            "disable".to_owned(),
+            "--now".to_owned(),
+        ];
+        args.extend(socket_units(name));
+        let _ = Command::new("systemctl").args(&args).status();
 
         for unit in unit_files(name) {
             remove(&units().join(unit));
@@ -225,40 +223,81 @@ fn uninstall(chosen: &[String]) -> Result<(), String> {
 fn status(chosen: &[String]) -> Result<(), String> {
     let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_default();
     println!(
-        "{:<16} {:<9} {:<8} {:<8} page",
-        "backend", "installed", "sockets", "daemon"
+        "{:<16} {:<9} {:<8} {:<8} {:<5} doors",
+        "backend", "installed", "sockets", "daemon", "page"
     );
     for name in chosen {
         let installed = libexec().join(name).exists();
-        let sockets = is_active(&format!("mcp-{name}.socket"))
-            && is_active(&format!("mcp-{name}-admin.socket"));
+        let units = socket_units(name);
+        // Every door must be up. One dead socket is the whole daemon refusing to start, so reporting
+        // a partial set as healthy would be the exact lie this column exists to prevent.
+        let sockets = !units.is_empty() && units.iter().all(|u| is_active(u));
         let daemon = is_active(&format!("mcp-{name}.service"));
         let page = cockpit().join(name).join("index.html").exists();
-        let sock = Path::new(&runtime).join(format!("mcp-{name}.sock"));
+
+        // A door is listed by name, with a mark when its socket file is actually there.
+        let doors: Vec<String> = units
+            .iter()
+            .map(|unit| {
+                let stem = unit.trim_end_matches(".socket");
+                let door = door_of(name, unit).unwrap_or_else(|| "(bare)".to_owned());
+                let there = Path::new(&runtime).join(format!("{stem}.sock")).exists();
+                format!("{door}{}", if there { "" } else { "!" })
+            })
+            .collect();
+
         println!(
-            "{name:<16} {:<9} {:<8} {:<8} {:<5}  {}",
+            "{name:<16} {:<9} {:<8} {:<8} {:<5} {}",
             yes(installed),
             yes(sockets),
             yes(daemon),
             yes(page),
-            if sock.exists() {
-                sock.display().to_string()
+            if doors.is_empty() {
+                "(none)".to_owned()
             } else {
-                "(no socket)".into()
+                doors.join(", ")
             }
         );
     }
+    println!("\n`!` marks a door whose socket file is not present.");
     Ok(())
 }
 
 // ---- plumbing ------------------------------------------------------------------------------------
 
-fn unit_files(name: &str) -> [String; 3] {
-    [
-        format!("mcp-{name}.socket"),
-        format!("mcp-{name}-admin.socket"),
-        format!("mcp-{name}.service"),
-    ]
+/// Every unit a backend ships, read from its own `deploy/` directory.
+///
+/// Enumerated rather than spelled out because the number of doors is the backend's business, not
+/// ours. The invariant that keeps uninstall safe is untouched: these names come from a directory
+/// **in this workspace**, so nothing here can ever name a unit belonging to some other `mcp-` daemon
+/// on the machine, and there is still no wildcard pointed at `~/.config/systemd/user/`.
+fn unit_files(name: &str) -> Vec<String> {
+    let dir = root().join(format!("mcps/{name}/deploy"));
+    let mut found: Vec<String> = fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|f| f.ends_with(".socket") || f.ends_with(".service"))
+        .collect();
+    found.sort();
+    found
+}
+
+/// Just the socket units — the ones that get enabled, and the ones a door is reached through.
+fn socket_units(name: &str) -> Vec<String> {
+    unit_files(name)
+        .into_iter()
+        .filter(|f| f.ends_with(".socket"))
+        .collect()
+}
+
+/// The door behind a socket unit: `mcp-botparty-admin.socket` is `Some("admin")`, and the bare
+/// `mcp-botparty.socket` is `None`.
+fn door_of(name: &str, unit: &str) -> Option<String> {
+    unit.strip_suffix(".socket")?
+        .strip_prefix(&format!("mcp-{name}"))?
+        .strip_prefix('-')
+        .map(str::to_owned)
 }
 
 /// Install a file by copying it to a scratch name next to the target and renaming over the target —

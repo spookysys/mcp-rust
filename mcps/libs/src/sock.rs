@@ -1,10 +1,9 @@
-//! Two sockets per backend — `mcp-<name>.sock` for everyday traffic, `mcp-<name>-admin.sock` for the
-//! admin surface — and one session per connection on either.
+//! One socket per declared [`Door`], and one session per connection on any of them.
 //!
-//! The socket is the authority on admin-ness. It is decided by which door your connection came through,
-//! recorded nowhere on the wire and never re-confirmed, so there is no extra handshake layered over MCP
-//! and nothing for a caller to claim or spoof. Because permissions attach to the socket file, the two
-//! surfaces can be locked differently.
+//! The socket is the authority on what a connection may do. It is decided by which door your
+//! connection came through, recorded nowhere on the wire and never re-confirmed, so there is no extra
+//! handshake layered over MCP and nothing for a caller to claim or spoof. Because permissions attach
+//! to the socket file, the doors can be locked differently from one another.
 //!
 //! Normally systemd's `.socket` units hold the listeners and pass them to us at startup, which is what
 //! lets the daemon sleep idle and be woken by the first connection. We also support binding the paths
@@ -22,7 +21,7 @@ use std::{env, fs, process, thread};
 use serde_json::Value;
 
 use crate::rpc::{self, Session};
-use crate::{Mcp, subs};
+use crate::{Door, Mcp, subs};
 
 /// 64 in-flight calls is plenty. The only realistic route to the cap is long-lived requests that were
 /// abandoned, and no human paces fast enough to hit it. Overflow answers a plain `BUSY` instead of
@@ -34,32 +33,39 @@ const MAX_INFLIGHT: usize = 64;
 /// `take` hands `read_until` this byte budget.
 const MAX_LINE: u64 = 1 << 20;
 
-/// What the admin socket's unit declares in `FileDescriptorName=`; we match on it to tell the doors
-/// apart.
-const ADMIN_FD: &str = "admin";
+/// What a bare door calls itself in `FileDescriptorName=`. Its socket has no suffix, but systemd still
+/// needs a name to pass it under.
+const MAIN_FD: &str = "main";
+
+/// Exit code for "this daemon is misconfigured". The service units set `RestartPreventExitStatus=2`,
+/// because a restart cannot cure a door whose unit is missing — it would only loop.
+const MISCONFIGURED: i32 = 2;
 
 const PARSE_ERROR: i32 = -32700;
 const BUSY: i32 = -32000;
 
-/// One of the two listeners, remembering which door it belongs to.
-struct Door {
+/// A listener, and the door it belongs to.
+struct Bound {
     listener: UnixListener,
-    admin: bool,
+    door: &'static Door,
 }
 
 pub(crate) fn serve<T: Mcp>() -> ! {
-    let doors = listen::<T>().unwrap_or_else(|e| fatal::<T>(&e));
+    let bound = listen::<T>().unwrap_or_else(|e| fatal::<T>(&e, MISCONFIGURED));
     eprintln!(
-        "{} {} listening ({} door{})",
+        "{} {} listening on {}",
         T::NAME,
         T::VERSION,
-        doors.len(),
-        if doors.len() == 1 { "" } else { "s" }
+        bound
+            .iter()
+            .map(|b| fd_name(b.door))
+            .collect::<Vec<_>>()
+            .join(", ")
     );
 
-    let mut accepting: Vec<_> = doors
+    let mut accepting: Vec<_> = bound
         .into_iter()
-        .map(|door| thread::spawn(move || accept_forever::<T>(door)))
+        .map(|b| thread::spawn(move || accept_forever::<T>(b)))
         .collect();
 
     // An accept loop returns on its own only when its listener is broken, and then no traffic can be
@@ -67,31 +73,54 @@ pub(crate) fn serve<T: Mcp>() -> ! {
     while let Some(handle) = accepting.pop() {
         let _ = handle.join();
     }
-    fatal::<T>("every listener stopped")
+    fatal::<T>("every listener stopped", 1)
 }
 
-fn accept_forever<T: Mcp>(door: Door) {
+fn accept_forever<T: Mcp>(bound: Bound) {
     loop {
-        match door.listener.accept() {
+        match bound.listener.accept() {
             // Connection and session are the same thing: one thread per connection hands the session
             // its identity, its concurrency, and its isolation for free.
             Ok((conn, _)) => {
-                let admin = door.admin;
-                thread::spawn(move || session::<T>(conn, admin));
+                let door = bound.door;
+                thread::spawn(move || session::<T>(conn, door));
             }
             Err(e) => eprintln!("{}: accept: {e}", T::NAME),
         }
     }
 }
 
-fn listen<T: Mcp>() -> Result<Vec<Door>, String> {
-    if let Some(doors) = handed_over()? {
-        return Ok(doors);
+/// The name a door is passed under, and the one its `.socket` unit must pin with
+/// `FileDescriptorName=`.
+fn fd_name(door: &Door) -> &'static str {
+    door.suffix.unwrap_or(MAIN_FD)
+}
+
+/// The backend's doors, checked before anything is bound. A backend that declares nothing, or the same
+/// door twice, is a bug we can catch here — and a duplicate would otherwise surface as the second bind
+/// finding "another daemon" that is really us.
+fn declared<T: Mcp>() -> Result<&'static [Door], String> {
+    let doors = T::doors();
+    if doors.is_empty() {
+        return Err("no doors are declared, so there is nothing to listen on".to_owned());
+    }
+    for (i, door) in doors.iter().enumerate() {
+        if doors[..i].iter().any(|d| d.suffix == door.suffix) {
+            return Err(format!("the `{}` door is declared twice", fd_name(door)));
+        }
+    }
+    Ok(doors)
+}
+
+fn listen<T: Mcp>() -> Result<Vec<Bound>, String> {
+    let doors = declared::<T>()?;
+    if let Some(bound) = handed_over(doors)? {
+        return Ok(bound);
     }
 
-    let mut doors = Vec::new();
-    for (suffix, admin) in [("", false), ("-admin", true)] {
-        let path = socket_path::<T>(suffix)?;
+    let mut bound = Vec::new();
+    for door in doors {
+        let path = socket_path(door, T::NAME)?;
         // A leftover socket file (dead daemon) should be cleared — but never by grabbing a name a live
         // daemon holds: two writers would quietly tear apart the single state this whole design exists
         // to keep. So connect and refuse first, and only clear what is provably stale.
@@ -105,18 +134,13 @@ fn listen<T: Mcp>() -> Result<Vec<Door>, String> {
         let _ = fs::remove_file(&path);
         let listener = UnixListener::bind(&path)
             .map_err(|e| format!("cannot listen on {}: {e}", path.display()))?;
-        doors.push(Door { listener, admin });
+        bound.push(Bound { listener, door });
     }
-    Ok(doors)
+    Ok(bound)
 }
 
 /// The listeners systemd handed us, if it was the one that started us.
-///
-/// Descriptors come from fd 3 upward and `LISTEN_FDNAMES` names them: their numeric order is not a
-/// guarantee, so the units pin `FileDescriptorName=` and that is what we trust. Two or more unnamed
-/// descriptors is configuration to refuse outright — an admin socket left serving the plain tool set
-/// is a silently-wrong state, and those are worse than not running.
-fn handed_over() -> Result<Option<Vec<Door>>, String> {
+fn handed_over(doors: &'static [Door]) -> Result<Option<Vec<Bound>>, String> {
     let ours = env::var("LISTEN_PID")
         .ok()
         .and_then(|pid| pid.parse::<u32>().ok())
@@ -133,39 +157,82 @@ fn handed_over() -> Result<Option<Vec<Door>>, String> {
     }
 
     let names = env::var("LISTEN_FDNAMES").unwrap_or_default();
-    let mut names = names.split(':').filter(|n| !n.is_empty());
-    let mut doors = Vec::new();
-    for offset in 0..count {
-        let name = names.next();
-        if count > 1 && name.is_none() {
-            return Err(format!(
-                "systemd passed {count} sockets but no LISTEN_FDNAMES to tell them apart; \
-                 the .socket units must each set FileDescriptorName= (one of them `{ADMIN_FD}`)"
-            ));
-        }
-        // SAFETY: the descriptors arrive consecutive from 3, untouched by us, and LISTEN_PID has
-        // already confirmed they are for this process — the systemd contract for passed sockets.
-        let listener = unsafe { UnixListener::from_raw_fd(3 + offset) };
-        doors.push(Door {
-            listener,
-            admin: name == Some(ADMIN_FD),
-        });
+    let matched = doors_for(&names, doors)?;
+    if matched.len() != count as usize {
+        return Err(format!(
+            "systemd passed {count} sockets but LISTEN_FDNAMES named {}; \
+             every .socket unit must set FileDescriptorName= to its door",
+            matched.len()
+        ));
     }
-    Ok(Some(doors))
+
+    Ok(Some(
+        matched
+            .into_iter()
+            .enumerate()
+            .map(|(offset, door)| Bound {
+                // SAFETY: the descriptors arrive consecutive from 3, untouched by us, and LISTEN_PID
+                // has already confirmed they are for this process — the systemd contract for passed
+                // sockets.
+                listener: unsafe { UnixListener::from_raw_fd(3 + offset as i32) },
+                door,
+            })
+            .collect(),
+    ))
 }
 
-fn socket_path<T: Mcp>(suffix: &str) -> Result<PathBuf, String> {
+/// Line up `LISTEN_FDNAMES` with the declared doors, in fd order.
+///
+/// The numeric order of the descriptors is nobody's to assume, so the units pin `FileDescriptorName=`
+/// and that is what we trust. The match must be exact in both directions: a name we do not declare,
+/// or a door nothing was passed for, is a configuration that is silently wrong — an unserved door
+/// looks identical to a working one until someone tries to use it, which is worse than not running.
+fn doors_for(names: &str, doors: &'static [Door]) -> Result<Vec<&'static Door>, String> {
+    let all = || {
+        doors
+            .iter()
+            .map(|d| fd_name(d))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    let mut matched = Vec::new();
+    for passed in names.split(':').filter(|n| !n.is_empty()) {
+        let door = doors.iter().find(|d| fd_name(d) == passed).ok_or_else(|| {
+            format!(
+                "systemd passed a socket named `{passed}`, which this daemon does not \
+                 declare; its doors are {}",
+                all()
+            )
+        })?;
+        matched.push(door);
+    }
+
+    for door in doors {
+        if !matched.iter().any(|m| fd_name(m) == fd_name(door)) {
+            return Err(format!(
+                "nothing was passed for the `{}` door; its .socket unit is missing or not \
+                 enabled. Declared doors are {}, and LISTEN_FDNAMES was {names:?}",
+                fd_name(door),
+                all()
+            ));
+        }
+    }
+    Ok(matched)
+}
+
+fn socket_path(door: &Door, name: &str) -> Result<PathBuf, String> {
     env::var_os("XDG_RUNTIME_DIR")
-        .map(|dir| PathBuf::from(dir).join(format!("mcp-{}{suffix}.sock", T::NAME)))
+        .map(|dir| PathBuf::from(dir).join(format!("{}.sock", door.stem(name))))
         .ok_or_else(|| {
             "XDG_RUNTIME_DIR is not set, so there is no per-user runtime directory to listen in"
                 .to_owned()
         })
 }
 
-fn fatal<T: Mcp>(msg: &str) -> ! {
+fn fatal<T: Mcp>(msg: &str, code: i32) -> ! {
     eprintln!("{}: {msg}", T::NAME);
-    process::exit(1)
+    process::exit(code)
 }
 
 // Who can connect is settled before we ever see a peer: `$XDG_RUNTIME_DIR` is ours and `0700`, so the
@@ -178,7 +245,7 @@ fn fatal<T: Mcp>(msg: &str) -> ! {
 
 /// Run one connection to completion: a reader loop hands each request to its own thread, and every
 /// reply is queued through a single writer.
-fn session<T: Mcp>(conn: UnixStream, admin: bool) {
+fn session<T: Mcp>(conn: UnixStream, door: &'static Door) {
     let id = subs::next_id();
     let Ok(write_half) = conn.try_clone() else {
         return;
@@ -245,7 +312,7 @@ fn session<T: Mcp>(conn: UnixStream, admin: bool) {
         let tx = tx.clone();
         let inflight = Arc::clone(&inflight);
         thread::spawn(move || {
-            if let Some(reply) = rpc::answer::<T>(&req, &Session { admin, id }) {
+            if let Some(reply) = rpc::answer::<T>(&req, &Session { door, id }) {
                 let _ = tx.send(line(reply));
             }
             inflight.fetch_sub(1, Ordering::Relaxed);
@@ -263,4 +330,55 @@ fn line(v: Value) -> Vec<u8> {
     let mut bytes = v.to_string().into_bytes();
     bytes.push(b'\n');
     bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Tool;
+
+    const NONE: &[Tool] = &[];
+    const DOORS: &[Door] = &[
+        Door::new(None, NONE),
+        Door::new(Some("readonly"), NONE),
+        Door::new(Some("admin"), NONE),
+    ];
+
+    /// Names in, door names out — so a failure is readable without `Door` having to be `Debug`.
+    fn matched(names: &str) -> Result<Vec<&'static str>, String> {
+        doors_for(names, DOORS).map(|m| m.into_iter().map(fd_name).collect())
+    }
+
+    #[test]
+    fn a_door_is_found_by_the_name_its_unit_pins_whatever_order_they_arrive_in() {
+        // The order returned is fd order, not declaration order — that is what maps name to fd 3, 4, 5.
+        assert_eq!(
+            matched("admin:main:readonly").expect("all three declared"),
+            ["admin", "main", "readonly"]
+        );
+    }
+
+    #[test]
+    fn a_door_nothing_was_passed_for_refuses_rather_than_going_unserved() {
+        let err = matched("main:admin").expect_err("readonly is missing");
+        assert!(err.contains("readonly"), "{err}");
+    }
+
+    #[test]
+    fn a_name_the_daemon_does_not_declare_refuses_rather_than_being_ignored() {
+        let err = matched("main:readonly:admin:extra").expect_err("no `extra` door");
+        assert!(err.contains("extra"), "{err}");
+    }
+
+    #[test]
+    fn unnamed_descriptors_cannot_be_guessed_at() {
+        let err = matched("").expect_err("no names at all");
+        assert!(err.contains("main"), "{err}");
+    }
+
+    #[test]
+    fn a_bare_door_has_no_suffix_and_a_named_one_is_dash_joined() {
+        assert_eq!(DOORS[0].stem("liebefechten"), "mcp-liebefechten");
+        assert_eq!(DOORS[1].stem("liebefechten"), "mcp-liebefechten-readonly");
+    }
 }

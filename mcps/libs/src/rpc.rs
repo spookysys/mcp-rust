@@ -6,25 +6,25 @@ use std::panic::{self, AssertUnwindSafe};
 
 use serde_json::{Value, json};
 
-use crate::{Ctx, Mcp, Resource, STATUS, subs};
+use crate::{Ctx, Door, Mcp, STATUS, subs};
 
 /// The versions we speak, newest first. Negotiation answers the client with its own version when that
 /// version is here; an unknown one falls back to the first entry.
 const PROTOCOLS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
-/// Key under which `tools/list` flags an admin tool. Namespaced with `mcp-rust/` because `_meta` keys
-/// are expected to be implementation-prefixed.
-const ADMIN_META: &str = "mcp-rust/admin";
+const JSON: &str = "application/json";
+const STATUS_NAME: &str = "status";
+const STATUS_DESC: &str = "This backend's state, as a status card would show it.";
 
 const METHOD_NOT_FOUND: i32 = -32601;
 const INVALID_PARAMS: i32 = -32602;
 
 /// Everything the dispatcher knows about one connection.
 pub(crate) struct Session {
-    /// Admin-ness comes from the door the connection arrived on, decided in `sock` and passed in here —
-    /// never from a message, and nothing in this codebase reads a `$/mode` or similar. Gates which
-    /// tools the connection may see.
-    pub admin: bool,
+    /// The door this connection was accepted on, decided in `sock` by the kernel and passed in here —
+    /// never from a message. It *is* the tool list: there is no filtering step anywhere below,
+    /// because a door already carries exactly what it serves.
+    pub door: &'static Door,
     /// Identifies the connection to the subscription registry.
     pub id: u64,
 }
@@ -53,41 +53,32 @@ pub(crate) fn answer<T: Mcp>(req: &Value, session: &Session) -> Option<Value> {
         "ping" => Ok(json!({})),
 
         "tools/list" => Ok(json!({
-            "tools": T::tools()
+            "tools": session.door.tools
                 .iter()
-                .filter(|t| session.admin || !t.admin)
-                .map(|t| {
-                    let mut listed = json!({
-                        "name": t.name,
-                        "description": t.description,
-                        "inputSchema": (t.schema)(),
-                    });
-                    // A page needs to know which tools are admin so it can offer them as settings, and
-                    // the spec's `_meta` slot is the sanctioned place for that. The key appears only on
-                    // admin connections — where some tool actually is admin — because on the everyday
-                    // socket every listed tool is non-admin by construction, so the field would be pure
-                    // noise: ~30 wasted bytes per tool in every context window that lists tools, plus a
-                    // quiet hint that an admin surface is waiting to be found.
-                    if t.admin {
-                        listed["_meta"] = json!({ ADMIN_META: true });
-                    }
-                    listed
-                })
-                .collect::<Vec<_>>(),
-        })),
-        "tools/call" => call_tool::<T>(params, session),
-
-        "resources/list" => Ok(json!({
-            "resources": resources::<T>()
-                .into_iter()
-                .filter(|r| session.admin || !r.admin)
-                .map(|r| json!({
-                    "uri": r.uri,
-                    "name": r.name,
-                    "description": r.description,
-                    "mimeType": r.mime,
+                .map(|t| json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "inputSchema": (t.schema)(),
                 }))
                 .collect::<Vec<_>>(),
+        })),
+        "tools/call" => call_tool(params, session),
+
+        // The status resource is served on every door and listed first; a door's own resources follow.
+        "resources/list" => Ok(json!({
+            "resources": std::iter::once(json!({
+                "uri": STATUS,
+                "name": STATUS_NAME,
+                "description": STATUS_DESC,
+                "mimeType": JSON,
+            }))
+            .chain(session.door.resources.iter().map(|r| json!({
+                "uri": r.uri,
+                "name": r.name,
+                "description": r.description,
+                "mimeType": r.mime,
+            })))
+            .collect::<Vec<_>>(),
         })),
         "resources/read" => read_resource::<T>(params, session),
         "resources/subscribe" => with_uri(params, |uri| {
@@ -123,30 +114,28 @@ struct Fault {
 /// would blind it. A *panicking* tool is treated the same way: `panic = "abort"` is deliberately not
 /// set and the call is caught here, so one bad tool degrades into a failed call instead of taking the
 /// connection — or the daemon — down with it.
-fn call_tool<T: Mcp>(params: &Value, session: &Session) -> Result<Value, Fault> {
+fn call_tool(params: &Value, session: &Session) -> Result<Value, Fault> {
     let name = params
         .get("name")
         .and_then(Value::as_str)
         .unwrap_or_default();
     let args = params.get("arguments").unwrap_or(&Value::Null);
 
-    let tool = T::tools()
+    let tool = session
+        .door
+        .tools
         .iter()
-        .filter(|t| session.admin || !t.admin)
         .find(|t| t.name == name)
         .ok_or_else(|| Fault {
             code: INVALID_PARAMS,
-            // Deliberately the same answer whether the tool never existed or is merely admin-only. Not
-            // for secrecy — the admin mode is a permission, not a boundary — but because "no such tool"
-            // is the honest truth from this connection's viewpoint, and hinting at a tool it may never
-            // call serves nobody.
+            // Deliberately the same answer whether the tool exists nowhere or merely lives on another
+            // door. Not for secrecy — the doors are not a boundary, and everything here is one user —
+            // but because "no such tool" is the honest truth from this connection's viewpoint, and
+            // hinting at a tool it cannot call serves nobody.
             message: format!("no such tool: {name}"),
         })?;
 
-    let ctx = Ctx {
-        args,
-        admin: session.admin,
-    };
+    let ctx = Ctx { args };
     let outcome =
         panic::catch_unwind(AssertUnwindSafe(|| (tool.call)(&ctx))).unwrap_or_else(|_| {
             Err(format!(
@@ -166,20 +155,22 @@ fn read_resource<T: Mcp>(params: &Value, session: &Session) -> Result<Value, Fau
         .get("uri")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let all = resources::<T>();
-    let res = all
+
+    if uri == STATUS {
+        return Ok(contents(STATUS, JSON, status_json::<T>().to_string()));
+    }
+
+    let res = session
+        .door
+        .resources
         .iter()
-        .filter(|r| session.admin || !r.admin)
         .find(|r| r.uri == uri)
         .ok_or_else(|| Fault {
             code: INVALID_PARAMS,
             message: format!("no such resource: {uri}"),
         })?;
 
-    let ctx = Ctx {
-        args: &Value::Null,
-        admin: session.admin,
-    };
+    let ctx = Ctx { args: &Value::Null };
     let text = panic::catch_unwind(AssertUnwindSafe(|| (res.read)(&ctx)))
         .unwrap_or_else(|_| Err(format!("reading `{uri}` panicked")))
         .map_err(|message| Fault {
@@ -187,9 +178,11 @@ fn read_resource<T: Mcp>(params: &Value, session: &Session) -> Result<Value, Fau
             message,
         })?;
 
-    Ok(json!({
-        "contents": [{ "uri": res.uri, "mimeType": res.mime, "text": text }],
-    }))
+    Ok(contents(res.uri, res.mime, text))
+}
+
+fn contents(uri: &str, mime: &str, text: String) -> Value {
+    json!({ "contents": [{ "uri": uri, "mimeType": mime, "text": text }] })
 }
 
 fn with_uri(params: &Value, f: impl FnOnce(&str) -> Value) -> Result<Value, Fault> {
@@ -200,30 +193,6 @@ fn with_uri(params: &Value, f: impl FnOnce(&str) -> Value) -> Result<Value, Faul
             message: "`uri` is required".to_owned(),
         }),
     }
-}
-
-/// The backend's declared resources, plus the mandatory status resource that every backend shares.
-fn resources<T: Mcp>() -> Vec<Resource> {
-    let status = Resource {
-        uri: STATUS,
-        name: "status",
-        description: "This backend's state, as a status card would show it.",
-        mime: "application/json",
-        read: |_| Ok(status_json::<T>().to_string()),
-        admin: false,
-    };
-    let mut all = vec![status];
-    for r in T::resources() {
-        all.push(Resource {
-            uri: r.uri,
-            name: r.name,
-            description: r.description,
-            mime: r.mime,
-            read: r.read,
-            admin: r.admin,
-        });
-    }
-    all
 }
 
 /// Adds what only the spine can compute to the backend's own status: name, version, and the live
@@ -269,34 +238,55 @@ mod tests {
         panic!("on purpose")
     }
 
-    const TOOLS: &[Tool] = &[
+    const OPEN: &[Tool] = &[
         Tool::new("open", "Anyone may.", || json!({ "type": "object" }), ok),
-        Tool::new("shut", "Admins only.", || json!({ "type": "object" }), ok).admin(),
         Tool::new("boom", "Fails.", || json!({ "type": "object" }), boom),
         Tool::new("panics", "Panics.", || json!({ "type": "object" }), panics),
     ];
+    const SHUT: &[Tool] = &[Tool::new(
+        "shut",
+        "Lives on the other door.",
+        || json!({ "type": "object" }),
+        ok,
+    )];
+
+    const DOORS: &[Door] = &[Door::new(None, OPEN), Door::new(Some("admin"), SHUT)];
 
     struct Dummy;
     impl Mcp for Dummy {
         const NAME: &'static str = "dummy";
         const VERSION: &'static str = "9.9.9";
-        fn tools() -> &'static [Tool] {
-            TOOLS
+        fn doors() -> &'static [Door] {
+            DOORS
         }
         fn status() -> Value {
             json!({ "mood": "fine" })
         }
     }
 
-    /// Exercise the dispatcher through the same entry a socket uses, so a passing test means the real
-    /// request path works.
-    fn ask(method: &str, params: Value, admin: bool) -> Value {
-        let req = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
-        answer::<Dummy>(&req, &Session { admin, id: 7 }).expect("a request must be answered")
+    fn door(suffix: Option<&str>) -> &'static Door {
+        DOORS
+            .iter()
+            .find(|d| d.suffix == suffix)
+            .unwrap_or_else(|| panic!("no door {suffix:?}"))
     }
 
-    fn tool_names(admin: bool) -> Vec<String> {
-        ask("tools/list", json!({}), admin)["result"]["tools"]
+    /// Exercise the dispatcher through the same entry a socket uses, so a passing test means the real
+    /// request path works.
+    fn ask(method: &str, params: Value, suffix: Option<&str>) -> Value {
+        let req = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+        answer::<Dummy>(
+            &req,
+            &Session {
+                door: door(suffix),
+                id: 7,
+            },
+        )
+        .expect("a request must be answered")
+    }
+
+    fn tool_names(suffix: Option<&str>) -> Vec<String> {
+        ask("tools/list", json!({}), suffix)["result"]["tools"]
             .as_array()
             .unwrap()
             .iter()
@@ -311,7 +301,7 @@ mod tests {
             answer::<Dummy>(
                 &note,
                 &Session {
-                    admin: false,
+                    door: door(None),
                     id: 1
                 }
             )
@@ -324,60 +314,45 @@ mod tests {
         let known = ask(
             "initialize",
             json!({ "protocolVersion": "2025-03-26" }),
-            false,
+            None,
         );
         assert_eq!(known["result"]["protocolVersion"], "2025-03-26");
 
         let unknown = ask(
             "initialize",
             json!({ "protocolVersion": "1999-01-01" }),
-            false,
+            None,
         );
         assert_eq!(unknown["result"]["protocolVersion"], PROTOCOLS[0]);
     }
 
     #[test]
-    fn an_agent_never_sees_an_admin_tool_and_an_admin_sees_everything() {
-        let agent = tool_names(false);
-        assert!(agent.contains(&"open".to_owned()));
-        assert!(!agent.contains(&"shut".to_owned()), "{agent:?}");
-        assert!(tool_names(true).contains(&"shut".to_owned()));
+    fn a_door_lists_its_own_tools_and_no_others() {
+        let bare = tool_names(None);
+        assert!(bare.contains(&"open".to_owned()), "{bare:?}");
+        assert!(!bare.contains(&"shut".to_owned()), "{bare:?}");
+
+        let other = tool_names(Some("admin"));
+        assert!(other.contains(&"shut".to_owned()), "{other:?}");
+        assert!(!other.contains(&"open".to_owned()), "{other:?}");
     }
 
     #[test]
-    fn tools_list_says_which_tools_are_admin_so_a_page_need_not_guess() {
-        let listed = ask("tools/list", json!({}), true);
-        let tools = listed["result"]["tools"].as_array().unwrap();
-        let listed = |name: &str| {
-            tools
-                .iter()
-                .find(|t| t["name"] == name)
-                .unwrap_or_else(|| panic!("{name} missing"))
-                .clone()
-        };
-        assert_eq!(listed("shut")["_meta"][super::ADMIN_META], json!(true));
-        // The contract is absent, not false: on an agent connection no tool is admin, so emitting
-        // `false` would litter every tools/list with noise. A page reads `_meta` as `=== true`, which
-        // an omission answers correctly.
-        assert_eq!(listed("open").get("_meta"), None);
-    }
-
-    #[test]
-    fn calling_a_hidden_tool_is_refused_exactly_like_one_that_does_not_exist() {
-        let hidden = ask("tools/call", json!({ "name": "shut" }), false);
-        let absent = ask("tools/call", json!({ "name": "nope" }), false);
-        assert_eq!(hidden["error"]["code"], INVALID_PARAMS);
-        assert_eq!(hidden["error"]["message"], "no such tool: shut");
+    fn calling_a_tool_from_another_door_is_refused_exactly_like_one_that_does_not_exist() {
+        let elsewhere = ask("tools/call", json!({ "name": "shut" }), None);
+        let absent = ask("tools/call", json!({ "name": "nope" }), None);
+        assert_eq!(elsewhere["error"]["code"], INVALID_PARAMS);
+        assert_eq!(elsewhere["error"]["message"], "no such tool: shut");
         assert_eq!(absent["error"]["code"], INVALID_PARAMS);
 
-        // The same tool, through the admin door, is simply callable.
-        let allowed = ask("tools/call", json!({ "name": "shut" }), true);
+        // The same tool, through the door that serves it, is simply callable.
+        let allowed = ask("tools/call", json!({ "name": "shut" }), Some("admin"));
         assert_eq!(allowed["result"]["isError"], false);
     }
 
     #[test]
     fn a_failing_tool_answers_the_model_rather_than_breaking_the_call() {
-        let reply = ask("tools/call", json!({ "name": "boom" }), false);
+        let reply = ask("tools/call", json!({ "name": "boom" }), None);
         assert!(reply.get("error").is_none(), "{reply}");
         assert_eq!(reply["result"]["isError"], true);
         assert_eq!(reply["result"]["content"][0]["text"], "could not");
@@ -385,7 +360,7 @@ mod tests {
 
     #[test]
     fn a_panicking_tool_is_a_failed_call_and_nothing_worse() {
-        let reply = ask("tools/call", json!({ "name": "panics" }), false);
+        let reply = ask("tools/call", json!({ "name": "panics" }), None);
         assert_eq!(reply["result"]["isError"], true);
         assert!(
             reply["result"]["content"][0]["text"]
@@ -397,39 +372,41 @@ mod tests {
 
     #[test]
     fn an_unknown_method_is_refused_not_ignored() {
-        let reply = ask("prompts/list", json!({}), false);
+        let reply = ask("prompts/list", json!({}), None);
         assert_eq!(reply["error"]["code"], METHOD_NOT_FOUND);
     }
 
     #[test]
-    fn every_backend_has_a_status_resource_carrying_what_only_the_spine_knows() {
-        let listed = ask("resources/list", json!({}), false);
-        let uris: Vec<_> = listed["result"]["resources"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|r| r["uri"].as_str().unwrap().to_owned())
-            .collect();
-        assert!(uris.contains(&STATUS.to_owned()), "{uris:?}");
+    fn every_door_carries_the_status_resource_with_what_only_the_spine_knows() {
+        for suffix in [None, Some("admin")] {
+            let listed = ask("resources/list", json!({}), suffix);
+            let uris: Vec<_> = listed["result"]["resources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["uri"].as_str().unwrap().to_owned())
+                .collect();
+            assert!(uris.contains(&STATUS.to_owned()), "{suffix:?}: {uris:?}");
 
-        let read = ask("resources/read", json!({ "uri": STATUS }), false);
-        let text = read["result"]["contents"][0]["text"].as_str().unwrap();
-        let status: Value = serde_json::from_str(text).unwrap();
-        assert_eq!(status["mood"], "fine");
-        assert_eq!(status["name"], "dummy");
-        assert_eq!(status["version"], "9.9.9");
-        assert!(status["sessions"].is_number());
+            let read = ask("resources/read", json!({ "uri": STATUS }), suffix);
+            let text = read["result"]["contents"][0]["text"].as_str().unwrap();
+            let status: Value = serde_json::from_str(text).unwrap();
+            assert_eq!(status["mood"], "fine");
+            assert_eq!(status["name"], "dummy");
+            assert_eq!(status["version"], "9.9.9");
+            assert!(status["sessions"].is_number());
+        }
     }
 
     #[test]
     fn reading_a_resource_that_is_not_there_says_so() {
-        let reply = ask("resources/read", json!({ "uri": "mcp://nope" }), false);
+        let reply = ask("resources/read", json!({ "uri": "mcp://nope" }), None);
         assert_eq!(reply["error"]["code"], INVALID_PARAMS);
     }
 
     #[test]
     fn subscribing_needs_a_uri() {
-        let reply = ask("resources/subscribe", json!({}), false);
+        let reply = ask("resources/subscribe", json!({}), None);
         assert_eq!(reply["error"]["code"], INVALID_PARAMS);
     }
 }

@@ -1,11 +1,11 @@
 [Unit]
-Description=botparty MCP — the everyday socket
+Description=botparty MCP — the main door (the party itself)
 
 [Socket]
 ListenStream=%t/mcp-botparty.sock
-# Names this descriptor so the daemon can tell the doors apart — systemd gives no ordering guarantee,
-# so each unit states its own FileDescriptorName=.
-FileDescriptorName=everyday
+# Pinned, never defaulted: without this systemd names the descriptor after the unit file, suffix and
+# all, and the daemon matches on the door's own name. It refuses to start if the two disagree.
+FileDescriptorName=main
 SocketMode=0600
 Service=mcp-botparty.service
 

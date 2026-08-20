@@ -19,8 +19,8 @@
 //!
 //! * No parsing means no way to corrupt, reorder or drop a message — and no
 //!   flags at all. Which tools a connection may see is fixed by the socket it
-//!   was accepted on, so the admin surface is merely a second socket reached
-//!   by name; `mcp_shim liebefechten-admin` is the whole mechanism.
+//!   was accepted on, so a backend's every door is just another socket reached
+//!   by name; `mcp_shim liebefechten-caption` is the whole mechanism.
 //! * When the daemon dies mid-call there is no politeness the shim can fake,
 //!   nor does it try: the socket ends, the process exits, stdout closes, and
 //!   the agent's pending calls fail rather than hang. Inventing a nicer
@@ -45,10 +45,11 @@ Pipes an MCP client's stdio to a per-user backend daemon over a Unix socket.
 An argument containing '/' is used as the socket path; anything else names a
 backend, whose socket is $XDG_RUNTIME_DIR/mcp-<backend>.sock.
 
-A backend's admin surface — live stats, account changes — is a socket of its
-own, so it is reached by name like any other: <backend>-admin.
+A backend can serve several doors, each its own socket and its own set of
+tools. A door is reached by name like anything else: <backend>-<door>.
 
   mcp_shim botparty
+  mcp_shim liebefechten-readonly
   mcp_shim liebefechten-admin
   mcp_shim /run/user/1000/mcp-botparty.sock
 ";
@@ -269,7 +270,7 @@ mod tests {
     }
 
     #[test]
-    fn the_admin_surface_is_reached_by_name_like_any_other() {
+    fn a_door_is_reached_by_name_like_any_other() {
         let got = resolve("liebefechten-admin", Some("/run/user/1000".into())).unwrap();
         assert_eq!(
             got,

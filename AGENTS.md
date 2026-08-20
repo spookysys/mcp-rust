@@ -10,8 +10,8 @@ worth making is one that makes the code shorter *and* the reasoning behind it ea
 ## Shape
 
 ```
-agent ──stdio──▶ mcp_shim <name> ──▶ $XDG_RUNTIME_DIR/mcp-<name>.sock ──▶ the daemon
-Cockpit page ──────────────────────▶ the same socket, directly (no shim)
+agent ──stdio──▶ mcp_shim <name>-<door> ──▶ $XDG_RUNTIME_DIR/mcp-<name>-<door>.sock ──▶ the daemon
+Cockpit page ──────────────────────────────▶ the same socket, directly (no shim)
 ```
 
 - **One daemon per user**, never per session and never per system. It is a `systemd --user` service
@@ -30,12 +30,20 @@ Cockpit page ──────────────────────�
 
 - **A backend defines a `Tool` literal and a function.** If it ever genuinely needs more than that,
   the bug is in the lib (`mcps/libs`, packaged `mcp`) and the lib gets fixed — the backend does not.
-  A backend never writes the handshake, never writes `tools/list`, and never asks at runtime whether
-  it is on the admin surface.
-- **Admin is a mode, not a boundary.** `Tool::new(…).admin()` removes a tool from agent connections
-  and the lib refuses to serve it there. An agent registered against the admin socket seeing that
-  tool is a *feature*. Everything in this uid is the same user, so never design as though the mode
-  contains anything.
+  A backend never writes the handshake, never writes `tools/list`, and never asks at runtime which
+  door it is being called through.
+- **A door is an MCP, not a permission level.** A backend declares `Door`s — a socket suffix and the
+  tools served on it — and each is its own MCP that `mcp_shim` dials by name. Doors do not nest and
+  nothing is a superset of anything: an agent registers against the door it should have, and an agent
+  that needs two registers twice. The lib has no notion of "admin"; that a door called `admin` is
+  where a person configures things is a convention held by backends and by `ui/libs/transport.ts`,
+  and nowhere else.
+- **A door is not a boundary.** Everything in this uid is the same user, so never design as though a
+  door contains anything or protects the user from themself. It shapes what an agent is *offered*,
+  which is about keeping a tool list short and sharp, not about defence.
+- **What a door is for shows in what it cannot do.** `readonly` earns its name by having no tool that
+  can touch a network — the rule below made structural instead of remembered. Sort tools by what they
+  do to the world, not by who you imagine calling them.
 - **Secrets are write-only.** They go in, the daemon uses them, and no method ever returns one — so
   even full socket access cannot exfiltrate one. Storage is the keyring (`secret-tool`). **Never in
   the tree**, not even in `private/`. No passwords, phone numbers or API hashes in committed files.
@@ -103,8 +111,8 @@ need it to run.
 | directory | `mcps/<name>/` |
 | binary | `<name>` — the `mcps/` path already says what it is |
 | installed to | `~/.local/libexec/mcp/` — the daemons and `mcp_shim` alike |
-| socket | `$XDG_RUNTIME_DIR/mcp-<name>.sock` |
-| units | `mcp-<name>.socket`, `mcp-<name>.service` |
+| socket | `$XDG_RUNTIME_DIR/mcp-<name>-<door>.sock`, or `mcp-<name>.sock` for a null-suffix door |
+| units | one `.socket` per door, named after it, plus one `mcp-<name>.service` |
 | config | `~/.config/mcp-<name>/env` (0600), environment only — there is no config-file parser |
 
 **Nothing this project installs goes on `PATH`.** Every caller already uses an absolute path: systemd's
@@ -118,6 +126,6 @@ a property of the software. One rule with no exception beats one rule and a stor
 - `mcp_shim/` — the shim. Not an MCP, hence not under `mcps/`.
 - `mcps/libs/` — one crate, packaged `mcp`: the trait, the socket, the dispatcher. A second lib makes
   this a directory of crates *then*, not before.
-- `mcps/<name>/` — `src/`, `ui/` (its views), `deploy/` (units + `env.example`), `AGENTS.md`.
+- `mcps/<name>/` — `src/`, `deploy/` (units + `env.example`), `tests/`. Its views live in `ui/<name>/`.
 - `ui/` — one Bun source tree, built into one Cockpit package per MCP. All Cockpit contact lives in
   `ui/libs/transport.ts` and nowhere else, which is what keeps replacing Cockpit cheap.

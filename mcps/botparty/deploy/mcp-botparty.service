@@ -1,8 +1,8 @@
 [Unit]
 Description=botparty MCP daemon
 Documentation=https://github.com/spookysys/mcp-rust
-# Requires both sockets: whichever one takes the first connection, the daemon ends up with both
-# listeners handed over.
+# Every door, because the daemon refuses to start unless it is handed all of them: whichever one
+# takes the first connection, it ends up with the whole set.
 Requires=mcp-botparty.socket mcp-botparty-admin.socket
 
 [Service]

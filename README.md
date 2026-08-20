@@ -30,7 +30,7 @@ things to three places, none of them `PATH`:
 | what | where | why |
 |---|---|---|
 | `mcp_shim` + the daemons | `~/.local/libexec/mcp/` | nothing here is meant to be typed; a daemon on `PATH` is a stray tab-complete away from a second copy of itself |
-| systemd units | `~/.config/systemd/user/` | two sockets + one service per backend |
+| systemd units | `~/.config/systemd/user/` | one socket per door + one service per backend |
 | Cockpit pages | `$XDG_DATA_HOME/cockpit/<backend>/` | built with `bun`; skipped if bun is missing |
 
 Then install **enables the sockets, not the service** — the first connection starts the daemon, and it
@@ -40,25 +40,40 @@ copy-paste. Two details it gets right by hand: binaries are replaced with a **re
 running process fails `ETXTBSY`), and what is already running is **restarted** onto what was just
 installed — so what runs is what you built.
 
-Every backend has two doors, and the door you enter decides what you may do:
+A backend serves one or more **doors**, and each door is its own MCP: a socket, and the tools declared
+on it. Liebefechten has four:
 
 | socket | tools |
 |---|---|
-| `mcp-<name>.sock` | the everyday ones |
-| `mcp-<name>-admin.sock` | the same, plus admin: live stats, accounts, credentials |
+| `mcp-liebefechten-readonly.sock` | searching and reading the local cached mirror |
+| `mcp-liebefechten-live.sock` | the real chat proxies — connecting, sending |
+| `mcp-liebefechten-caption.sock` | running a prompt over media files, local or by URL |
+| `mcp-liebefechten-admin.sock` | linking devices, endpoint credentials |
 
-Two paths instead of one flag buys two things: the surfaces can carry different permissions, and the
-shim still needs no option — the admin surface is just another name (`mcp_shim <name>-admin`).
+Doors do not nest, and none is a superset of another. You register an agent against the door it should
+have; an agent that needs two registers twice. That buys three things: each tool list stays short and
+sharp, the sockets can carry different permissions, and the shim still needs no option, since a door
+is just another name (`mcp_shim <name>-<door>`).
+
+The `readonly`/`live` split is the one that earns the design. *Offline reads are never gated on the
+network* stops being a rule someone has to remember and becomes structural — an agent on `readonly`
+**cannot** reach a network path, because no tool that touches one is served there.
+
+Simpler backends want fewer. Botparty has two: a bare `mcp-botparty.sock` for the party, and
+`mcp-botparty-admin.sock` for the knobs a person turns.
 
 ## Tell an agent about it
 
 ```sh
-# Claude Code
+# Claude Code — one line per door you want that agent to have.
 claude mcp add botparty -- ~/.local/libexec/mcp/mcp_shim botparty
 
-# The admin door, only if you want it — the everyday one keeps the model's tool list short and keeps
-# it out of account changes it might misread.
-claude mcp add botparty-admin -- ~/.local/libexec/mcp/mcp_shim botparty-admin
+# Reading chat history, with no way to send anything or touch the network.
+claude mcp add liebefechten-readonly -- ~/.local/libexec/mcp/mcp_shim liebefechten-readonly
+
+# The admin door, only if you want it — leaving it out keeps the model's tool list short and keeps it
+# out of account changes it might misread.
+claude mcp add liebefechten-admin -- ~/.local/libexec/mcp/mcp_shim liebefechten-admin
 ```
 
 ```jsonc

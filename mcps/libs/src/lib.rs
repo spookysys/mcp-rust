@@ -1,22 +1,29 @@
-//! Everything a backend shouldn't have to write: the socket, systemd's passed-in file descriptor, the
-//! handshake, version negotiation, per-request concurrency, `tools/list`, resources, subscriptions,
-//! and which connections may see admin tools.
+//! Everything a backend shouldn't have to write: the sockets, systemd's passed-in file descriptors,
+//! the handshake, version negotiation, per-request concurrency, `tools/list`, resources,
+//! subscriptions, and which door serves what.
 //!
-//! A backend implements [`Mcp`], declares a `&'static [Tool]`, and calls [`run`] — that is the whole
-//! deal. **If a backend ever needs more than a `Tool` literal and a function, this crate is the wrong
-//! place for that need, and this crate is what gets fixed.**
+//! A backend implements [`Mcp`], declares its [`Door`]s, and calls [`run`] — that is the whole deal.
+//! **If a backend ever needs more than a `Tool` literal and a function, this crate is the wrong place
+//! for that need, and this crate is what gets fixed.**
 //!
 //! ```ignore
-//! const TOOLS: &[Tool] = &[
+//! const EVERYDAY: &[Tool] = &[
 //!     Tool::new("join", "Join the party.", || json!({ "type": "object" }), join),
-//!     Tool::new("reset", "Empty the list.", || json!({ "type": "object" }), reset).admin(),
+//! ];
+//! const SETTINGS: &[Tool] = &[
+//!     Tool::new("reset", "Empty the list.", || json!({ "type": "object" }), reset),
+//! ];
+//!
+//! const DOORS: &[Door] = &[
+//!     Door::new(None, EVERYDAY),
+//!     Door::new(Some("admin"), SETTINGS),
 //! ];
 //!
 //! struct Botparty;
 //! impl Mcp for Botparty {
 //!     const NAME: &'static str = "botparty";
 //!     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
-//!     fn tools() -> &'static [Tool] { TOOLS }
+//!     fn doors() -> &'static [Door] { DOORS }
 //! }
 //!
 //! fn main() -> ! { mcp::run::<Botparty>() }
@@ -31,25 +38,21 @@ pub use serde_json;
 pub use serde_json::{Value, json};
 pub use subs::changed;
 
-/// The one resource every backend has for free: [`Mcp::status`], rendered as a page would see it.
+/// The one resource every door has for free: [`Mcp::status`], rendered as a page would see it.
 ///
 /// Signal a change here with [`changed`] and every subscribed page re-reads on its own. Nobody polls.
 pub const STATUS: &str = "mcp://status";
 
 /// The surface a backend declares; the spine supplies every default. The one thing with no default is
-/// [`Mcp::tools`].
+/// [`Mcp::doors`].
 pub trait Mcp {
-    /// Names more than the daemon: it becomes `mcp-<NAME>.sock` and `mcp-<NAME>.service` too.
+    /// Names more than the daemon: it becomes `mcp-<NAME>.service` and the stem of every socket.
     const NAME: &'static str;
     /// Convention is `env!("CARGO_PKG_VERSION")`.
     const VERSION: &'static str;
 
-    fn tools() -> &'static [Tool];
-
-    /// Extra resources a page may read and subscribe to. [`STATUS`] always exists — leave it out here.
-    fn resources() -> &'static [Resource] {
-        &[]
-    }
+    /// Every socket this backend listens on, and what each one serves.
+    fn doors() -> &'static [Door];
 
     /// Fields for the status card. Every page refresh reads this, so keep it cheap.
     fn status() -> Value {
@@ -62,18 +65,57 @@ pub trait Mcp {
     }
 }
 
+/// One socket into the daemon, and everything served on it.
+///
+/// The suffix names the socket: `None` is the bare `mcp-<name>.sock`, `Some("admin")` is
+/// `mcp-<name>-admin.sock`. A backend need not have a bare door at all.
+///
+/// **Nothing in this crate knows what "admin" means.** A door named `admin` is a convention among the
+/// people who write backends and the page that opens it, not a mode the lib implements. Each door is
+/// simply its own MCP: `mcp_shim` dials it by name and an agent registers against the one it should
+/// have. Which door a connection arrived on is decided by the kernel, recorded nowhere on the wire and
+/// never re-confirmed, so there is nothing for a caller to claim or spoof.
+pub struct Door {
+    pub suffix: Option<&'static str>,
+    pub tools: &'static [Tool],
+    pub resources: &'static [Resource],
+}
+
+impl Door {
+    pub const fn new(suffix: Option<&'static str>, tools: &'static [Tool]) -> Door {
+        Door {
+            suffix,
+            tools,
+            resources: &[],
+        }
+    }
+
+    /// Resources this door serves. [`STATUS`] is there anyway — leave it out.
+    pub const fn reading(self, resources: &'static [Resource]) -> Door {
+        Door { resources, ..self }
+    }
+
+    /// `mcp-<name>` or `mcp-<name>-<suffix>`, the stem both the socket and the unit are named from.
+    pub(crate) fn stem(&self, name: &str) -> String {
+        match self.suffix {
+            Some(suffix) => format!("mcp-{name}-{suffix}"),
+            None => format!("mcp-{name}"),
+        }
+    }
+}
+
 /// Per-invocation state for a single [`Tool`] call. Persistent data lives in `static`s; none of it is
 /// here.
 ///
 /// The lifetime is there for one payoff: `args` points straight at the request's parsed JSON rather
 /// than owning a copy.
+///
+/// There is deliberately nothing here naming the door. A tool that would behave differently on two
+/// doors is two tools, declared on the door each belongs to — which is the whole point of declaring
+/// doors, and it beats a branch inside one tool that nothing can see from the outside.
 pub struct Ctx<'a> {
     /// `params.arguments`, verbatim. `Value::Null` when the request carried none.
     pub args: &'a Value,
-    /// True on the admin door. Reach for it only when a tool's *output* is legitimately different
-    /// there; if the tool should exist for admins alone, say that in the declaration with
-    /// [`Tool::admin`].
-    pub admin: bool,
 }
 
 impl Ctx<'_> {
@@ -105,7 +147,8 @@ impl Ctx<'_> {
 /// move. Turn it into a transport-level failure instead and that choice is taken from it.
 pub type Call = fn(&Ctx) -> Result<String, String>;
 
-/// One thing an agent (or a page) can do.
+/// One thing an agent (or a page) can do. Which agents can do it is settled by the [`Door`] it is
+/// declared on, so there is no flag here to say so.
 pub struct Tool {
     pub name: &'static str,
     pub description: &'static str,
@@ -113,8 +156,6 @@ pub struct Tool {
     /// generated from it too, so a per-property `description` is written once and shown twice.
     pub schema: fn() -> Value,
     pub call: Call,
-    /// When true the tool is hidden from `tools/list` and its calls are refused on agent connections.
-    pub admin: bool,
 }
 
 impl Tool {
@@ -129,34 +170,19 @@ impl Tool {
             description,
             schema,
             call,
-            admin: false,
-        }
-    }
-
-    /// Make this tool admin-only. The flag exists only where it is set, so ordinary tools carry no
-    /// mark at all.
-    pub const fn admin(self) -> Tool {
-        Tool {
-            name: self.name,
-            description: self.description,
-            schema: self.schema,
-            call: self.call,
-            admin: true,
         }
     }
 }
 
-/// Something a page can read and subscribe to.
+/// Something a page can read and subscribe to, on whichever [`Door`]s list it.
 pub struct Resource {
     /// Conventionally `mcp://<something>`.
     pub uri: &'static str,
     pub name: &'static str,
     pub description: &'static str,
-    /// `application/json` unless [`Resource::new`] is told otherwise.
+    /// `application/json` from [`Resource::new`]; anything else is a struct literal away.
     pub mime: &'static str,
     pub read: fn(&Ctx) -> Result<String, String>,
-    /// Same meaning as `Tool::admin`: absent from everyday listings and refused on that door.
-    pub admin: bool,
 }
 
 impl Resource {
@@ -172,22 +198,14 @@ impl Resource {
             description,
             mime: "application/json",
             read,
-            admin: false,
-        }
-    }
-
-    pub const fn admin(self) -> Resource {
-        Resource {
-            admin: true,
-            ..self
         }
     }
 }
 
-/// Serve `T` on its socket until the process dies; the type is `!` because it never returns.
+/// Serve `T` on its doors until the process dies; the type is `!` because it never returns.
 ///
-/// A startup failure prints to stderr and exits 1 — it never falls back. A daemon that is alive but
-/// not listening where `mcp_shim` goes looking is harder to diagnose than one that is plainly down.
+/// A startup failure prints to stderr and exits — it never falls back. A daemon that is alive but not
+/// listening where `mcp_shim` goes looking is harder to diagnose than one that is plainly down.
 pub fn run<T: Mcp>() -> ! {
     sock::serve::<T>()
 }

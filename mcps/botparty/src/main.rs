@@ -8,7 +8,7 @@
 
 use std::sync::Mutex;
 
-use mcp::{Ctx, Mcp, Resource, Tool, Value, json};
+use mcp::{Ctx, Door, Mcp, Resource, Tool, Value, json};
 
 /// Per-user daemon means the data belongs to one person only, so a plain `static` is honest state.
 static GUESTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -65,8 +65,8 @@ fn guests(_: &Ctx) -> Result<String, String> {
     })
 }
 
-/// Admin-only: what a room is about is a person's call, not a thing an agent should reword after
-/// misreading a sentence. The single string field also drives the generated form.
+/// On the `admin` door: what a room is about is a person's call, not a thing an agent should reword
+/// after misreading a sentence. The single string field also drives the generated form.
 fn set_topic(ctx: &Ctx) -> Result<String, String> {
     let text = ctx.str("topic")?;
     *TOPIC.lock().map_err(|_| "the topic is poisoned")? = text.to_owned();
@@ -74,8 +74,8 @@ fn set_topic(ctx: &Ctx) -> Result<String, String> {
     Ok(format!("the topic is now {text:?}"))
 }
 
-/// Admin-only, and the most pointed justification for the split at all: emptying the room is
-/// destructive, so a person is allowed and an agent is not. No arguments, hence a one-button form.
+/// The most pointed justification for separate doors at all: emptying the room is destructive, so a
+/// person is allowed and an agent is not. No arguments, hence a one-button form.
 fn clear(_: &Ctx) -> Result<String, String> {
     let mut guests = GUESTS.lock().map_err(|_| "the guest list is poisoned")?;
     let had = guests.len();
@@ -86,7 +86,7 @@ fn clear(_: &Ctx) -> Result<String, String> {
     Ok(format!("sent {had} guest(s) home"))
 }
 
-const TOOLS: &[Tool] = &[
+const EVERYDAY: &[Tool] = &[
     Tool::new(
         "join",
         "Join the party. Everyone else sees you, in every session.",
@@ -119,6 +119,11 @@ const TOOLS: &[Tool] = &[
         },
         leave,
     ),
+];
+
+/// The knobs a person turns, which is what makes them the whole of the `admin` door — the page opens
+/// it and renders a form for each, with nothing to filter out.
+const SETTINGS: &[Tool] = &[
     Tool::new(
         "set_topic",
         "Set what the room is about.",
@@ -132,15 +137,13 @@ const TOOLS: &[Tool] = &[
             })
         },
         set_topic,
-    )
-    .admin(),
+    ),
     Tool::new(
         "clear",
         "Send everyone home and empty the guest list.",
         || json!({ "type": "object" }),
         clear,
-    )
-    .admin(),
+    ),
 ];
 
 /// The guest list exposed as data, so a page can render it and — crucially — subscribe to it. The
@@ -152,18 +155,21 @@ const RESOURCES: &[Resource] = &[Resource::new(
     |_| Ok(json!({ "guests": guest_list()? }).to_string()),
 )];
 
+/// Botparty keeps a bare door, so `mcp_shim botparty` reaches the party itself and the settings sit
+/// behind their own socket. Both can read the guest list; only one can empty it.
+const DOORS: &[Door] = &[
+    Door::new(None, EVERYDAY).reading(RESOURCES),
+    Door::new(Some("admin"), SETTINGS).reading(RESOURCES),
+];
+
 struct Botparty;
 
 impl Mcp for Botparty {
     const NAME: &'static str = "botparty";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
 
-    fn tools() -> &'static [Tool] {
-        TOOLS
-    }
-
-    fn resources() -> &'static [Resource] {
-        RESOURCES
+    fn doors() -> &'static [Door] {
+        DOORS
     }
 
     fn status() -> Value {

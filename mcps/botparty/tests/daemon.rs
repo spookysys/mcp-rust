@@ -113,7 +113,7 @@ fn the_status_resource_counts_the_sessions_that_are_really_attached() {
 }
 
 #[test]
-fn the_everyday_door_cannot_empty_the_room_and_the_admin_door_can() {
+fn the_bare_door_cannot_empty_the_room_and_the_admin_door_can() {
     let d = daemon();
 
     let mut agent = d.connect();
@@ -133,21 +133,21 @@ fn the_everyday_door_cannot_empty_the_room_and_the_admin_door_can() {
     );
     assert_eq!(agent.text("guests", json!({})), "claude");
 
-    let mut admin = d.connect_admin();
+    let mut admin = d.door("admin");
     admin.initialize();
     assert!(admin.text("clear", json!({})).contains("1 guest"));
     assert_eq!(agent.text("guests", json!({})), "nobody yet");
 }
 
 #[test]
-fn a_watching_page_hears_about_an_admin_change_it_did_not_make() {
+fn a_watching_page_hears_about_a_change_made_through_another_door() {
     let d = daemon();
 
     let mut page = d.connect();
     page.initialize();
     page.call("resources/subscribe", json!({ "uri": mcp::STATUS }));
 
-    let mut admin = d.connect_admin();
+    let mut admin = d.door("admin");
     admin.initialize();
     admin.text("set_topic", json!({ "topic": "what we are all doing" }));
 

@@ -8,7 +8,7 @@
 //!
 //! ```ignore
 //! let daemon = Daemon::start(env!("CARGO_BIN_EXE_botparty"), "botparty");
-//! let mut conn = daemon.connect();          // or connect_admin() for the admin door
+//! let mut conn = daemon.connect();          // or door("admin") for a named one
 //! conn.initialize();
 //! assert_eq!(conn.call("tools/call", json!({ "name": "guests" }))["result"]["isError"], false);
 //! ```
@@ -26,16 +26,20 @@ use serde_json::{Value, json};
 /// A spawned backend with its own sockets and its own runtime dir; killing and cleanup happen on drop.
 pub struct Daemon {
     child: Child,
-    dir: PathBuf,
-    pub sock: PathBuf,
-    pub admin_sock: PathBuf,
+    name: String,
+    /// The private `XDG_RUNTIME_DIR` this daemon was given, for a test that needs to hand a child
+    /// process the same one.
+    pub dir: PathBuf,
 }
 
 impl Daemon {
-    /// Launch `bin` inside its own `XDG_RUNTIME_DIR` and block until it is accepting connections.
+    /// Launch `bin` inside its own `XDG_RUNTIME_DIR`.
     ///
     /// The runtime dir is private on purpose: a test must never connect to, or obstruct, the daemon
     /// the developer truly has running.
+    ///
+    /// Waiting for the daemon to come up belongs to [`Daemon::door`], not here: a backend need not
+    /// have a bare door, so there is no one socket this function could sensibly block on.
     pub fn start(bin: &str, name: &str) -> Daemon {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let dir = env::temp_dir().join(format!(
@@ -44,8 +48,6 @@ impl Daemon {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir_all(&dir).expect("a temp runtime dir");
-        let sock = dir.join(format!("mcp-{name}.sock"));
-        let admin_sock = dir.join(format!("mcp-{name}-admin.sock"));
 
         let child = Command::new(bin)
             .env("XDG_RUNTIME_DIR", &dir)
@@ -58,31 +60,37 @@ impl Daemon {
             .spawn()
             .unwrap_or_else(|e| panic!("cannot start {bin}: {e}"));
 
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while UnixStream::connect(&sock).is_err() {
-            assert!(
-                Instant::now() < deadline,
-                "{name} never accepted on {}",
-                sock.display()
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
         Daemon {
             child,
+            name: name.to_owned(),
             dir,
-            sock,
-            admin_sock,
         }
     }
 
-    /// Open a session on the everyday socket.
-    pub fn connect(&self) -> Conn {
-        Conn::to(&self.sock)
+    /// Open a session on a named door, blocking until the daemon is accepting there.
+    pub fn door(&self, suffix: &str) -> Conn {
+        self.dial(&self.dir.join(format!("mcp-{}-{suffix}.sock", self.name)))
     }
 
-    /// Open a session on the `-admin` socket, where the admin tools are visible too.
-    pub fn connect_admin(&self) -> Conn {
-        Conn::to(&self.admin_sock)
+    /// Open a session on the bare door, for a backend that declares one.
+    pub fn connect(&self) -> Conn {
+        self.dial(&self.dir.join(format!("mcp-{}.sock", self.name)))
+    }
+
+    fn dial(&self, sock: &std::path::Path) -> Conn {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match UnixStream::connect(sock) {
+                Ok(stream) => return Conn::on(stream),
+                Err(e) => assert!(
+                    Instant::now() < deadline,
+                    "{} never accepted on {}: {e}",
+                    self.name,
+                    sock.display()
+                ),
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
@@ -103,9 +111,7 @@ pub struct Conn {
 }
 
 impl Conn {
-    fn to(sock: &std::path::Path) -> Conn {
-        let stream =
-            UnixStream::connect(sock).unwrap_or_else(|e| panic!("connect {}: {e}", sock.display()));
+    fn on(stream: UnixStream) -> Conn {
         let reader = BufReader::new(stream.try_clone().expect("clone"));
         Conn {
             stream,

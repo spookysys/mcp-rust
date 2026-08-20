@@ -89,59 +89,100 @@ anything being lost — the sockets outlive the process. "The first connection s
 itself in `$XDG_RUNTIME_DIR`. Both paths have to keep working, or the shim's error hints would lie —
 so the tests exercise the by-hand path and the systemd units exercise the handed-over one.
 
-One subtlety in the systemd handover: the daemon gets **two** sockets (two doors) and must tell them
-apart. The order systemd passes file descriptors in is nobody's to assume, so the units name each one
-(`FileDescriptorName=everyday` / `admin`) and the daemon reads `LISTEN_FDNAMES`. If it ever receives
-more than one descriptor without names, it refuses to start rather than guess.
+One subtlety in the systemd handover: the daemon gets **one socket per door** and must tell them apart.
+The order systemd passes file descriptors in is nobody's to assume, so each unit names its own
+(`FileDescriptorName=readonly`, `…=admin`, and `main` for a bare door) and the daemon reads
+`LISTEN_FDNAMES`. The match has to be exact in both directions — a name the daemon does not declare, or
+a declared door nothing was passed for, and it **refuses to start** with exit 2 rather than run with a
+door that silently serves nothing. Note that `FileDescriptorName=` must be set explicitly: left out,
+systemd names the descriptor after the unit file, `.socket` suffix and all.
 
 ---
 
-## 5. Two doors: everyday and admin
+## 5. Doors: several MCPs, one daemon
 
-Each backend listens on two paths:
+A backend declares one or more **doors**. A door is a socket suffix plus the tools served on it, and
+each one is its own MCP — `mcp_shim` dials it by name and an agent registers against the one it should
+have. Liebefechten declares four:
 
 | socket | tools |
 |---|---|
-| `mcp-<name>.sock` | the everyday ones |
-| `mcp-<name>-admin.sock` | the same, plus admin: live stats, accounts, credentials |
+| `mcp-liebefechten-readonly.sock` | searching and reading the local cached mirror |
+| `mcp-liebefechten-live.sock` | the real chat proxies — connecting, sending |
+| `mcp-liebefechten-caption.sock` | running a prompt over media files, local or by URL |
+| `mcp-liebefechten-admin.sock` | linking devices, endpoint credentials |
 
-Which door a connection arrived at decides what it may do. This is a deliberate design with three
-payoffs:
+Botparty wants fewer: a **bare** door (`mcp-botparty.sock`, a null suffix) for the party, and
+`mcp-botparty-admin.sock` for the knobs. A backend need not have a bare door at all — liebefechten has
+none, so `mcp_shim liebefechten` reaches nothing and you name the door you want.
+
+Which door a connection arrived at decides what it may do. Four payoffs:
 
 1. **It's a property of the socket, not a claim in a message.** No handshake of our own layered on top
    of MCP, nothing to forge, nothing to trust.
-2. **The two paths can carry different permissions** (they're separate systemd units with their own
-   `SocketMode=`).
-3. **The shim needs no flag.** `mcp_shim botparty` is the everyday door; `mcp_shim botparty-admin` is
-   the admin door. Reached by name like anything else.
+2. **The paths can carry different permissions** (separate systemd units with their own `SocketMode=`).
+3. **The shim needs no flag.** `mcp_shim liebefechten-readonly` is the whole mechanism.
+4. **A short tool list is a better tool list.** An agent offered four tools it can actually use beats
+   one offered twenty it has to choose between.
 
-The mental model that keeps the design honest: **admin is a mode, not a boundary.** Marking a tool
-`.admin()` removes it from everyday connections and the lib refuses to serve it there; an agent
-registered against the admin socket seeing it is a *feature*. Everything on the machine is the same
-user, so never design as though the admin mode "contains" anything or protects the user from themself.
+Two things keep the design honest.
+
+**Doors do not nest, and none is a superset of another.** An agent that needs to read history *and*
+send messages registers both doors. The old shape had one admin socket that served everything; the
+present one does not, because "which of these twenty tools may I call" is a worse question than "which
+MCP am I talking to".
+
+**A door is not a boundary.** Everything on the machine is the same user, so never design as though a
+door contains anything or protects the user from themself. What a door does is shape what an agent is
+*offered* — which is about a sharp tool list, not defence.
+
+The best illustration is `readonly` versus `live`. Reading the local mirror can never fail because
+Signal is down; sending can. Putting them behind separate doors makes *offline reads are never gated on
+the network* structural rather than remembered: an agent on `readonly` **cannot** invoke a network
+path, because no tool that touches one is served there.
+
+**The lib has no idea what "admin" means.** `Door` is a suffix and two slices; nothing in `mcps/libs`
+mentions administration. That a door named `admin` is where a person configures a backend is a
+convention, held by the backends that name one and by `ui/libs/transport.ts`, which opens it. Nowhere
+else.
 
 ---
 
 ## 6. The spine: `mcps/libs` (the `mcp` crate)
 
-The contract for the whole crate, in one sentence: **a backend implements `Mcp`, declares a
-`&'static [Tool]`, and calls `run`; everything else lives here.** If writing a backend ever needs more
-than a `Tool` literal and a function, the crate is wrong and the crate gets fixed — that's the rule.
+The contract for the whole crate, in one sentence: **a backend implements `Mcp`, declares its `Door`s,
+and calls `run`; everything else lives here.** If writing a backend ever needs more than a `Tool`
+literal and a function, the crate is wrong and the crate gets fixed — that's the rule.
 
 ### The trait (`lib.rs`)
 
 ```rust
+const EVERYDAY: &[Tool] = &[/* join, guests, leave */];
+const SETTINGS: &[Tool] = &[/* set_topic, clear */];
+
+const DOORS: &[Door] = &[
+    Door::new(None, EVERYDAY).reading(RESOURCES),           // mcp-botparty.sock
+    Door::new(Some("admin"), SETTINGS).reading(RESOURCES),  // mcp-botparty-admin.sock
+];
+
 impl Mcp for Botparty {
     const NAME: &'static str = "botparty";        // also the socket + unit names
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
-    fn tools() -> &'static [Tool] { TOOLS }
-    // optional: resources(), status(), instructions()
+    fn doors() -> &'static [Door] { DOORS }
+    // optional: status(), instructions()
 }
 ```
 
-`name` is load-bearing: it becomes the socket name and the unit names. `resources()` defaults to empty;
-`status()` defaults to `{}` and must stay cheap (it's read on every page refresh); `instructions()` is
-optional guidance handed to the model at `initialize`.
+`name` is load-bearing: it becomes the stem of every socket and unit name. A `Door` is a suffix, the
+tools it serves, and optionally the resources it serves — one constructor taking an `Option`, because a
+bare door is *the suffix set to null*, not a second kind of thing. `status()` defaults to `{}` and must
+stay cheap (it's read on every page refresh); `instructions()` is optional guidance handed to the model
+at `initialize`.
+
+The slices are flat on purpose. An earlier draft made them slices-of-slices so one door could compose
+another's tools, but with each door its own MCP nothing composes, so that machinery was paying for a
+case that doesn't exist. If a door ever needs two groups, the type gains one layer and the call sites
+gain one pair of brackets — not before.
 
 ### A tool
 
@@ -152,14 +193,16 @@ Tool::new("join", "Join the party. Everyone else sees you, in every session.",
 )
 ```
 
-A `Tool` is a name, a description, a **JSON Schema** for its arguments (`fn() -> Value`), the function
-that implements it, and an `admin: bool`. `.admin()` marks a tool admin-only. The schema earns its keep
-twice: it's what the agent sees in `tools/list`, and it's what the Cockpit page turns into a
-configuration form — so adding a config field means editing a schema in Rust, never HTML.
+A `Tool` is a name, a description, a **JSON Schema** for its arguments (`fn() -> Value`), and the
+function that implements it. There is no flag on it saying who may call it: that is settled by which
+`Door` lists it. The schema earns its keep twice: it's what the agent sees in `tools/list`, and it's
+what the Cockpit page turns into a configuration form — so adding a config field means editing a schema
+in Rust, never HTML.
 
-The call function gets a `Ctx` holding the already-parsed `arguments` (borrowed, not cloned) and an
-`admin` flag. Its signature is `fn(&Ctx) -> Result<String, String>` — text for the model, or an error
-*for the model to read*.
+The call function gets a `Ctx` holding the already-parsed `arguments` (borrowed, not cloned) and
+nothing else. Its signature is `fn(&Ctx) -> Result<String, String>` — text for the model, or an error
+*for the model to read*. `Ctx` deliberately does **not** say which door the call came through: a tool
+that would answer differently on two doors is two tools, declared on the door each belongs to.
 
 ### The two most important rules of the dispatcher
 
@@ -172,15 +215,19 @@ is why `panic = "abort"` is deliberately *not* set in `Cargo.toml` — with a pe
 every session and the page, one bad request must not take the whole process down. (The panic hook
 still prints to the journal — the failure isn't hidden, it's confined.)
 
-**Admin tools disappear, and the hiding is honest.** On an everyday connection, filter admin tools out
-of `tools/list`, and answer a call to one exactly like a call to a nonexistent tool
-(`no such tool: X`). Not for secrecy — the mode isn't a boundary — but because that's the truth from
-that connection's point of view, and a hint about a tool it can't call helps nobody. Admin tools are
-*marked* on admin connections only, via `_meta: {"mcp-rust/admin": true}` in `tools/list` — the daemon
-tells the page which tools are the settings, so the page can filter rather than guess. The field is
-written only when true, which means only on admin connections: on an everyday socket nothing is admin,
-so the field would be ~30 bytes of noise in every context window that lists the tools, and it would
-quietly advertise that an admin surface exists.
+**A door is its tool list, so there is no filtering step.** `tools/list` is the door's own tools;
+`tools/call` searches the door's own tools. There is no predicate anywhere asking whether this
+connection is allowed to see a thing — the question was answered when the backend declared the door,
+and the earlier `admin: bool` design's four separate filter sites are simply gone.
+
+A call to a tool served on some *other* door is answered exactly like a call to a nonexistent one
+(`no such tool: X`). Not for secrecy — doors aren't a boundary — but because that's the truth from that
+connection's point of view, and a hint about a tool it can't call helps nobody.
+
+Nothing marks tools on the wire, either. The old `_meta: {"mcp-rust/admin": true}` existed so the page
+could tell settings from everyday tools on a shared socket; with the admin door serving *only* the
+knobs, being listed there is what qualifies a tool, and the page renders a form for each with nothing
+to filter.
 
 ### Status: the field every backend gets for free
 
@@ -257,9 +304,10 @@ A shared guest list, which is the smallest thing that demonstrates why any of th
 who joins in one session is visible in every other session and on the page at the same time. A
 per-session server cannot do that, and that's the whole point.
 
-Tools: `join`, `guests`, `leave` — and two admin ones, chosen deliberately. `set_topic`, because what a
-room is *about* is a person's decision, not something an agent should reword because it misread a
-sentence; and `clear`, because emptying the room is destructive, so a person may and an agent may not.
+Tools: `join`, `guests`, `leave` on the bare door — and on `admin`, two chosen deliberately.
+`set_topic`, because what a room is *about* is a person's decision, not something an agent should
+reword because it misread a sentence; and `clear`, because emptying the room is destructive, so a
+person may and an agent may not.
 It also exposes `mcp://guests` as a push resource; a page that subscribes hears the moment someone
 joins or leaves. One implementation subtlety to remember: the tool drops its lock on the guest list
 *before* calling `changed()`, because a subscriber's reader may call straight back in — holding the
@@ -270,14 +318,19 @@ and access to the transcripts of live and inactive sessions.**
 
 ### `liebefechten` — the skeleton for the real thing
 
-Nothing yet but a greeting, on purpose: this is the skeleton the real backend grows into — the four
-chat networks, mail, and the caption backend, behind one vocabulary rather than four. Its placeholder
-tools each exist to prove **one property of the spine**:
+Nothing yet but a greeting, on purpose: this is the skeleton the real backend grows into — Signal,
+Telegram and WhatsApp behind one vocabulary rather than three, plus the caption backend. It is also
+where the four-door shape is worked out, which is why its placeholders are sorted by door rather than
+piled together. Each exists to prove **one property of the spine**:
 
-- `slow` — sleeps, so a `tools/list` answering instantly while it runs *is* the proof that requests
-  are concurrent and replies may come back in any order;
-- `fail` — proves a failing tool reaches the model as readable `isError` text, not a dead transport;
-- `set_greeting` (admin) — proves the admin split.
+- `greet`, `fail` on `readonly` — reading the local mirror, and proof that a failing tool reaches the
+  model as readable `isError` text rather than a dead transport;
+- `slow` on `live` — sleeps, so a `tools/list` answering instantly while it runs *is* the proof that
+  requests are concurrent and replies may come back in any order. It sits on `live` because that is
+  where the real blocking work will be, and nothing on `readonly` may ever wait on a far end;
+- `caption` on `caption` — holds the door open, and pins the signature that matters: media arrives by
+  **path or URL, never base64**;
+- `set_greeting`, `set_endpoint` on `admin` — the knobs, and the whole of that door.
 
 Keep them until the real tools replace them; its tests assert the spine's promises, not the
 placeholder tools, so they should still hold later.
@@ -286,13 +339,15 @@ placeholder tools, so they should still hold later.
 
 ## 9. systemd units and deployment (`xtask`)
 
-Each backend ships three unit files in `deploy/`: two `.socket` units (each naming its door via
-`FileDescriptorName=`) and one `.service`. The service `Requires` both sockets so whichever door wakes
-the daemon it receives both file descriptors. `ExecStart` uses `%h` (an absolute path — systemd never
-consults `PATH`), and `EnvironmentFile` is dashed-optional. `RestartPreventExitStatus=2` — exit 2 is a
-usage/config error that retrying can't fix and a restart loop would only hide. There is deliberately
-no `[Install]` on the service: the **sockets** are enabled, not it; a backend that must keep running to
-*receive* (e.g. Signal) adds `WantedBy=default.target`.
+Each backend ships one `.socket` unit **per door** in `deploy/`, each pinning its own
+`FileDescriptorName=`, plus one `.service`. The service `Requires` every socket, so whichever door
+wakes the daemon it receives the whole set — which matters, because the daemon refuses to start
+without all of them. `ExecStart` uses `%h` (an absolute path — systemd never consults `PATH`), and
+`EnvironmentFile` is dashed-optional. `RestartPreventExitStatus=2` — exit 2 is a config error that
+retrying can't fix and a restart loop would only hide, and it is what the daemon exits with when its
+declared doors and the sockets it was handed disagree. There is deliberately no `[Install]` on the
+service: the **sockets** are enabled, not it; a backend that must keep running to *receive* (e.g.
+Signal) adds `WantedBy=default.target`.
 
 `xtask` is what a Makefile would have been, as a program — because "nobody should have to remember
 where things go". `cargo xtask install` builds, places binaries and units, enables the sockets,
@@ -300,8 +355,9 @@ restarts anything already running onto the fresh binaries (via `try-restart`, so
 something deliberately stopped), builds the Cockpit pages if `bun` is present, and prints the exact
 agent-registration lines. Two correctness details: binaries are replaced by **rename** (writing over a
 running one fails `ETXTBSY`; rename is also atomic, so no half-binary), and uninstall **names every
-file** — it derives filenames from the backends in *this* workspace, so it cannot touch another
-daemon that happens to share the `mcp-` prefix, and it never uses a wildcard.
+file** — it reads them from `mcps/<name>/deploy/` in *this* workspace, so however many doors a backend
+grows, it still cannot touch another daemon that happens to share the `mcp-` prefix, and it never
+points a wildcard at `~/.config/systemd/user/`.
 
 ---
 
@@ -342,19 +398,19 @@ The agent asks the `join` tool to add a guest:
 ```
 
 1. The agent writes this to the shim's stdin.
-2. `mcp_shim` connects to `$XDG_RUNTIME_DIR/mcp-botparty.sock` (the everyday door) and forwards the
-   line unchanged.
+2. `mcp_shim` connects to `$XDG_RUNTIME_DIR/mcp-botparty.sock` (the bare door) and forwards the line
+   unchanged.
 3. The daemon's accept loop hands the connection to a session thread, which reads the line, parses it,
-   and spawns a request thread that calls `rpc::answer::<Botparty>(…)` with `admin: false` (decided by
-   the door).
+   and spawns a request thread that calls `rpc::answer::<Botparty>(…)` with the `&'static Door` that
+   listener belongs to — decided by which socket accepted the connection, and by nothing else.
 4. `answer` dispatches to `call_tool`, which finds `join`, builds a `Ctx` over `{"name":"alice"}`, and
    runs it inside `catch_unwind`.
 5. `join` locks the guest list, appends `alice`, drops the lock, then calls `changed(guests)` and
    `changed(status)` — so any subscribed page is told right away.
 6. The reply is wrapped as a JSON-RPC result and written through the session's single writer thread;
    the shim forwards it to its stdout, where the agent reads it.
-7. Because the connection is the everyday door, `tools/list` would never have shown `clear`, and a
-   call to it would have answered `no such tool: clear`.
+7. Because the connection came in on the bare door, `clear` is not in that door's tool list at all:
+   `tools/list` would never have shown it, and a call would have answered `no such tool: clear`.
 
 ---
 
@@ -365,21 +421,24 @@ production takes** — a spawned binary, a real socket, real newline-delimited J
 response to the sibling repo's tests that stayed green while the daemon couldn't start.)
 
 - `mcps/libs/src/rpc.rs` — drives the dispatcher exactly the way a connection does: notifications are
-  not answered; a known protocol version is echoed and an unknown one falls back to ours; an agent
-  never sees an admin tool; `tools/list` marks admin tools only on admin connections (absent, not
-  false); a hidden tool is refused exactly like a nonexistent one; a failing tool answers the model
-  with `isError`; a panicking tool is a failed call and nothing worse; every backend has a status
-  resource carrying name/version/sessions; unknown methods are refused, not ignored.
+  not answered; a known protocol version is echoed and an unknown one falls back to ours; a door lists
+  its own tools and no others; a tool served on another door is refused exactly like a nonexistent one;
+  a failing tool answers the model with `isError`; a panicking tool is a failed call and nothing worse;
+  every door carries a status resource with name/version/sessions; unknown methods are refused, not
+  ignored. Alongside it `sock.rs` tests the fd handover as a pure function: names map to doors whatever
+  order they arrive in, a door nothing was passed for refuses, and a name the daemon does not declare
+  refuses too.
 - `mcps/botparty/tests/daemon.rs` — the requirements of the backend: a guest who joins in one
   session is there in another; joining twice is not an error; a subscriber is told when the list
   changes *by somebody else entirely*; a non-subscriber is told nothing; `mcp://status` counts the
-  sessions that are really attached (a closed session is not counted as a ghost); the everyday door
-  cannot `clear` while the admin door can; a watching page hears about an admin change it didn't make.
+  sessions that are really attached (a closed session is not counted as a ghost); the bare door cannot
+  `clear` while the admin door can; a watching page hears about a change made through another door.
   Plus the perf regression guard: a `tools/call` round trip stays under a millisecond.
 - `mcps/liebefechten/tests/daemon.rs` — the spine's promises through the skeleton: a fresh connection
-  can handshake and call a tool; the admin tool is invisible on the everyday socket, usable on the
-  admin one, and its change is visible back on the everyday socket (two doors, one daemon, one state);
-  a slow call doesn't block the connection it arrived on; two calls on one connection come back in
+  can handshake and call a tool; each door serves its own tools and no others (`slow` is unreachable
+  from `readonly`, `greet` from `live`), and a change made through `admin` is already true on
+  `readonly` — four sockets, one daemon, one state; a slow call doesn't block the connection it
+  arrived on; two calls on one connection come back in
   whatever order they finish (ids match request to reply, not order); a failing tool reaches the caller
   as a readable result; a second daemon refuses rather than stealing the socket.
 - `mcp_shim/tests/pipe.rs` — drives the real shim binary against a fake daemon (a `UnixListener` in the
