@@ -1,12 +1,12 @@
 # mcp-rust
 
 Small Rust daemons that serve MCP to every agent on this machine at once. One daemon per user; every
-agent session and the web page talk to the same Unix socket. No Rust process speaks HTTP — the only
+agent session and the web page talk to the same Unix socket. No Rust process speaks HTTP - the only
 web thing is a Cockpit page, and it dials the same socket as everyone else.
 
 ```
-agent ──stdio──▶ mcpcat <name>-<door> ──▶ $XDG_RUNTIME_DIR/mcp-<name>-<door>.sock ──▶ the daemon
-Cockpit page ──────────────────────▶ the same socket, directly
+agent --stdio--> mcpcat <name>-<door> --> $XDG_RUNTIME_DIR/mcp-<name>-<door>.sock --> the daemon
+Cockpit page ----------------------> the same socket, directly
 ```
 
 ## Build
@@ -29,38 +29,52 @@ things to three places, none of them `PATH`:
 
 | what | where | why |
 |---|---|---|
-| `mcpcat` + the daemons (`botpartyd`, `liebefechtend`) | `~/.local/libexec/mcp/` | nothing here is meant to be typed; a daemon on `PATH` is a stray tab-complete away from a second copy of itself |
+| the daemons (`demod`, and yours) | `~/.local/libexec/mcp/` | nobody starts one by hand, and a daemon on `PATH` is a stray tab-complete away from a second copy of itself |
+| `mcpcat` | `~/.local/bin/` | the one thing here you *do* type: dialling a door by hand is how you examine a daemon |
 | systemd units | `~/.config/systemd/user/` | one socket per door + one service per backend |
 | Cockpit pages | `$XDG_DATA_HOME/cockpit/<backend>/` | built with `bun`; skipped if bun is missing |
 
-Then install **enables the sockets, not the service** — the first connection starts the daemon, and it
-is free to exit when idle with nothing lost (a backend that must keep receiving — Signal — adds
+Then install **enables the sockets, not the service** - the first connection starts the daemon, and it
+is free to exit when idle with nothing lost (a backend that must keep receiving - Signal - adds
 `WantedBy=default.target`). Finally it prints the exact `claude mcp add` lines, so registration is
 copy-paste. Two details it gets right by hand: binaries are replaced with a **rename** (writing over a
 running process fails `ETXTBSY`), and what is already running is **restarted** onto what was just
-installed — so what runs is what you built.
+installed - so what runs is what you built.
 
-A backend serves one or more **doors**, and each door is its own MCP: a socket, and the tools declared
-on it. Liebefechten has four:
+### Which protocol it speaks
 
-| socket | tools |
+MCP `2026-07-28` replaced the `initialize` handshake with per-request metadata. The daemons build
+either way and you install one:
+
+```sh
+cargo xtask install            # the initialize era - every client here can use this
+cargo xtask install --modern   # MCP 2026-07-28 - Claude Code only, until OpenCode catches up
+```
+
+The default is the older protocol because it is the only build every client on this machine can use:
+OpenCode pins `2025-11-25`. Claude Code implements the new one, but 2.1.238 sends `initialize` unless
+`MCP_PROTOCOL_NEGOTIATION=auto` is set. `install` prints which build it made and who can use it, and
+`cargo xtask verify` asks the clients themselves. **No backend source differs between the two**, and the
+test suite proves it by passing both ways.
+
+### Doors
+
+A backend serves one or more **doors**, and each door is its own MCP: a socket, and the things declared
+on it. The demo has two:
+
+| socket | serves |
 |---|---|
-| `mcp-liebefechten-readonly.sock` | searching and reading the local cached mirror |
-| `mcp-liebefechten-live.sock` | the real chat proxies — connecting, sending |
-| `mcp-liebefechten-caption.sock` | running a prompt over media files, local or by URL |
-| `mcp-liebefechten-admin.sock` | linking devices, endpoint credentials |
+| `mcp-demo.sock` | the everyday tools, the resources, the template and the prompt |
+| `mcp-demo-admin.sock` | the knobs a person turns, and what the Cockpit page opens |
 
 Doors do not nest, and none is a superset of another. You register an agent against the door it should
 have; an agent that needs two registers twice. That buys three things: each tool list stays short and
 sharp, the sockets can carry different permissions, and `mcpcat` still needs no option, since a door
 is just another name (`mcpcat <name>-<door>`).
 
-The `readonly`/`live` split is the one that earns the design. *Offline reads are never gated on the
-network* stops being a rule someone has to remember and becomes structural — an agent on `readonly`
-**cannot** reach a network path, because no tool that touches one is served there.
-
-Simpler backends want fewer. Botparty has two: a bare `mcp-botparty.sock` for the party, and
-`mcp-botparty-admin.sock` for the knobs a person turns.
+Sorting tools by what they do to the world is what earns the design. A door with no tool that can reach
+a network makes *offline reads are never gated on the network* structural instead of remembered: an
+agent there **cannot** touch a network path, because nothing that does is served to it.
 
 ## Tell an agent about it
 
@@ -69,30 +83,49 @@ but it is smaller. A client can start a program, and no client we use can open a
 program is the missing part.
 
 ```sh
-# Claude Code — one line per door you want that agent to have.
-claude mcp add botparty -- ~/.local/libexec/mcp/mcpcat botparty
+# Claude Code - one line per door you want that agent to have.
+claude mcp add demo -- ~/.local/bin/mcpcat demo
 
-# Reading chat history, with no way to send anything or touch the network.
-claude mcp add liebefechten-readonly -- ~/.local/libexec/mcp/mcpcat liebefechten-readonly
-
-# The admin door, only if you want it — leaving it out keeps the model's tool list short and keeps it
-# out of account changes it might misread.
-claude mcp add liebefechten-admin -- ~/.local/libexec/mcp/mcpcat liebefechten-admin
+# The admin door, only if you want it - leaving it out keeps the model's tool list short and keeps it
+# out of settings it might misread.
+claude mcp add demo-admin -- ~/.local/bin/mcpcat demo-admin
 ```
 
 ```jsonc
-// OpenCode — ~/.config/opencode/opencode.jsonc
+// OpenCode - ~/.config/opencode/opencode.jsonc
 "mcp": {
-  "botparty": { "type": "local", "command": ["/home/you/.local/libexec/mcp/mcpcat", "botparty"] }
+  "demo": { "type": "local", "command": ["/home/you/.local/bin/mcpcat", "demo"] }
 }
 ```
 
 ```toml
-# Codex — ~/.codex/config.toml
-[mcp_servers.botparty]
-command = "/home/you/.local/libexec/mcp/mcpcat"
-args = ["botparty"]
+# Codex - ~/.codex/config.toml
+[mcp_servers.demo]
+command = "/home/you/.local/bin/mcpcat"
+args = ["demo"]
 ```
+
+## Check it against the real clients
+
+```sh
+cargo xtask verify
+```
+
+`cargo test` drives the daemon with a client of its own. It cannot tell you what Claude Code or
+OpenCode make of the bytes, and that is where the faults have been. `verify` installs each build in
+turn, waits for a protocol round trip, and asks both clients about every door:
+
+```
+     build           client    door        expected                     saw
+ok   initialize era  claude    demo        connects                     connected
+ok   initialize era  opencode  demo        connects                     connected
+ok   MCP 2026-07-28  claude    demo        connects                     connected
+ok   MCP 2026-07-28  opencode  demo        refuses, naming our version  refused - MCP error -32601: ...
+```
+
+It restores the default build when it finishes. It only runs the checks that need no model, so it
+costs nothing but a few minutes. A client that is not installed is skipped; OpenCode's servers live in
+your own configuration, so `verify` reads it and never writes to it.
 
 ## Talk to it by hand
 
@@ -100,17 +133,16 @@ args = ["botparty"]
 comes back out.
 
 ```sh
-S=~/.local/libexec/mcp/mcpcat
-echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | $S botparty
-echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"guests","arguments":{}}}' \
-  | ~/.local/libexec/mcp/mcpcat botparty
+echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | mcpcat demo
+echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"write","arguments":{"text":"buy milk"}}}' \
+  | mcpcat demo
 ```
 
 Stock tools do the same thing, and `mcpcat -U <socket>` accepts the `ncat` spelling so a command
 written for one works with the other:
 
 ```sh
-S=$XDG_RUNTIME_DIR/mcp-liebefechten-readonly.sock
+S=$XDG_RUNTIME_DIR/mcp-demo.sock
 echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | ncat -U "$S"
 echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | socat -t60 STDIO "UNIX-CONNECT:$S"
 ```
@@ -120,10 +152,10 @@ ends, and a tool that operates for more time than that loses its result. Do not 
 --no-shutdown` option: the daemon then never sees the end of the input, and the command stops and
 waits. For an interactive session, use `socat -t60 - UNIX-CONNECT:$S` and type lines into it.
 
-A quirk that is correct, not a bug: a one-shot pipe (`echo … | mcpcat x`) disconnects the moment the
-input ends, so a `mcp://status` read through it can answer `"sessions": 0` — by the time the answer was
-computed, the asking connection was already gone. Keep the connection open to see the real count:
-`{ printf '%s\n' "$REQUEST"; sleep 2; } | socat - UNIX-CONNECT:…`
+A quirk that is correct, not a bug: a one-shot pipe (`echo ... | mcpcat x`) disconnects the moment the
+input ends, so a `mcp://status` read through it can answer `"connections": 0` - by the time the answer
+was computed, the asking connection was already gone. Keep the connection open to see the real count:
+`{ printf '%s\n' "$REQUEST"; sleep 2; } | socat - UNIX-CONNECT:...`
 
 ## Uninstall
 

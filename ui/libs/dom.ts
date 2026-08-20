@@ -1,5 +1,5 @@
 // The minimum DOM surface that keeps a framework unnecessary. The moment to add one is when a view
-// genuinely needs more — a virtualised message browser, say — and it is crossed then, not in advance.
+// genuinely needs more - a virtualised message browser, say - and it is crossed then, not in advance.
 
 type Attrs = Record<string, string | number | boolean | EventListener>;
 type Child = Node | string | null | undefined | false;

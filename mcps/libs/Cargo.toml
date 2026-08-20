@@ -6,5 +6,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# Serve MCP `2026-07-28` instead of the `initialize` era. Off by default, because the default build
+# must serve every client on this machine and OpenCode speaks only the older protocol. The deletion
+# trigger is written at the top of `src/rpc_legacy.rs`.
+modern = []
+
 [dependencies]
 serde_json = { workspace = true }

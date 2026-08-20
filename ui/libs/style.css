@@ -1,5 +1,5 @@
 /* The whole ambition: layout that reads correctly inside a Cockpit shell. Cockpit brings its own
-   look (PatternFly); these rules neither copy nor resist it — small and unbranded on purpose. */
+   look (PatternFly); these rules neither copy nor resist it - small and unbranded on purpose. */
 :root { color-scheme: light dark; }
 
 main { font: 1rem/1.5 system-ui, sans-serif; margin: 0 auto; max-width: 46rem; padding: 1.5rem; }

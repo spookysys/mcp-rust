@@ -1,6 +1,6 @@
 //! These tests exercise the compiled binary itself, not a re-implementation of it: each one spawns the
 //! real binary and has it talk to a pretend daemon. A pretend daemon only needs to be a
-//! `UnixListener` inside the test process — `mcpcat` moves bytes between a pipe and a socket, so
+//! `UnixListener` inside the test process - `mcpcat` moves bytes between a pipe and a socket, so
 //! whatever occupies the socket's far end is interchangeable.
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -71,7 +71,7 @@ fn bytes_go_both_ways_unchanged() {
     let (mut child, mut stdin, mut stdout, daemon) = f.start(&[]);
     let mut from_daemon = BufReader::new(daemon.try_clone().unwrap());
 
-    // The daemon receives exactly the bytes the client sent — with no parser in the path, there is
+    // The daemon receives exactly the bytes the client sent - with no parser in the path, there is
     // nothing that could rewrite them.
     let request = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#;
     writeln!(stdin, "{request}").unwrap();
@@ -90,7 +90,7 @@ fn nothing_of_ours_is_ever_added_to_the_stream() {
     let (mut child, mut stdin, _stdout, daemon) = f.start(&[]);
     let mut from_daemon = BufReader::new(daemon.try_clone().unwrap());
 
-    // What the daemon should see first is the client's own `initialize` — `mcpcat` contributes no
+    // What the daemon should see first is the client's own `initialize` - `mcpcat` contributes no
     // greeting. Whether the admin tools are offered is decided entirely by which socket it attached to.
     writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize"}}"#).unwrap();
     assert!(read_line(&mut from_daemon).contains("initialize"));

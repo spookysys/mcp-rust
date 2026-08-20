@@ -14,7 +14,7 @@ export interface Page {
 }
 
 /**
- * Connect to one of a backend's doors — `admin` unless told otherwise — and render the free part of
+ * Connect to one of a backend's doors - `admin` unless told otherwise - and render the free part of
  * its page.
  *
  * Views a form cannot express go in `extra`, in the manner of botparty: whatever it returns is

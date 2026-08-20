@@ -1,0 +1,23 @@
+[package]
+name = "demo"
+description = "One minimal example of every MCP feature this workspace serves. Copy it to start a backend."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# The executable carries the daemon `d`, so `~/.local/libexec/mcp/` says plainly which files are
+# daemons and which is the thing you dial. The package keeps the plain name, matching `mcps/demo/`,
+# and `Mcp::NAME` is untouched - so every socket, unit and door name is unaffected.
+[[bin]]
+name = "demod"
+path = "src/main.rs"
+
+# Passes the protocol choice through to the lib, so `cargo test --features modern` reaches both this
+# crate's tests and the dispatcher they drive. No source file here reads it: a backend never asks which
+# protocol it is serving.
+[features]
+modern = ["mcp/modern"]
+
+[dependencies]
+mcp = { workspace = true }

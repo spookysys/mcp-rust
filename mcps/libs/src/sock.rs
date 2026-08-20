@@ -23,9 +23,10 @@ use serde_json::Value;
 use crate::rpc::{self, Session};
 use crate::{Door, Mcp, subs};
 
-/// 64 in-flight calls is plenty. The only realistic route to the cap is long-lived requests that were
-/// abandoned, and no human paces fast enough to hit it. Overflow answers a plain `BUSY` instead of
-/// spawning unbounded threads — refusing openly beats silently ballooning into thousands.
+/// 64 in-flight calls is plenty. No human paces fast enough to hit it, and a subscription does not
+/// count against it: `subscriptions/listen` registers and returns, so the entry that keeps a page
+/// watching outlives the request thread. Overflow answers a plain `BUSY` instead of spawning unbounded
+/// threads - refusing openly beats silently ballooning into thousands.
 const MAX_INFLIGHT: usize = 64;
 
 /// Ceiling on a single request. A neighbour in our own uid is trusted, but a page running a runaway
@@ -38,7 +39,7 @@ const MAX_LINE: u64 = 1 << 20;
 const MAIN_FD: &str = "main";
 
 /// Exit code for "this daemon is misconfigured". The service units set `RestartPreventExitStatus=2`,
-/// because a restart cannot cure a door whose unit is missing — it would only loop.
+/// because a restart cannot cure a door whose unit is missing - it would only loop.
 const MISCONFIGURED: i32 = 2;
 
 const PARSE_ERROR: i32 = -32700;
@@ -97,7 +98,7 @@ fn fd_name(door: &Door) -> &'static str {
 }
 
 /// The backend's doors, checked before anything is bound. A backend that declares nothing, or the same
-/// door twice, is a bug we can catch here — and a duplicate would otherwise surface as the second bind
+/// door twice, is a bug we can catch here - and a duplicate would otherwise surface as the second bind
 /// finding "another daemon" that is really us.
 fn declared<T: Mcp>() -> Result<&'static [Door], String> {
     let doors = T::doors();
@@ -121,12 +122,12 @@ fn listen<T: Mcp>() -> Result<Vec<Bound>, String> {
     let mut bound = Vec::new();
     for door in doors {
         let path = socket_path(door, T::NAME)?;
-        // A leftover socket file (dead daemon) should be cleared — but never by grabbing a name a live
+        // A leftover socket file (dead daemon) should be cleared - but never by grabbing a name a live
         // daemon holds: two writers would quietly tear apart the single state this whole design exists
         // to keep. So connect and refuse first, and only clear what is provably stale.
         if UnixStream::connect(&path).is_ok() {
             return Err(format!(
-                "{} is already being served — another {} is running",
+                "{} is already being served - another {} is running",
                 path.display(),
                 T::NAME
             ));
@@ -172,7 +173,7 @@ fn handed_over(doors: &'static [Door]) -> Result<Option<Vec<Bound>>, String> {
             .enumerate()
             .map(|(offset, door)| Bound {
                 // SAFETY: the descriptors arrive consecutive from 3, untouched by us, and LISTEN_PID
-                // has already confirmed they are for this process — the systemd contract for passed
+                // has already confirmed they are for this process - the systemd contract for passed
                 // sockets.
                 listener: unsafe { UnixListener::from_raw_fd(3 + offset as i32) },
                 door,
@@ -185,7 +186,7 @@ fn handed_over(doors: &'static [Door]) -> Result<Option<Vec<Bound>>, String> {
 ///
 /// The numeric order of the descriptors is nobody's to assume, so the units pin `FileDescriptorName=`
 /// and that is what we trust. The match must be exact in both directions: a name we do not declare,
-/// or a door nothing was passed for, is a configuration that is silently wrong — an unserved door
+/// or a door nothing was passed for, is a configuration that is silently wrong - an unserved door
 /// looks identical to a working one until someone tries to use it, which is worse than not running.
 fn doors_for(names: &str, doors: &'static [Door]) -> Result<Vec<&'static Door>, String> {
     let all = || {
@@ -239,8 +240,8 @@ fn fatal<T: Mcp>(msg: &str, code: i32) -> ! {
 // kernel has already turned away every other user, and no Unix socket is reachable over the network.
 //
 // A `SO_PEERCRED` check would only re-prove that, so it is deliberately absent. `UnixStream::peer_cred`
-// is still unstable (rust-lang/rust#42839), and adopting `libc` — the one dependency that would exist
-// in the whole Rust tree — to re-derive a guarantee we already hold is a poor trade. If it stabilises,
+// is still unstable (rust-lang/rust#42839), and adopting `libc` - the one dependency that would exist
+// in the whole Rust tree - to re-derive a guarantee we already hold is a poor trade. If it stabilises,
 // it is a three-line change and worth revisiting.
 
 /// Run one connection to completion: a reader loop hands each request to its own thread, and every
@@ -253,7 +254,7 @@ fn session<T: Mcp>(conn: UnixStream, door: &'static Door) {
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
 
     // A dedicated writer owns the socket. Each reply is one `write_all`, so simultaneous answers
-    // cannot interleave mid-line — and because only this thread ever writes, no lock spans an I/O call.
+    // cannot interleave mid-line - and because only this thread ever writes, no lock spans an I/O call.
     thread::spawn(move || {
         let mut out = write_half;
         for line in rx {
@@ -274,8 +275,18 @@ fn session<T: Mcp>(conn: UnixStream, door: &'static Door) {
         // keep arriving.
         match reader.by_ref().take(MAX_LINE).read_until(b'\n', &mut buf) {
             Ok(0) => break, // EOF is just the reader's half closing: finish what we owe, then close
-            Ok(_) if !buf.ends_with(b"\n") => {
-                eprintln!("{}: a message exceeded {MAX_LINE} bytes; closing", T::NAME);
+            // No newline, so either the message is longer than we will read or the peer stopped in
+            // the middle of one. The two need different answers from whoever reads the journal, and
+            // saying "too long" about a short line sends them looking in the wrong place.
+            Ok(n) if !buf.ends_with(b"\n") => {
+                match n as u64 >= MAX_LINE {
+                    true => eprintln!("{}: a message exceeded {MAX_LINE} bytes; closing", T::NAME),
+                    false => eprintln!(
+                        "{}: the input ended in the middle of a message ({n} bytes, no newline); \
+                         closing",
+                        T::NAME
+                    ),
+                }
                 break;
             }
             Ok(_) => {}
@@ -297,8 +308,18 @@ fn session<T: Mcp>(conn: UnixStream, door: &'static Door) {
             }
         };
 
-        // A notification has no id, is not answered, and does not need a thread.
+        // A notification has no id and is not answered. It still reaches the dispatcher, because one
+        // of them ends a subscription. It runs on this thread rather than its own: the only handler
+        // edits the registry, so it is cheap by construction, and it takes no in-flight slot.
         if req.get("id").is_none() {
+            rpc::answer::<T>(
+                &req,
+                &Session {
+                    door,
+                    id,
+                    tx: tx.clone(),
+                },
+            );
             continue;
         }
 
@@ -312,7 +333,12 @@ fn session<T: Mcp>(conn: UnixStream, door: &'static Door) {
         let tx = tx.clone();
         let inflight = Arc::clone(&inflight);
         thread::spawn(move || {
-            if let Some(reply) = rpc::answer::<T>(&req, &Session { door, id }) {
+            let session = Session {
+                door,
+                id,
+                tx: tx.clone(),
+            };
+            if let Some(reply) = rpc::answer::<T>(&req, &session) {
                 let _ = tx.send(line(reply));
             }
             inflight.fetch_sub(1, Ordering::Relaxed);
@@ -321,7 +347,7 @@ fn session<T: Mcp>(conn: UnixStream, door: &'static Door) {
 
     // Teardown order matters: forget the subscription first, drop our own sender second. The writer
     // persists until the very last sender is gone, so an in-flight request's sender clone keeps it
-    // alive until that reply is written — even after the peer has left.
+    // alive until that reply is written - even after the peer has left.
     subs::forget(id);
     drop(tx);
 }
@@ -344,14 +370,14 @@ mod tests {
         Door::new(Some("admin"), NONE),
     ];
 
-    /// Names in, door names out — so a failure is readable without `Door` having to be `Debug`.
+    /// Names in, door names out - so a failure is readable without `Door` having to be `Debug`.
     fn matched(names: &str) -> Result<Vec<&'static str>, String> {
         doors_for(names, DOORS).map(|m| m.into_iter().map(fd_name).collect())
     }
 
     #[test]
     fn a_door_is_found_by_the_name_its_unit_pins_whatever_order_they_arrive_in() {
-        // The order returned is fd order, not declaration order — that is what maps name to fd 3, 4, 5.
+        // The order returned is fd order, not declaration order - that is what maps name to fd 3, 4, 5.
         assert_eq!(
             matched("admin:main:readonly").expect("all three declared"),
             ["admin", "main", "readonly"]

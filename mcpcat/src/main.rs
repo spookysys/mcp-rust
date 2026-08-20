@@ -155,13 +155,13 @@ fn splice(sock: &Path) -> Result<i32, String> {
             }
         }
         // Close only the write half: a reply already in flight must still get through. To the daemon,
-        // EOF on our read side is "finish what you owe, then close" — never "abort this instant".
+        // EOF on our read side is "finish what you owe, then close" - never "abort this instant".
         let _ = upstream.shutdown(Shutdown::Write);
     });
 
     // This thread owns the daemon-to-stdout leg on purpose. The daemon closing ends the session, so
     // this process should end with it. The stdin thread is simply left inside `read` and killed
-    // alongside — whatever chunk it had taken belonged to a request that is past answering.
+    // alongside - whatever chunk it had taken belonged to a request that is past answering.
     // The exit codes are the `ncat` exit codes, so that this program is a replacement for `ncat -U`.
     // 0 shows a correct end of the session, and 1 shows a connection error. The daemon that closes
     // the socket correctly is a correct end, even if the client is still there: the client sends the
@@ -178,7 +178,7 @@ fn splice(sock: &Path) -> Result<i32, String> {
 }
 
 /// Records whether `pump` died reading its source or writing its sink. Callers treat the two very
-/// differently — one means a peer vanished, the other a sink broke — and both the error text and the
+/// differently - one means a peer vanished, the other a sink broke - and both the error text and the
 /// exit status depend on getting this half right.
 enum Half {
     Read,
@@ -207,7 +207,7 @@ fn pump(mut from: impl Read, mut to: impl Write) -> Result<(), (Half, io::Error)
     }
 }
 
-/// A peer closing the connection is the everyday way a session ends — not an error worth logging.
+/// A peer closing the connection is the everyday way a session ends - not an error worth logging.
 fn ended(e: &io::Error) -> bool {
     matches!(
         e.kind(),
@@ -235,7 +235,7 @@ fn resolve(target: &str, runtime_dir: Option<OsString>) -> Result<PathBuf, Strin
         .map(|dir| PathBuf::from(dir).join(format!("mcp-{target}.sock")))
         .ok_or_else(|| {
             format!(
-                "XDG_RUNTIME_DIR is not set, so there is no per-user runtime directory to look in — \
+                "XDG_RUNTIME_DIR is not set, so there is no per-user runtime directory to look in - \
                  usually this means we are not inside a login session. Pass the socket path instead: \
                  mcpcat /run/user/<uid>/mcp-{target}.sock"
             )

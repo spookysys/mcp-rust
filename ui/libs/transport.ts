@@ -1,6 +1,6 @@
 // This file is the whole Cockpit boundary: no other file in the tree may mention it.
 //
-// Everything above it sees `Wire` — push a JSON-RPC message in, get messages out. That is why swapping
+// Everything above it sees `Wire` - push a JSON-RPC message in, get messages out. That is why swapping
 // Cockpit costs only this file plus a small server-side WebSocket relay and zero view changes. The
 // daemon does all real work, so `cockpit.spawn` never appears; configuration goes through the admin
 // door's tools, so `cockpit.file` never appears; and Cockpit i18n is unused.
@@ -28,7 +28,7 @@ export interface Wire {
 /**
  * Open one of a backend's doors.
  *
- * The daemon has no notion of an "admin" door — every door is just a socket serving what it was
+ * The daemon has no notion of an "admin" door - every door is just a socket serving what it was
  * declared with. That `admin` is the one you administer a backend through is a convention, and this
  * function is the only place in the UI that holds it.
  */

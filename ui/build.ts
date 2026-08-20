@@ -1,7 +1,7 @@
 // One source tree, one typecheck, one build; the split into per-backend Cockpit packages happens only
 // in the output. Because libs/ is bundled rather than pre-split, its code stays a plain import and a
 // single typecheck covers every backend. Packages land in $XDG_DATA_HOME/cockpit, a directory Cockpit
-// deliberately does not cache, so a rebuild is visible on the next page load — no restart, no root.
+// deliberately does not cache, so a rebuild is visible on the next page load - no restart, no root.
 
 import { mkdir, readdir, copyFile } from "node:fs/promises";
 import { dirname, join } from "node:path";

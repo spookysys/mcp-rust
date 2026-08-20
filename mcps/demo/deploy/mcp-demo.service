@@ -1,13 +1,13 @@
 [Unit]
-Description=botparty MCP daemon
+Description=demo MCP daemon
 Documentation=https://github.com/spookysys/mcp-rust
 # Every door, because the daemon refuses to start unless it is handed all of them: whichever one
 # takes the first connection, it ends up with the whole set.
-Requires=mcp-botparty.socket mcp-botparty-admin.socket
+Requires=mcp-demo.socket mcp-demo-admin.socket
 
 [Service]
-ExecStart=%h/.local/libexec/mcp/botpartyd
-EnvironmentFile=-%h/.config/mcp-botparty/env
+ExecStart=%h/.local/libexec/mcp/demod
+EnvironmentFile=-%h/.config/mcp-demo/env
 # Exit 2 means the daemon is misconfigured, not that it crashed: retrying cannot cure it, and a
 # restart loop would only paper over it.
 RestartPreventExitStatus=2

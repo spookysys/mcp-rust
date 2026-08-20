@@ -1,5 +1,5 @@
 // The schema already describes every input, so forms are produced, never written by hand. A new
-// configuration field on a backend is a new schema property and nothing else — no HTML appears.
+// configuration field on a backend is a new schema property and nothing else - no HTML appears.
 
 import { el, fill } from "./dom.ts";
 import type { Mcp, Schema, Tool } from "./mcp.ts";

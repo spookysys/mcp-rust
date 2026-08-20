@@ -1,5 +1,5 @@
 // The free status card: the spine synthesises `mcp://status` from the backend's `status()` plus what
-// only the spine knows — name, version, sessions — so no backend has to ask for one.
+// only the spine knows - name, version, open connections - so no backend has to ask for one.
 
 import { el, fill } from "./dom.ts";
 import type { Mcp } from "./mcp.ts";
@@ -10,7 +10,7 @@ export async function statusCard(mcp: Mcp): Promise<HTMLElement> {
     const card = el("section", { class: "card" });
     const draw = async () => {
         const status = await mcp.resource(STATUS);
-        const { name, version, sessions, ...rest } = status ?? {};
+        const { name, version, connections, ...rest } = status ?? {};
         fill(
             card,
             el(
@@ -23,7 +23,7 @@ export async function statusCard(mcp: Mcp): Promise<HTMLElement> {
                 "dl",
                 {},
                 ...rows({
-                    sessions: `${sessions ?? 0} attached`,
+                    connections: String(connections ?? 0),
                     ...rest,
                 }),
             ),

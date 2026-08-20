@@ -2,10 +2,10 @@
   "version": "0.1.0",
   "dashboard": {
     "index": {
-      "label": "Botparty",
+      "label": "Demo",
       "order": 41,
       "path": "index.html",
-      "keywords": [{ "matches": ["mcp", "agents", "sessions", "transcripts"] }]
+      "keywords": [{ "matches": ["mcp", "demo", "notes"] }]
     }
   }
 }
