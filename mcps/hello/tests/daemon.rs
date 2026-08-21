@@ -153,10 +153,7 @@ fn what_the_admin_door_sets_the_bare_door_uses() {
     let d = daemon();
     let mut bare = d.connect();
     bare.open();
-    assert_eq!(
-        bare.text("greet", json!({ "name": "Ada" })),
-        "Hello, Ada!"
-    );
+    assert_eq!(bare.text("greet", json!({ "name": "Ada" })), "Hello, Ada!");
 
     let mut admin = d.door("admin");
     admin.open();
@@ -166,10 +163,7 @@ fn what_the_admin_door_sets_the_bare_door_uses() {
             .contains("`Hei`")
     );
 
-    assert_eq!(
-        bare.text("greet", json!({ "name": "Ada" })),
-        "Hei, Ada!"
-    );
+    assert_eq!(bare.text("greet", json!({ "name": "Ada" })), "Hei, Ada!");
 }
 
 /// A setting a person can get wrong is checked where it is set, and the answer says what is wrong.
