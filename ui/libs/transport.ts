@@ -28,6 +28,12 @@ export interface Wire {
 /**
  * Open one of a backend's doors. The default is `admin`, the door a page uses by convention. Pass an
  * empty string for a backend whose only door is the bare one, which is most of them.
+ *
+ * The daemon builds this path from `$XDG_RUNTIME_DIR`, and this file cannot read that variable: the page
+ * runs in a browser, and the rule at the top of this file keeps `cockpit.spawn` out. `/run/user/<uid>` is
+ * what logind sets it to for a login session, which is how these daemons run. If a session ever puts it
+ * elsewhere, the failure names the path that was tried, so the cause is on screen rather than a bare
+ * "not found".
  */
 export async function openDoor(backend: string, door = "admin"): Promise<Wire> {
     const user = await cockpit.user();
@@ -68,8 +74,11 @@ export function open(path: string): Wire {
     });
 
     channel.addEventListener("close", (_event, options) => {
+        // Name the socket in the reason. Cockpit says only "not-found", which sends the reader looking for
+        // a broken page when the real answer is that the daemon is not installed, or not running, or that
+        // its runtime directory is somewhere this file did not guess.
         const why = (options as { problem?: string })?.problem ?? "closed";
-        for (const closer of closers) closer(why);
+        for (const closer of closers) closer(`${why} (${path})`);
     });
 
     return {
