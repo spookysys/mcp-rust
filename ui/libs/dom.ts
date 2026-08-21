@@ -4,6 +4,14 @@
 type Attrs = Record<string, string | number | boolean | EventListener>;
 type Child = Node | string | null | undefined | false;
 
+/** Drops any falsy child, the empty string included, so a conditional child can be inline. */
+const keep = (c: Child): c is Node | string => Boolean(c);
+
+/** A schema key or a status field as a person reads it: `open_files` becomes `open files`. */
+export function label(key: string): string {
+    return key.replace(/_/g, " ");
+}
+
 export function el<K extends keyof HTMLElementTagNameMap>(
     tag: K,
     attrs: Attrs = {},
@@ -15,12 +23,12 @@ export function el<K extends keyof HTMLElementTagNameMap>(
         else if (value === true) node.setAttribute(key, "");
         else if (value !== false) node.setAttribute(key, String(value));
     }
-    node.append(...children.filter((c): c is Node | string => Boolean(c)));
+    node.append(...children.filter(keep));
     return node;
 }
 
 export function fill(into: HTMLElement, ...children: Child[]): void {
-    into.replaceChildren(...children.filter((c): c is Node | string => Boolean(c)));
+    into.replaceChildren(...children.filter(keep));
 }
 
 /** The page's root in the document, and a hook that replaces it with the boot error. */

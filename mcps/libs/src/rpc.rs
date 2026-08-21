@@ -9,7 +9,8 @@
 
 use serde_json::{Value, json};
 
-use crate::feature::{self, Fault, INVALID_PARAMS, METHOD_NOT_FOUND};
+use crate::feature::{self, Fault, INVALID_PARAMS, METHOD_NOT_FOUND, PROGRESS_TOKEN, error};
+use crate::sock::Session;
 use crate::{Door, Mcp, Wire, subs};
 
 /// The one version this build serves. A client repeats it in the `_meta` of every request, so there is
@@ -22,7 +23,6 @@ const PROTOCOL_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 const CLIENT_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
 const SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
 const LOG_LEVEL: &str = "io.modelcontextprotocol/logLevel";
-const PROGRESS_TOKEN: &str = "progressToken";
 
 /// The protocol's error code for a version it does not serve. The specification reserves this number
 /// for exactly this case.
@@ -34,15 +34,6 @@ const CACHE_SCOPE: &str = "private";
 /// How long a list stays fresh, in milliseconds. A door's lists are `const` and the version is fixed,
 /// so five minutes is safe; the value only has to be non-zero for a client to cache the result at all.
 const LIST_TTL: u64 = 300_000;
-
-/// What the dispatcher knows about one connection: the door it arrived on, its registry id, and the
-/// channel its writer thread drains. The door is the tool list, decided by the kernel in `sock.rs` and
-/// never by a message.
-pub(crate) struct Session {
-    pub door: &'static Door,
-    pub id: u64,
-    pub tx: std::sync::mpsc::Sender<Vec<u8>>,
-}
 
 /// Turn one message into at most one response.
 ///
@@ -95,11 +86,12 @@ pub(crate) fn answer<T: Mcp>(req: &Value, session: &Session) -> Option<Value> {
         return None;
     }
 
-    // Record the request as in-flight and take its cancel flag, then hand that flag to the wire so a
-    // running tool can see a cancellation.
-    let cancelled = subs::begin(session.id, &id);
-    let stop = std::sync::Arc::clone(&cancelled);
-    let wire = Wire { cancelled, ..wire };
+    // Record the request as in-flight and hand its cancel flag to the wire, so a running tool can see
+    // a cancellation.
+    let wire = Wire {
+        cancelled: subs::begin(session.id, &id),
+        ..wire
+    };
     let door = session.door;
 
     let result = match method {
@@ -109,7 +101,7 @@ pub(crate) fn answer<T: Mcp>(req: &Value, session: &Session) -> Option<Value> {
         "tools/list" => feature::tools_list(door, params),
         "tools/call" => feature::tools_call(door, params, &wire),
 
-        "resources/list" => feature::resources_list(door, params),
+        "resources/list" => feature::resources_list::<T>(door, params),
         "resources/templates/list" => feature::templates_list(door, params),
         "resources/read" => feature::resources_read::<T>(door, params, &wire),
 
@@ -128,7 +120,7 @@ pub(crate) fn answer<T: Mcp>(req: &Value, session: &Session) -> Option<Value> {
     // If the caller cancelled while this ran, say nothing more about the request; the protocol forbids
     // it. The flag is this request's own, so a half-closed connection, which is still owed its answer,
     // is never mistaken for a cancelled one.
-    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+    if wire.cancelled.load(std::sync::atomic::Ordering::Relaxed) {
         return None;
     }
 
@@ -237,19 +229,4 @@ fn ttl(method: &str) -> Option<u64> {
         "resources/read" => Some(0),
         _ => None,
     }
-}
-
-/// Build a JSON-RPC error for a bare code and message. `sock.rs` calls this for the failures it meets
-/// before a `Fault` exists - a parse error, or a connection over its in-flight limit.
-pub(crate) fn fault(id: Value, code: i32, message: &str) -> Value {
-    error(id, Fault::new(code, message.to_owned()))
-}
-
-fn error(id: Value, f: Fault) -> Value {
-    let mut e = json!({ "code": f.code, "message": f.message });
-    // Absent, not null: `data` is optional, and the same rule that governs `instructions` governs it.
-    if let Some(data) = f.data {
-        e["data"] = data;
-    }
-    json!({ "jsonrpc": "2.0", "id": id, "error": e })
 }

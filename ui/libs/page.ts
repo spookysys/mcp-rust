@@ -27,13 +27,24 @@ export async function page(
     const { main, fail } = shell(title);
     try {
         const mcp = await Mcp.open(await openDoor(backend, door));
-        main.append(await statusCard(mcp));
 
+        // The card and the tool listing need nothing from each other, so both round trips are in flight
+        // before either is awaited. Each one is a Cockpit round trip, the only wait a person sees here.
+        const card = statusCard(mcp);
+        const listing = mcp.tools();
+        // Marks the listing's rejection handled if the card throws first. The await below still throws,
+        // so `fail` still runs; this only keeps a second rejection from reaching the frame unhandled.
+        listing.catch(() => {});
+
+        main.append(await card);
+
+        // `extra` is handed `main` and may append to it directly, so it runs once the card is in place.
+        // What it returns belongs under the card.
         if (extra) main.append(await extra({ mcp, main }));
 
         // Every tool on this door becomes a form. There is nothing to filter: the admin door serves the
         // settings tools and only those, so being listed here is what makes a tool a setting.
-        const tools = await mcp.tools();
+        const tools = await listing;
         if (tools.length) {
             main.append(el("h2", {}, "Settings"));
             for (const tool of tools) main.append(toolForm(mcp, tool));

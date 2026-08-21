@@ -138,27 +138,18 @@ export class Mcp {
             this.watching.get(msg.params?.uri)?.();
             return;
         }
-        // The acknowledgment settles a `subscriptions/listen`, and it names the request that opened it.
-        if (msg.method === "notifications/subscriptions/acknowledged") {
-            this.settle(msg.params?._meta?.[SUBSCRIPTION_ID], {});
-            return;
-        }
-        if (msg.method !== undefined) return;
+        // The acknowledgment settles a `subscriptions/listen`, and it names the request that opened it,
+        // so it resolves through the same path as an ordinary reply.
+        const ack = msg.method === "notifications/subscriptions/acknowledged";
+        if (!ack && msg.method !== undefined) return;
+        const id = ack ? msg.params?._meta?.[SUBSCRIPTION_ID] : msg.id;
 
         // A response with nothing waiting for it is the daemon closing a subscription. The page is going
         // away anyway, so there is nothing to do.
-        const waiting = this.pending.get(msg.id);
-        if (!waiting) return;
-        this.pending.delete(msg.id);
-        if (msg.error) waiting.fail(new Error(msg.error.message ?? "failed"));
-        else waiting.ok(msg.result);
-    }
-
-    private settle(id: unknown, result: unknown): void {
-        if (typeof id !== "number") return;
         const waiting = this.pending.get(id);
         if (!waiting) return;
         this.pending.delete(id);
-        waiting.ok(result);
+        if (msg.error) waiting.fail(new Error(msg.error.message ?? "failed"));
+        else waiting.ok(ack ? {} : msg.result);
     }
 }

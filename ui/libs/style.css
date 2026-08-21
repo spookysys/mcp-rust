@@ -28,8 +28,8 @@ button { border: 0; border-radius: .25rem; cursor: pointer; font: inherit;
     margin: .75rem 0 0; padding: .5rem .75rem; }
 .answer.failed { background: color-mix(in srgb, #c00 18%, transparent); }
 
-ul.guests { list-style: none; margin: 0; padding: 0; }
-ul.guests li { border-bottom: 1px solid color-mix(in srgb, currentColor 12%, transparent);
+ul.items { list-style: none; margin: 0; padding: 0; }
+ul.items li { border-bottom: 1px solid color-mix(in srgb, currentColor 12%, transparent);
     padding: .35rem 0; }
-ul.guests li:last-child { border-bottom: 0; }
+ul.items li:last-child { border-bottom: 0; }
 .empty { color: color-mix(in srgb, currentColor 55%, transparent); }

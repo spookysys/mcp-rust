@@ -200,11 +200,10 @@ fn acknowledged(id: &Value, uris: &[String]) -> Vec<u8> {
     if !uris.is_empty() {
         notifications["resourceSubscriptions"] = json!(uris);
     }
-    line(json!({
-        "jsonrpc": "2.0",
-        "method": "notifications/subscriptions/acknowledged",
-        "params": { "_meta": { SUBSCRIPTION_ID: id }, "notifications": notifications },
-    }))
+    notification(
+        "notifications/subscriptions/acknowledged",
+        json!({ "_meta": { SUBSCRIPTION_ID: id }, "notifications": notifications }),
+    )
 }
 
 /// Add a URI to this connection's implicit subscription, creating that subscription on first use.
@@ -269,15 +268,18 @@ fn updated(uri: &str, id: Option<&Value>) -> Vec<u8> {
     if let Some(id) = id {
         params["_meta"] = json!({ SUBSCRIPTION_ID: id });
     }
-    line(json!({
-        "jsonrpc": "2.0",
-        "method": "notifications/resources/updated",
-        "params": params,
-    }))
+    notification("notifications/resources/updated", params)
 }
 
-fn line(v: Value) -> Vec<u8> {
+/// Serialise one message and frame it the way the wire expects: one JSON object, one newline. Every
+/// message the daemon writes goes through here, so the framing is defined once.
+pub(crate) fn line(v: Value) -> Vec<u8> {
     let mut bytes = v.to_string().into_bytes();
     bytes.push(b'\n');
     bytes
+}
+
+/// One JSON-RPC notification, framed. A notification carries no id, because nobody answers it.
+pub(crate) fn notification(method: &str, params: Value) -> Vec<u8> {
+    line(json!({ "jsonrpc": "2.0", "method": method, "params": params }))
 }

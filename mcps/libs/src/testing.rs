@@ -7,12 +7,13 @@
 //! which is what `cargo xtask verify` is for.
 //!
 //! ```ignore
-//! let daemon = Daemon::start(env!("CARGO_BIN_EXE_botpartyd"), "botparty");
+//! let daemon = Daemon::start(env!("CARGO_BIN_EXE_demod"), "demo");
 //! let mut conn = daemon.connect();          // or door("admin") for a named door
 //! conn.open();
-//! assert_eq!(conn.call("tools/call", json!({ "name": "guests" }))["result"]["isError"], false);
+//! assert_eq!(conn.call("tools/call", json!({ "name": "read_all" }))["result"]["isError"], false);
 //! ```
 
+use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -209,8 +210,7 @@ impl Conn {
     /// Each request carries whatever its protocol requires, added here, so a test never writes the
     /// metadata and cannot forget it. Use this when the test is about ids, or about two requests being
     /// live at once; use [`Conn::call`] otherwise.
-    pub fn request(&mut self, id: i64, method: &str, params: Value) {
-        let mut params = params;
+    pub fn request(&mut self, id: i64, method: &str, mut params: Value) {
         #[cfg(feature = "modern")]
         {
             params["_meta"] = json!({
@@ -373,11 +373,9 @@ impl Conn {
     pub fn expect_no_update(&mut self, uri: &str) {
         self.call("tools/list", json!({}));
         let seen: Vec<&Value> = self
-            .pub_notifications
-            .iter()
-            .filter(|v| {
-                v["method"] == "notifications/resources/updated" && v["params"]["uri"] == uri
-            })
+            .seen("notifications/resources/updated")
+            .into_iter()
+            .filter(|v| v["params"]["uri"] == uri)
             .collect();
         assert!(
             seen.is_empty(),
@@ -458,7 +456,7 @@ impl Conn {
 /// message over one such field, which reads as a dead server. And every result of the newer protocol
 /// must name its kind, which a client uses to tell a finished answer from one asking for more input.
 fn well_formed(msg: &Value) {
-    no_nulls(msg, "");
+    no_nulls(msg, &mut String::new());
 
     #[cfg(feature = "modern")]
     if let Some(result) = msg.get("result") {
@@ -504,17 +502,24 @@ fn cacheable(method: &str, msg: &Value) {
 fn cacheable(_method: &str, _msg: &Value) {}
 
 /// Walk a message and panic at the first null, naming its path. An optional field must be absent.
-fn no_nulls(v: &Value, path: &str) {
+fn no_nulls(v: &Value, path: &mut String) {
     match v {
         Value::Null => panic!("`{path}` is null; an optional field must be absent instead"),
         Value::Object(map) => {
             for (k, v) in map {
-                no_nulls(v, &format!("{path}.{k}"));
+                let len = path.len();
+                path.push('.');
+                path.push_str(k);
+                no_nulls(v, path);
+                path.truncate(len);
             }
         }
         Value::Array(items) => {
             for (i, v) in items.iter().enumerate() {
-                no_nulls(v, &format!("{path}[{i}]"));
+                let len = path.len();
+                let _ = write!(path, "[{i}]");
+                no_nulls(v, path);
+                path.truncate(len);
             }
         }
         _ => {}

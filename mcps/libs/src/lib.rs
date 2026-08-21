@@ -324,6 +324,7 @@ impl Hints {
 
 /// Something a door serves for reading, which a page can also subscribe to. It appears on whichever
 /// [`Door`]s list it.
+#[derive(Clone, Copy)]
 pub struct Resource {
     /// Conventionally `mcp://<something>`.
     pub uri: &'static str,
@@ -663,11 +664,7 @@ impl Ctx<'_> {
     }
 
     fn notify(&self, method: &str, params: Value) {
-        let mut line = json!({ "jsonrpc": "2.0", "method": method, "params": params })
-            .to_string()
-            .into_bytes();
-        line.push(b'\n');
-        let _ = self.wire.tx.send(line);
+        let _ = self.wire.tx.send(subs::notification(method, params));
     }
 }
 

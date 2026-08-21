@@ -263,7 +263,7 @@ it).
 - It resolves a bare name through `$XDG_RUNTIME_DIR` and never guesses `/run/user/<uid>`. It accepts `-U`,
   so a command written for `ncat` works here too.
 
-Why keep our own program? Because it is smaller: 0.6 MB PSS per connection, against 1.3 MB for `socat` and
+Why keep our own program? Because it is smaller: 0.5 MB PSS per connection, against 1.3 MB for `socat` and
 2.9 MB for `ncat`. That difference in size is why we keep it. When a client can open a Unix socket, delete
 `mcpcat`.
 

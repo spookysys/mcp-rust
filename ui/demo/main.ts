@@ -13,10 +13,10 @@ import { page, type Page } from "../libs/page.ts";
 const NOTES = "mcp://notes";
 
 page("demo", "Demo", async ({ mcp }: Page) => {
-    const list = el("ul", { class: "guests" });
+    const list = el("ul", { class: "items" });
     const card = el("section", { class: "card" }, el("h2", {}, "The notebook"), list);
 
-    await mcp.watch(NOTES, async () => {
+    const draw = async () => {
         const { notes = [] } = (await mcp.resource(NOTES)) ?? {};
         fill(
             list,
@@ -24,6 +24,11 @@ page("demo", "Demo", async ({ mcp }: Page) => {
                 ? notes.map((text: string) => el("li", {}, text))
                 : [el("li", { class: "empty" }, "nothing written yet")]),
         );
+    };
+    // The daemon can drop the connection mid-redraw, so the rejection is caught here rather than
+    // reaching the frame as an unhandled one.
+    await mcp.watch(NOTES, () => {
+        draw().catch(() => {});
     });
 
     return card;

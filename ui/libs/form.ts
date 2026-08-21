@@ -1,7 +1,7 @@
 // Build a form from a tool's JSON Schema. A new configuration field on a backend is a new schema
 // property and nothing else, so no HTML is written by hand.
 
-import { el, fill } from "./dom.ts";
+import { el, fill, label } from "./dom.ts";
 import type { Mcp, Schema, Tool } from "./mcp.ts";
 
 export function toolForm(mcp: Mcp, tool: Tool): HTMLElement {
@@ -27,11 +27,11 @@ export function toolForm(mcp: Mcp, tool: Tool): HTMLElement {
 }
 
 function field(name: string, schema: Schema, required: boolean): HTMLElement {
-    const label = schema.description ?? name.replace(/_/g, " ");
+    const text = schema.description ?? label(name);
     return el(
         "label",
         {},
-        el("span", {}, label, required ? el("em", { class: "required" }, " required") : null),
+        el("span", {}, text, required ? el("em", { class: "required" }, " required") : null),
         input(name, schema, required),
     );
 }
@@ -40,7 +40,7 @@ function input(name: string, schema: Schema, required: boolean): HTMLElement {
     if (schema.enum) {
         return el(
             "select",
-            { name, ...(required ? { required: true } : {}) },
+            { name, required },
             ...schema.enum.map((value) => el("option", { value }, value)),
         );
     }
@@ -54,7 +54,7 @@ function input(name: string, schema: Schema, required: boolean): HTMLElement {
               : schema.type === "boolean"
                 ? "checkbox"
                 : "text";
-    return el("input", { name, type, ...(required ? { required: true } : {}) });
+    return el("input", { name, type, required });
 }
 
 async function run(mcp: Mcp, tool: Tool, form: HTMLFormElement, answer: HTMLElement) {

@@ -90,6 +90,11 @@ fn bin() -> PathBuf {
     }
 }
 
+/// Where `mcpcat` is installed.
+fn mcpcat() -> PathBuf {
+    bin().join("mcpcat")
+}
+
 /// Where the systemd user units go.
 fn units() -> PathBuf {
     home().join(".config/systemd/user")
@@ -206,7 +211,7 @@ fn install(chosen: &[String], ui: bool, modern: bool) -> Result<(), String> {
     fs::create_dir_all(units()).map_err(|e| format!("{}: {e}", units().display()))?;
 
     fs::create_dir_all(bin()).map_err(|e| format!("{}: {e}", bin().display()))?;
-    place(&target.join("mcpcat"), &bin().join("mcpcat"), 0o755)?;
+    place(&target.join("mcpcat"), &mcpcat(), 0o755)?;
     // An older install put mcpcat beside the daemons. Remove that copy, so `mcpcat` names one file.
     let _ = fs::remove_file(libexec().join("mcpcat"));
 
@@ -253,21 +258,17 @@ fn install(chosen: &[String], ui: bool, modern: bool) -> Result<(), String> {
     }
 
     println!("\nRegister with an agent:\n");
-    let mcpcat = bin().join("mcpcat");
-    for name in chosen {
-        // One line per door, because each door is its own MCP. Register against the door an agent should
-        // have, not all of them.
-        for unit in socket_units(name) {
-            let target = match door_of(name, &unit) {
-                Some(door) => format!("{name}-{door}"),
-                None => name.clone(),
-            };
-            println!("  claude mcp add {target} -- {} {target}", mcpcat.display());
-        }
+    // One line per door, because each door is its own MCP. Register against the door an agent should
+    // have, not all of them.
+    for target in targets(chosen) {
+        println!(
+            "  claude mcp add {target} -- {} {target}",
+            mcpcat().display()
+        );
     }
     println!(
         "\nOpenCode: {{\"type\": \"local\", \"command\": [\"{}\", \"<backend-door>\"]}}",
-        mcpcat.display()
+        mcpcat().display()
     );
     Ok(())
 }
@@ -362,7 +363,7 @@ fn answering(chosen: &[String]) -> Result<(), String> {
 /// Send one `ping` through `mcpcat` and return the reply. Dropping the stdin handle closes the write
 /// half, which is how `mcpcat` learns there is no more input.
 fn round_trip(target: &str) -> Result<String, String> {
-    let mut child = Command::new(bin().join("mcpcat"))
+    let mut child = Command::new(mcpcat())
         .arg(target)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -394,7 +395,7 @@ fn ask_claude(chosen: &[String], era: Era, checks: &mut Vec<Check>) {
     };
     let dir = std::env::temp_dir().join(format!("mcp-verify-{}", std::process::id()));
     let _ = fs::create_dir_all(&dir);
-    let mcpcat = bin().join("mcpcat");
+    let mcpcat = mcpcat();
     let doors = targets(chosen);
 
     for door in &doors {
@@ -432,10 +433,8 @@ fn ask_claude(chosen: &[String], era: Era, checks: &mut Vec<Check>) {
             era: era.label(),
             client: "claude",
             door: door.clone(),
-            wanted: match era {
-                Era::Legacy => "connects",
-                Era::Modern => "connects",
-            },
+            // Claude Code speaks both protocols, so it is expected to connect on either build.
+            wanted: "connects",
             saw: read_claude(&said, door),
         });
     }
@@ -562,7 +561,7 @@ fn uninstall(chosen: &[String]) -> Result<(), String> {
         .filter(|b| libexec().join(format!("{b}d")).exists())
         .collect();
     if left.is_empty() {
-        remove(&bin().join("mcpcat"));
+        remove(&mcpcat());
     } else {
         println!("kept mcpcat: still used by {left:?}");
     }

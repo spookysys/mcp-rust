@@ -24,22 +24,13 @@
 
 use serde_json::{Value, json};
 
-use crate::feature::{self, Fault, INVALID_PARAMS, METHOD_NOT_FOUND};
+use crate::feature::{self, Fault, INVALID_PARAMS, METHOD_NOT_FOUND, PROGRESS_TOKEN, error};
+use crate::sock::Session;
 use crate::{Door, Mcp, Wire, subs};
 
 /// The versions this build speaks, newest first. Negotiation answers a client with its own version when
 /// it is one of these, and falls back to the newest otherwise.
 const PROTOCOLS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
-
-const PROGRESS_TOKEN: &str = "progressToken";
-
-/// What the dispatcher knows about one connection: the door it arrived on, its registry id, and the
-/// channel its writer thread drains.
-pub(crate) struct Session {
-    pub door: &'static Door,
-    pub id: u64,
-    pub tx: std::sync::mpsc::Sender<Vec<u8>>,
-}
 
 /// Turn one message into at most one response. `None` means none is owed: a notification, or a request
 /// the caller cancelled while it ran.
@@ -62,8 +53,6 @@ pub(crate) fn answer<T: Mcp>(req: &Value, session: &Session) -> Option<Value> {
     };
 
     let door = session.door;
-    let cancelled = subs::begin(session.id, &id);
-    let stop = std::sync::Arc::clone(&cancelled);
     // Progress is read per request, as in the newer protocol. Logging is not: this protocol set the
     // level once with `logging/setLevel`, and it is remembered per connection, so it is read from the
     // registry here. `feature.rs` never learns which of the two protocols set it.
@@ -74,7 +63,7 @@ pub(crate) fn answer<T: Mcp>(req: &Value, session: &Session) -> Option<Value> {
             .and_then(|m| m.get(PROGRESS_TOKEN))
             .cloned(),
         logging: subs::level(session.id),
-        cancelled,
+        cancelled: subs::begin(session.id, &id),
     };
 
     let result = match method {
@@ -84,7 +73,7 @@ pub(crate) fn answer<T: Mcp>(req: &Value, session: &Session) -> Option<Value> {
         "tools/list" => feature::tools_list(door, params),
         "tools/call" => feature::tools_call(door, params, &wire),
 
-        "resources/list" => feature::resources_list(door, params),
+        "resources/list" => feature::resources_list::<T>(door, params),
         "resources/templates/list" => feature::templates_list(door, params),
         "resources/read" => feature::resources_read::<T>(door, params, &wire),
         "resources/subscribe" => with_uri(params, |uri| {
@@ -129,7 +118,7 @@ pub(crate) fn answer<T: Mcp>(req: &Value, session: &Session) -> Option<Value> {
     subs::finish(session.id, &id);
     // If the caller cancelled while this ran, say nothing more. The flag is this request's own, so a
     // half-closed connection, still owed its answer, is not mistaken for a cancelled one.
-    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+    if wire.cancelled.load(std::sync::atomic::Ordering::Relaxed) {
         return None;
     }
 
@@ -173,19 +162,4 @@ fn with_uri(params: &Value, f: impl FnOnce(&str) -> Value) -> Result<Value, Faul
         Some(uri) => Ok(f(uri)),
         None => Err(Fault::new(INVALID_PARAMS, "`uri` is required".to_owned())),
     }
-}
-
-/// Build a JSON-RPC error for a bare code and message. `sock.rs` calls this for the failures it meets
-/// before a `Fault` exists - a parse error, or a connection over its in-flight limit.
-pub(crate) fn fault(id: Value, code: i32, message: &str) -> Value {
-    error(id, Fault::new(code, message.to_owned()))
-}
-
-fn error(id: Value, f: Fault) -> Value {
-    let mut e = json!({ "code": f.code, "message": f.message });
-    // Absent, not null: `data` is optional, and a strict client rejects a message that sends it as null.
-    if let Some(data) = f.data {
-        e["data"] = data;
-    }
-    json!({ "jsonrpc": "2.0", "id": id, "error": e })
 }

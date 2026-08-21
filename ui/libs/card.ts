@@ -1,7 +1,7 @@
 // The status card. The lib builds `mcp://status` from the backend's own fields plus name, version, and
 // the number of open connections, so no backend has to provide one.
 
-import { el, fill } from "./dom.ts";
+import { el, fill, label } from "./dom.ts";
 import type { Mcp } from "./mcp.ts";
 
 const STATUS = "mcp://status";
@@ -38,7 +38,7 @@ export async function statusCard(mcp: Mcp): Promise<HTMLElement> {
 
 function rows(fields: Record<string, unknown>): HTMLElement[] {
     return Object.entries(fields).flatMap(([key, value]) => [
-        el("dt", {}, key.replace(/_/g, " ")),
+        el("dt", {}, label(key)),
         el("dd", {}, typeof value === "object" ? JSON.stringify(value) : String(value)),
     ]);
 }

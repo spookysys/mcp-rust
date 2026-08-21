@@ -10,11 +10,13 @@ use std::panic::{self, AssertUnwindSafe};
 
 use serde_json::{Value, json};
 
-use crate::{Ctx, Door, Level, Mcp, Out, STATUS, Wire, subs};
+use crate::{Ctx, Door, Level, Mcp, Out, Resource, STATUS, Wire, subs};
 
 const JSON: &str = "application/json";
-const STATUS_NAME: &str = "status";
-const STATUS_DESC: &str = "This backend's state, as a status card would show it.";
+
+/// The `_meta` key a caller sends to ask for progress. Both protocols spell it the same way, so it is
+/// named once here rather than in each dispatcher.
+pub(crate) const PROGRESS_TOKEN: &str = "progressToken";
 
 /// How many items one page of a list holds.
 ///
@@ -62,6 +64,34 @@ impl Fault {
     }
 }
 
+/// Build a JSON-RPC error for a bare code and message. `sock.rs` calls this for the failures it meets
+/// before a `Fault` exists - a parse error, or a connection over its in-flight limit.
+pub(crate) fn fault(id: Value, code: i32, message: &str) -> Value {
+    error(id, Fault::new(code, message.to_owned()))
+}
+
+/// Wrap a [`Fault`] as the error reply to one request.
+pub(crate) fn error(id: Value, f: Fault) -> Value {
+    let mut e = json!({ "code": f.code, "message": f.message });
+    // Absent, not null: `data` is optional, and a strict client rejects a message that sends it as null.
+    if let Some(data) = f.data {
+        e["data"] = data;
+    }
+    json!({ "jsonrpc": "2.0", "id": id, "error": e })
+}
+
+/// Add a human label to a listing entry, or leave the field out entirely.
+///
+/// Absent, never null: an optional field sent as null is a type error, and a strict client rejects the
+/// whole result over one. Every list method that can carry a title goes through here, so none of them
+/// can forget the rule.
+fn titled(mut entry: Value, title: Option<&'static str>) -> Value {
+    if let Some(title) = title {
+        entry["title"] = json!(title);
+    }
+    entry
+}
+
 /// The capabilities this door advertises.
 ///
 /// Tools, resource subscriptions, and logging are always on. Prompts appear only if the door has any,
@@ -86,22 +116,21 @@ pub(crate) fn tools_list(door: &Door, params: &Value) -> Result<Value, Fault> {
     let tools: Vec<Value> = page
         .iter()
         .map(|t| {
-            let mut entry = json!({
-                "name": t.name,
-                "description": t.description,
-                "inputSchema": (t.schema)(),
-                "annotations": {
-                    "readOnlyHint": t.hints.read_only,
-                    "destructiveHint": t.hints.destructive,
-                    "idempotentHint": t.hints.idempotent,
-                    "openWorldHint": t.hints.open_world,
-                },
-            });
-            // Omit these when absent; never send null. An optional field sent as null is a type error,
-            // and a strict client rejects the whole result over one.
-            if let Some(title) = t.title {
-                entry["title"] = json!(title);
-            }
+            let mut entry = titled(
+                json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "inputSchema": (t.schema)(),
+                    "annotations": {
+                        "readOnlyHint": t.hints.read_only,
+                        "destructiveHint": t.hints.destructive,
+                        "idempotentHint": t.hints.idempotent,
+                        "openWorldHint": t.hints.open_world,
+                    },
+                }),
+                t.title,
+            );
+            // Absent, never null, for the same reason `titled` omits a missing title.
             if let Some(output) = t.output {
                 entry["outputSchema"] = output();
             }
@@ -171,28 +200,49 @@ fn answered(out: Out, failed: bool) -> Value {
 
 // ---- resources and templates ----------------------------------------------------------------------
 
-pub(crate) fn resources_list(door: &Door, params: &Value) -> Result<Value, Fault> {
-    // The status resource is served on every door, listed first, then the door's own resources.
-    let status = Resourceish {
-        uri: STATUS,
-        name: STATUS_NAME,
-        title: None,
-        description: STATUS_DESC,
-        mime: JSON,
-    };
-    let all: Vec<Resourceish> = std::iter::once(status)
-        .chain(door.resources.iter().map(|r| Resourceish {
-            uri: r.uri,
-            name: r.name,
-            title: r.title,
-            description: r.description,
-            mime: r.mime,
-        }))
-        .collect();
-
+pub(crate) fn resources_list<T: Mcp>(door: &Door, params: &Value) -> Result<Value, Fault> {
+    let all: Vec<Resource> = served::<T>(door).collect();
     let (page, next) = paginate(&all, params)?;
-    let resources: Vec<Value> = page.iter().map(Resourceish::listed).collect();
+    let resources: Vec<Value> = page
+        .iter()
+        .map(|r| {
+            titled(
+                json!({
+                    "uri": r.uri,
+                    "name": r.name,
+                    "description": r.description,
+                    "mimeType": r.mime,
+                }),
+                r.title,
+            )
+        })
+        .collect();
     Ok(listing(json!({ "resources": resources }), next))
+}
+
+/// Everything this door serves for reading: the free status resource first, then the door's own.
+///
+/// The status resource is an ordinary [`Resource`] here, not a case the list and read paths each carry
+/// separately. A second resource the lib serves for free would join this list and need nothing else.
+fn served<T: Mcp>(door: &Door) -> impl Iterator<Item = Resource> + '_ {
+    std::iter::once(status_resource::<T>()).chain(door.resources.iter().copied())
+}
+
+/// The free [`STATUS`] resource, as a [`Resource`] like any other. A generic fn item coerces to the
+/// plain fn pointer `read` holds, which is what lets the backend type travel into an ordinary literal.
+fn status_resource<T: Mcp>() -> Resource {
+    Resource {
+        uri: STATUS,
+        name: "status",
+        title: None,
+        description: "This backend's state, as a status card would show it.",
+        mime: JSON,
+        read: status_read::<T>,
+    }
+}
+
+fn status_read<T: Mcp>(_: &Ctx) -> Result<String, String> {
+    Ok(status_json::<T>().to_string())
 }
 
 pub(crate) fn templates_list(door: &Door, params: &Value) -> Result<Value, Fault> {
@@ -200,16 +250,15 @@ pub(crate) fn templates_list(door: &Door, params: &Value) -> Result<Value, Fault
     let templates: Vec<Value> = page
         .iter()
         .map(|t| {
-            let mut entry = json!({
-                "uriTemplate": t.uri,
-                "name": t.name,
-                "description": t.description,
-                "mimeType": t.mime,
-            });
-            if let Some(title) = t.title {
-                entry["title"] = json!(title);
-            }
-            entry
+            titled(
+                json!({
+                    "uriTemplate": t.uri,
+                    "name": t.name,
+                    "description": t.description,
+                    "mimeType": t.mime,
+                }),
+                t.title,
+            )
         })
         .collect();
     Ok(listing(json!({ "resourceTemplates": templates }), next))
@@ -225,11 +274,7 @@ pub(crate) fn resources_read<T: Mcp>(
         .and_then(Value::as_str)
         .unwrap_or_default();
 
-    if uri == STATUS {
-        return Ok(contents(STATUS, JSON, status_json::<T>().to_string()));
-    }
-
-    if let Some(res) = door.resources.iter().find(|r| r.uri == uri) {
+    if let Some(res) = served::<T>(door).find(|r| r.uri == uri) {
         let text = guarded(uri, || {
             (res.read)(&Ctx {
                 args: &Value::Null,
@@ -252,31 +297,6 @@ pub(crate) fn resources_read<T: Mcp>(
         INVALID_PARAMS,
         format!("no such resource: {uri}"),
     ))
-}
-
-/// A resource flattened for listing. The status resource and a door's own resources share this shape,
-/// so `resources_list` can page them as one list.
-struct Resourceish {
-    uri: &'static str,
-    name: &'static str,
-    title: Option<&'static str>,
-    description: &'static str,
-    mime: &'static str,
-}
-
-impl Resourceish {
-    fn listed(&self) -> Value {
-        let mut entry = json!({
-            "uri": self.uri,
-            "name": self.name,
-            "description": self.description,
-            "mimeType": self.mime,
-        });
-        if let Some(title) = self.title {
-            entry["title"] = json!(title);
-        }
-        entry
-    }
 }
 
 fn contents(uri: &str, mime: &str, text: String) -> Value {
@@ -336,25 +356,18 @@ pub(crate) fn prompts_list(door: &Door, params: &Value) -> Result<Value, Fault> 
     let prompts: Vec<Value> = page
         .iter()
         .map(|p| {
-            let mut entry = json!({
-                "name": p.name,
-                "description": p.description,
-                "arguments": p.arguments.iter().map(|a| {
-                    let mut arg = json!({
+            titled(
+                json!({
+                    "name": p.name,
+                    "description": p.description,
+                    "arguments": p.arguments.iter().map(|a| titled(json!({
                         "name": a.name,
                         "description": a.description,
                         "required": a.required,
-                    });
-                    if let Some(title) = a.title {
-                        arg["title"] = json!(title);
-                    }
-                    arg
-                }).collect::<Vec<_>>(),
-            });
-            if let Some(title) = p.title {
-                entry["title"] = json!(title);
-            }
-            entry
+                    }), a.title)).collect::<Vec<_>>(),
+                }),
+                p.title,
+            )
         })
         .collect();
     Ok(listing(json!({ "prompts": prompts }), next))

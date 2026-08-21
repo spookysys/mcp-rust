@@ -26,7 +26,7 @@ Cockpit page ----------------------------> the same socket, directly (no mcpcat)
   *standard* transports, so a Unix socket is a custom one that a client can support and no client we use
   does. `mcpcat` supplies the missing part. **When a client can open a Unix socket, delete `mcpcat`.**
 - **`ncat -U <socket>` does the same work, and `socat -t60` does too.** Both are correct. We keep
-  `mcpcat` because it is smaller: 0.6 MB PSS per connection, against 2.9 MB for `ncat` and 1.3 MB for
+  `mcpcat` because it is smaller: 0.5 MB PSS per connection, against 2.9 MB for `ncat` and 1.3 MB for
   `socat`. The measurement is in the table below. Two warnings if you use the other programs on a daemon:
   `socat` without `-t` closes the connection 0.5 seconds after the input ends, so a slower tool loses its
   result, and `ncat --no-shutdown` makes the client wait forever.
@@ -229,14 +229,15 @@ MCP `2026-07-28` removed the `initialize` handshake. Each request now names its 
 
 ## Measured, not guessed
 
-Release build, this machine, 2026-08-20. The perf test in `mcps/demo/tests/daemon.rs` re-measures the
-round trip and fails if it regresses past a millisecond.
+Release build, this machine, 2026-08-20. The `mcpcat` row was re-measured on 2026-08-21, after its read
+buffer went from 64 KiB to 8 KiB. The perf test in `mcps/demo/tests/daemon.rs` re-measures the round trip
+and fails if it regresses past a millisecond.
 
 | | |
 |---|---|
 | `tools/call` round trip, through the whole path | **46 microseconds**, and 55 on the `--modern` build |
 | daemon, idle, two doors open | **2.5 MB** RSS (0.6 MB PSS) |
-| `mcpcat`, per open connection | **0.6 MB** PSS (2.3 MB RSS) |
+| `mcpcat`, per open connection | **0.5 MB** PSS (2.2 MB RSS) |
 | the same connection through `socat -t60` | 1.3 MB PSS (4.0 MB RSS), 8 libraries |
 | the same connection through `ncat -U` | 2.9 MB PSS (7.9 MB RSS), 12 libraries |
 | binaries | 0.63 MB a backend, 0.36 MB `mcpcat` |

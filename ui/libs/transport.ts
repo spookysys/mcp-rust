@@ -41,7 +41,11 @@ export function open(path: string): Wire {
     let tail = "";
 
     channel.addEventListener("message", (_event, payload) => {
-        tail += String(payload);
+        const chunk = String(payload);
+        tail += chunk;
+        // No newline means no complete frame, so there is nothing to split yet. Skipping the split keeps
+        // a message that spans many chunks from re-scanning everything received so far on each one.
+        if (!chunk.includes("\n")) return;
         const lines = tail.split("\n");
         tail = lines.pop() ?? "";
         for (const line of lines) {

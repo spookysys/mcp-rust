@@ -21,7 +21,9 @@ use std::{env, fs, process, thread};
 
 use serde_json::Value;
 
-use crate::rpc::{self, Session};
+use crate::feature;
+use crate::rpc;
+use crate::subs::line;
 use crate::{Door, Mcp, subs};
 
 /// The most requests one connection may run at once. Normal use never approaches it. A
@@ -35,6 +37,10 @@ const MAX_INFLIGHT: usize = 64;
 /// limit gives `read_until` a byte budget.
 const MAX_LINE: u64 = 1 << 20;
 
+/// The largest read buffer a connection keeps between requests. A request bigger than this is rare, so
+/// its buffer is released rather than held for the life of the connection.
+const KEEP: usize = 64 * 1024;
+
 /// The name a bare door uses in `FileDescriptorName=`. Its socket has no suffix, but systemd still
 /// needs a name to pass the descriptor under.
 const MAIN_FD: &str = "main";
@@ -45,6 +51,18 @@ const MISCONFIGURED: i32 = 2;
 
 const PARSE_ERROR: i32 = -32700;
 const BUSY: i32 = -32000;
+
+/// What a dispatcher knows about one connection: the door it arrived on, its registry id, and the
+/// channel its writer thread drains. The door is the tool list, and the kernel fixed it by accepting
+/// on one socket, so no message can change it.
+///
+/// It is built here, once per connection, because this is the only place that has all three.
+#[derive(Clone)]
+pub(crate) struct Session {
+    pub door: &'static Door,
+    pub id: u64,
+    pub tx: mpsc::Sender<Vec<u8>>,
+}
 
 /// A listener and the door it serves.
 struct Bound {
@@ -269,9 +287,21 @@ fn session<T: Mcp>(conn: UnixStream, door: &'static Door) {
 
     let inflight = Arc::new(AtomicUsize::new(0));
     let mut reader = BufReader::new(conn);
+    let session = Session {
+        door,
+        id,
+        tx: tx.clone(),
+    };
 
+    // One buffer for the whole connection, so an ordinary request allocates nothing after the first.
+    // A request near MAX_LINE would otherwise leave that capacity on an idle connection for as long as
+    // it lives, so anything past KEEP is released instead of kept.
+    let mut buf = Vec::new();
     loop {
-        let mut buf = Vec::new();
+        match buf.capacity() > KEEP {
+            true => buf = Vec::new(),
+            false => buf.clear(),
+        }
         match reader.by_ref().take(MAX_LINE).read_until(b'\n', &mut buf) {
             // End of input: the reader's half closed. Finish the owed replies, then close.
             Ok(0) => break,
@@ -292,16 +322,15 @@ fn session<T: Mcp>(conn: UnixStream, door: &'static Door) {
             Err(_) => break,
         }
 
-        let text = String::from_utf8_lossy(&buf);
-        let text = text.trim();
+        let text = buf.trim_ascii();
         if text.is_empty() {
             continue;
         }
 
-        let req: Value = match serde_json::from_str(text) {
+        let req: Value = match serde_json::from_slice(text) {
             Ok(req) => req,
             Err(e) => {
-                let f = rpc::fault(Value::Null, PARSE_ERROR, &format!("invalid JSON: {e}"));
+                let f = feature::fault(Value::Null, PARSE_ERROR, &format!("invalid JSON: {e}"));
                 let _ = tx.send(line(f));
                 continue;
             }
@@ -311,14 +340,7 @@ fn session<T: Mcp>(conn: UnixStream, door: &'static Door) {
         // notification ends a subscription. It runs on the reader thread, not its own: the one
         // handler edits the registry, so it is cheap and takes no in-flight slot.
         if req.get("id").is_none() {
-            rpc::answer::<T>(
-                &req,
-                &Session {
-                    door,
-                    id,
-                    tx: tx.clone(),
-                },
-            );
+            rpc::answer::<T>(&req, &session);
             continue;
         }
 
@@ -327,36 +349,30 @@ fn session<T: Mcp>(conn: UnixStream, door: &'static Door) {
         if inflight.fetch_add(1, Ordering::Relaxed) >= MAX_INFLIGHT {
             inflight.fetch_sub(1, Ordering::Relaxed);
             let rid = req.get("id").cloned().unwrap_or(Value::Null);
-            let _ = tx.send(line(rpc::fault(rid, BUSY, "too many requests in flight")));
+            let _ = tx.send(line(feature::fault(
+                rid,
+                BUSY,
+                "too many requests in flight",
+            )));
             continue;
         }
 
-        let tx = tx.clone();
         let inflight = Arc::clone(&inflight);
+        let session = session.clone();
         thread::spawn(move || {
-            let session = Session {
-                door,
-                id,
-                tx: tx.clone(),
-            };
             if let Some(reply) = rpc::answer::<T>(&req, &session) {
-                let _ = tx.send(line(reply));
+                let _ = session.tx.send(line(reply));
             }
             inflight.fetch_sub(1, Ordering::Relaxed);
         });
     }
 
-    // Order matters here. Forget the subscriptions first, then drop this thread's sender. The writer
-    // lives until the last sender is gone, so an in-flight request's cloned sender keeps it alive
-    // until that reply is written, even after the peer has left.
+    // Order matters here. Forget the subscriptions first, then drop every sender this thread holds -
+    // `tx` and the one inside `session`. The writer lives until the last sender is gone, so an in-flight
+    // request's cloned sender keeps it alive until that reply is written, even after the peer has left.
     subs::forget(id);
+    drop(session);
     drop(tx);
-}
-
-fn line(v: Value) -> Vec<u8> {
-    let mut bytes = v.to_string().into_bytes();
-    bytes.push(b'\n');
-    bytes
 }
 
 #[cfg(test)]
