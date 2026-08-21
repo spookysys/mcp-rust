@@ -17,6 +17,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
+use std::time::Duration;
 use std::{env, fs, process, thread};
 
 use serde_json::Value;
@@ -146,15 +147,32 @@ pub(crate) fn serve<T: Mcp>() -> ! {
 
 /// Accept connections on one door until the listener stops being usable. Returning ends the daemon.
 fn accept_forever<T: Mcp>(bound: Bound) {
+    // A listener that fails every time - the process is out of descriptors, or the listener itself has
+    // broken - would spin here at full speed, burning a core and filling the journal while the unit still
+    // reports active. The pause bounds the spin, and giving up after a run of failures turns a door that
+    // can no longer accept into an exit systemd can report. One failure on its own is ordinary, because a
+    // peer may leave between the connection and the accept, so a good connection resets the count.
+    const GIVE_UP: u32 = 16;
+    const PAUSE: Duration = Duration::from_millis(100);
+
+    let mut failures = 0;
     loop {
         match bound.listener.accept() {
             // One thread per connection. The thread gives the connection its identity, its
             // concurrency, and its isolation.
             Ok((conn, _)) => {
+                failures = 0;
                 let door = bound.door;
                 thread::spawn(move || session::<T>(conn, door));
             }
-            Err(e) => eprintln!("{}: accept: {e}", T::NAME),
+            Err(e) => {
+                failures += 1;
+                eprintln!("{}: accept: {e} ({failures} in a row)", T::NAME);
+                if failures == GIVE_UP {
+                    return;
+                }
+                thread::sleep(PAUSE);
+            }
         }
     }
 }
