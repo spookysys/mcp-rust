@@ -1,0 +1,700 @@
+//! Mail on an IMAP server: searched, read, filed, and sent where it lives.
+//!
+//! Nothing is mirrored here. A search is a `SEARCH` on the server and reading a message is a `FETCH`,
+//! so what a tool reports is what is in the mailbox at that moment, and mail that arrived a second ago
+//! is in the next answer. There is no index to rebuild, no sync to be behind, and nothing to go stale.
+//! The cost is that every mail tool needs the network. The status card does not: it is built from the
+//! account settings alone, so the Cockpit page loads whether the servers are up or not.
+//!
+//! Several accounts, because a person has several. Each is a host, a user, and a password; every tool
+//! takes an `account`, and with only one set up it may be left out.
+//!
+//! Two doors. The bare `mcp-imap.sock` is the mail: reading, searching, filing, sending, and the two
+//! spam checks that only look. `mcp-imap-admin.sock` is the account - which server, which password -
+//! and the sweeps that delete in bulk. An agent given the mail door cannot change where the daemon
+//! signs in, cannot read a password back, and cannot empty a folder with one call.
+//!
+//! ```text
+//! agent  --> mcpcat imap        --> mcp-imap.sock       --> the mail
+//! person --> the Cockpit page   --> mcp-imap-admin.sock --> the accounts, and the sweeps
+//! ```
+
+mod accounts;
+mod admin;
+mod imap;
+mod lists;
+mod mail;
+mod markdown;
+mod mime;
+mod smtp;
+mod spam;
+mod tools;
+
+use mcp::{Door, Hints, Mcp, Tool, Value, json};
+
+/// The `account` argument nearly every tool takes.
+fn account_arg() -> Value {
+    json!({
+        "type": "string",
+        "description": "Which account, by its id or its name. May be left out when only one is set up.",
+    })
+}
+
+/// The `folder` argument, which defaults to the inbox.
+fn folder_arg() -> Value {
+    json!({
+        "type": "string",
+        "description": "The folder, exactly as `list_folders` gives it. Defaults to INBOX.",
+    })
+}
+
+/// The `uid` argument for the tools that take one message or many.
+fn uids_arg(what: &str) -> Value {
+    json!({
+        "description": format!("One message number to {what}, or a list of them to {what} in one go."),
+        "anyOf": [
+            { "type": "integer" },
+            { "type": "array", "items": { "type": "integer" } },
+        ],
+    })
+}
+
+/// The arguments the two message-composing tools share.
+fn compose_args() -> Value {
+    json!({
+        "to": { "description": "Who it goes to. One address, a comma-separated list, or an array.", "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] },
+        "cc": { "description": "Who is copied.", "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] },
+        "bcc": { "description": "Who is quietly copied. The account may carry a standing BCC list of its own, applied to everything it sends and merged with whatever is given here; `list_accounts` shows it.", "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] },
+        "subject": { "type": "string" },
+        "text": { "type": "string", "description": "The message, as plain text." },
+        "html": { "type": "string", "description": "The message as HTML. Give `text` as well so a reader without HTML still gets it." },
+    })
+}
+
+const MAIL_TOOLS: &[Tool] = &[
+    Tool::new(
+        "list_accounts",
+        "Which mail accounts are set up, and this machine's clock and zone. Every other tool takes one \
+         of these, though `account` may be left out when there is only one. An account's `bcc` is the \
+         standing list it quietly copies on everything it sends.",
+        || json!({ "type": "object", "additionalProperties": false }),
+        tools::list_accounts,
+    )
+    .titled("List the accounts")
+    .doing(Hints::READS),
+    Tool::new(
+        "list_folders",
+        "Every folder, with its role, plus this machine's clock and zone. Read this before searching \
+         or filing: folder names differ by provider and by language, and `role` (\\Sent, \\Trash, \
+         \\Junk, \\Archive, \\Drafts) is the language-independent way to find the one you mean.",
+        || json!({ "type": "object", "properties": { "account": account_arg() } }),
+        tools::list_folders,
+    )
+    .titled("List the folders")
+    .doing(Hints::READS.networked()),
+    Tool::new(
+        "folder_status",
+        "How many messages a folder holds, how many are unread, and which custom keywords it will \
+         keep.",
+        || json!({ "type": "object", "properties": { "account": account_arg(), "folder": folder_arg() } }),
+        tools::folder_status,
+    )
+    .titled("Look at a folder")
+    .doing(Hints::READS.networked()),
+    Tool::new(
+        "unread_count",
+        "How much unread mail there is, in total and per folder. Answer \"how many unread do I have\" \
+         with this rather than by searching.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "account": account_arg(),
+                    "folders": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Only these folders. Leave it out for all of them.",
+                    },
+                },
+            })
+        },
+        tools::unread_count,
+    )
+    .titled("Count the unread mail")
+    .doing(Hints::READS.networked()),
+    Tool::new(
+        "search",
+        "Find messages by sender, recipient, subject, body text, date, or read and flagged state. The \
+         server does the searching. Returns headers only, newest first; call `read` for a message's \
+         text. For the newest mail with no rule, `latest` is cheaper.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "account": account_arg(),
+                    "folder": folder_arg(),
+                    "all_folders": { "type": "boolean", "description": "Search every folder instead of one. Use it when a message may have been filed away and you do not know where. Trash, Junk and Drafts are left out unless asked for." },
+                    "include_trash": { "type": "boolean", "description": "With `all_folders`, also search the trash." },
+                    "include_junk": { "type": "boolean", "description": "With `all_folders`, also search the junk folder." },
+                    "include_drafts": { "type": "boolean", "description": "With `all_folders`, also search the drafts." },
+                    "from": { "type": "string", "description": "Text in the sender, such as a name or a domain." },
+                    "to": { "type": "string", "description": "Text in the recipients." },
+                    "subject": { "type": "string", "description": "Text in the subject." },
+                    "body": { "type": "string", "description": "Text in the message body. Slower: the server reads every message." },
+                    "since": { "type": "string", "description": "On or after this date, as 2026-08-21. A date with no zone means the day here." },
+                    "before": { "type": "string", "description": "Before this date, as 2026-08-21." },
+                    "read": { "type": "boolean", "description": "true for read messages, false for unread." },
+                    "flagged": { "type": "boolean", "description": "true for flagged messages, false for unflagged. Some servers and clients also write a custom keyword such as $MailFlagBit0 or a colour label when a message is starred, so a message can look flagged without carrying \\Flagged: read `keywords` in the result before concluding it is not." },
+                    "keywords": { "type": "array", "items": { "type": "string" }, "description": "Match any of these custom keywords. `folder_status` lists what a folder keeps." },
+                    "not_keywords": { "type": "array", "items": { "type": "string" }, "description": "Exclude messages carrying any of these custom keywords." },
+                    "limit": { "type": "integer", "description": "How many to return. Default 50, most 500." },
+                },
+            })
+        },
+        tools::search,
+    )
+    .titled("Search the mail")
+    .doing(Hints::READS.networked()),
+    Tool::new(
+        "latest",
+        "The newest messages in a folder, headers only. This is the answer to \"what just came in\".",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "account": account_arg(),
+                    "folder": folder_arg(),
+                    "count": { "type": "integer", "description": "How many. Default 10, most 200." },
+                },
+            })
+        },
+        tools::latest,
+    )
+    .titled("The newest mail")
+    .doing(Hints::READS.networked()),
+    Tool::new(
+        "read",
+        "One whole message: its text, who it is from and to, and what it carries. Reading does not \
+         mark it read. The body comes back as Markdown by default, because most mail is HTML and the \
+         markup is not worth reading.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "account": account_arg(),
+                    "folder": folder_arg(),
+                    "uid": { "type": "integer", "description": "The message number, from `search` or `latest`." },
+                    "format": {
+                        "type": "string",
+                        "enum": ["markdown", "text", "html", "auto"],
+                        "description": "markdown (default) converts the HTML; text is the plain part; html is the markup as sent; auto takes the plain part when there is a real one.",
+                    },
+                    "max_length": { "type": "integer", "description": "Longest body to return, in characters. Default 10000." },
+                    "headers": { "type": "boolean", "description": "Also return every raw header, for looking at where a message came from." },
+                },
+                "required": ["uid"],
+            })
+        },
+        tools::read,
+    )
+    .titled("Read a message")
+    .doing(Hints::READS.networked()),
+    Tool::new(
+        "save_attachment",
+        "Write one attachment to a file and return its path. The file is not sent back through this \
+         conversation: it is on the same machine, so a path is what is useful and a copy is not.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "account": account_arg(),
+                    "folder": folder_arg(),
+                    "uid": { "type": "integer", "description": "The message number." },
+                    "filename": { "type": "string", "description": "Which attachment, by the name `read` listed." },
+                    "directory": { "type": "string", "description": "Where to put it. Must be an absolute path. Defaults to ~/Downloads/mail." },
+                },
+                "required": ["uid", "filename"],
+            })
+        },
+        tools::save_attachment,
+    )
+    .titled("Save an attachment")
+    .doing(Hints::WRITES.networked()),
+    Tool::new(
+        "flags",
+        "Add and remove flags on one or many messages, in one command. The system flags are \\Seen \
+         (read), \\Flagged (starred), \\Answered, and \\Draft; anything without a backslash is a \
+         custom keyword, such as a colour label. To mark mail read, add \\Seen; to unread it, remove \
+         \\Seen.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "account": account_arg(),
+                    "folder": folder_arg(),
+                    "uid": uids_arg("flag"),
+                    "add": { "type": "array", "items": { "type": "string" }, "description": "Flags to set, such as [\"\\\\Seen\"]. Not every server keeps every custom keyword: `folder_status` lists the ones this folder will keep, and one outside that list may be dropped without an error." },
+                    "remove": { "type": "array", "items": { "type": "string" }, "description": "Flags to clear." },
+                },
+                "required": ["uid"],
+            })
+        },
+        tools::flags,
+    )
+    .titled("Flag messages")
+    .doing(Hints::WRITES.networked()),
+    Tool::new(
+        "move",
+        "File one or many messages into another folder.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "account": account_arg(),
+                    "folder": folder_arg(),
+                    "uid": uids_arg("move"),
+                    "to": { "type": "string", "description": "The folder to move them into." },
+                    "create": { "type": "boolean", "description": "Make the destination folder if it is not there. Default false." },
+                },
+                "required": ["uid", "to"],
+            })
+        },
+        tools::move_messages,
+    )
+    .titled("File messages away")
+    .doing(Hints::WRITES.networked()),
+    Tool::new(
+        "delete",
+        "Delete one or many messages you have identified. They go to the trash where the server has \
+         one, so this can usually be undone. To remove mail in bulk by a rule, the sweeps on the \
+         admin door preview first.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "account": account_arg(),
+                    "folder": folder_arg(),
+                    "uid": uids_arg("delete"),
+                },
+                "required": ["uid"],
+            })
+        },
+        tools::delete,
+    )
+    .titled("Delete messages")
+    .doing(Hints::DESTROYS.networked()),
+    Tool::new(
+        "create_folder",
+        "Make a folder. Most servers make the parent folders too, so `Archive/2026/08` works in one \
+         call.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "account": account_arg(),
+                    "folder": { "type": "string", "description": "The full path of the folder to make." },
+                },
+                "required": ["folder"],
+            })
+        },
+        tools::create_folder,
+    )
+    .titled("Make a folder")
+    .doing(Hints::WRITES.networked()),
+    Tool::new(
+        "send",
+        "Send a new message. A copy is filed in the Sent folder unless the account says otherwise. To \
+         answer an existing message use `reply`, which keeps the thread together.",
+        || {
+            let mut schema = json!({ "type": "object", "required": ["subject"] });
+            schema["properties"] = compose_args();
+            schema["properties"]["account"] = account_arg();
+            schema
+        },
+        tools::send,
+    )
+    .titled("Send a message")
+    .doing(Hints::WRITES.networked()),
+    Tool::new(
+        "reply",
+        "Reply to a message. The recipient, the subject, and the threading headers are taken from the \
+         original, so a mail client shows your answer under it.",
+        || {
+            let mut schema = json!({ "type": "object", "required": ["uid"] });
+            schema["properties"] = compose_args();
+            schema["properties"]["account"] = account_arg();
+            schema["properties"]["folder"] = folder_arg();
+            schema["properties"]["uid"] = json!({ "type": "integer", "description": "The message to answer." });
+            schema["properties"]["all"] = json!({ "type": "boolean", "description": "Answer everybody on the original, not only the sender. Your own address is left out." });
+            schema
+        },
+        tools::reply,
+    )
+    .titled("Reply to a message")
+    .doing(Hints::WRITES.networked()),
+    Tool::new(
+        "forward",
+        "Pass a message on to somebody else, quoted below whatever you add.",
+        || {
+            let mut schema = json!({ "type": "object", "required": ["uid", "to"] });
+            schema["properties"] = compose_args();
+            schema["properties"]["account"] = account_arg();
+            schema["properties"]["folder"] = folder_arg();
+            schema["properties"]["uid"] = json!({ "type": "integer", "description": "The message to pass on." });
+            schema
+        },
+        tools::forward,
+    )
+    .titled("Forward a message")
+    .doing(Hints::WRITES.networked()),
+    Tool::new(
+        "save_draft",
+        "Write a message and keep it in the Drafts folder without sending it.",
+        || {
+            let mut schema = json!({ "type": "object" });
+            schema["properties"] = compose_args();
+            schema["properties"]["account"] = account_arg();
+            schema["properties"]["folder"] = json!({ "type": "string", "description": "Where to keep it. Defaults to the Drafts folder." });
+            schema
+        },
+        tools::save_draft,
+    )
+    .titled("Save a draft")
+    .doing(Hints::WRITES.networked()),
+    Tool::new(
+        "find_thread",
+        "The other messages in one message's conversation. Use it to catch a reply that arrived after \
+         the rest of a thread was filed away.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "account": account_arg(),
+                    "folder": folder_arg(),
+                    "uid": { "type": "integer", "description": "The message whose conversation to follow." },
+                    "search_folder": { "type": "string", "description": "Which folder to look in. Defaults to the one the message is in." },
+                    "limit": { "type": "integer", "description": "How many to return. Default 50." },
+                },
+                "required": ["uid"],
+            })
+        },
+        tools::find_thread,
+    )
+    .titled("Follow a conversation")
+    .doing(Hints::READS.networked()),
+    Tool::new(
+        "find_by_message_id",
+        "Find a message by its Message-ID, whichever folder it is now in. A message number belongs to \
+         one folder and stops working once the message is filed elsewhere; a Message-ID never changes.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "account": account_arg(),
+                    "message_id": { "type": "string", "description": "The Message-ID, with or without its angle brackets." },
+                    "folders": { "type": "array", "items": { "type": "string" }, "description": "Look only in these, in this order." },
+                },
+                "required": ["message_id"],
+            })
+        },
+        tools::find_by_message_id,
+    )
+    .titled("Find a message anywhere")
+    .doing(Hints::READS.networked()),
+    Tool::new(
+        "check_spam",
+        "Look through a folder for spam and say why for each message. Two kinds of check: the sender's \
+         domain, and what the receiving server already recorded about SPF, DKIM and DMARC. Nothing is \
+         deleted; the reasons are there for you to disagree with.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "account": account_arg(),
+                    "folder": folder_arg(),
+                    "limit": { "type": "integer", "description": "How many of the newest to check. Default 100, most 500." },
+                    "check_headers": { "type": "boolean", "description": "Also read each message's headers, which catches a fresh domain no list knows. One extra round trip. Default true." },
+                    "from": { "type": "string", "description": "Only messages from this sender." },
+                    "since": { "type": "string", "description": "Only messages since this date, as 2026-08-21." },
+                },
+            })
+        },
+        tools::check_spam,
+    )
+    .titled("Check for spam")
+    .doing(Hints::READS.networked()),
+    Tool::new(
+        "domain_stats",
+        "Who sends you the most mail in a folder. This is how you find the newsletter worth stopping.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "account": account_arg(),
+                    "folder": folder_arg(),
+                    "limit": { "type": "integer", "description": "How many of the newest to look at. Default 500." },
+                    "at_least": { "type": "integer", "description": "Only domains that sent at least this many. Default 2." },
+                },
+            })
+        },
+        tools::domain_stats,
+    )
+    .titled("Who sends the most")
+    .doing(Hints::READS.networked()),
+];
+
+const ADMIN_TOOLS: &[Tool] = &[
+    Tool::new(
+        "list_accounts",
+        "Every account and its settings, including whether a password is stored. The password itself \
+         is never returned by anything.",
+        || json!({ "type": "object", "additionalProperties": false }),
+        admin::list_accounts,
+    )
+    .titled("List the accounts")
+    .doing(Hints::READS),
+    Tool::new(
+        "add_account",
+        "Add a mail account. The submission server is guessed from the IMAP one when it is not given. \
+         Set the password afterwards with `set_password`.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "What to call it, such as Work or Privat." },
+                    "host": { "type": "string", "description": "The IMAP server, such as imap.example.org." },
+                    "port": { "type": "integer", "description": "The IMAP port. Default 993, which is TLS. 143 upgrades with STARTTLS." },
+                    "user": { "type": "string", "description": "The name the server knows you by, often your address." },
+                    "address": { "type": "string", "description": "The address to send from, if it differs from the user name." },
+                    "smtp_host": { "type": "string", "description": "The submission server. Guessed from the IMAP host when left out." },
+                    "smtp_port": { "type": "integer", "description": "The submission port. Default 587 (STARTTLS); 465 is TLS from the start." },
+                    "smtp_user": { "type": "string", "description": "A different user name for sending, if the provider wants one." },
+                },
+                "required": ["name", "host", "user"],
+            })
+        },
+        admin::add_account,
+    )
+    .titled("Add an account")
+    .doing(Hints::WRITES),
+    Tool::new(
+        "update_account",
+        "Change an account. Only the fields given are changed. Empty text clears `smtp_user` or \
+         `sent_folder`; an empty `bcc` list clears the quiet copies.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "account": { "type": "string", "description": "Which account, by id or name." },
+                    "name": { "type": "string" },
+                    "host": { "type": "string" },
+                    "port": { "type": "integer" },
+                    "user": { "type": "string" },
+                    "address": { "type": "string" },
+                    "smtp_host": { "type": "string" },
+                    "smtp_port": { "type": "integer" },
+                    "smtp_user": { "type": "string", "description": "Empty text clears it." },
+                    "sent_folder": { "type": "string", "description": "Where to file sent mail, when the server advertises no Sent folder. Empty text goes back to finding it." },
+                    "save_to_sent": { "type": "boolean", "description": "Keep a copy of everything sent. Default true." },
+                    "bcc": { "type": "array", "items": { "type": "string" }, "description": "Addresses quietly copied on everything this account sends. An empty list clears them." },
+                },
+                "required": ["account"],
+            })
+        },
+        admin::update_account,
+    )
+    .titled("Change an account")
+    .doing(Hints::WRITES),
+    Tool::new(
+        "remove_account",
+        "Forget an account and delete its password from the keyring. The mail on the server is \
+         untouched.",
+        || {
+            json!({
+                "type": "object",
+                "properties": { "account": { "type": "string", "description": "Which account, by id or name." } },
+                "required": ["account"],
+            })
+        },
+        admin::remove_account,
+    )
+    .titled("Remove an account")
+    .doing(Hints::DESTROYS),
+    Tool::new(
+        "set_password",
+        "Put an account's password in the login keyring. Nothing ever reads it back out: no tool \
+         returns it, and the status card says only whether one is stored.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "account": { "type": "string", "description": "Which account, by id or name." },
+                    "password": {
+                        "type": "string",
+                        "format": "password",
+                        "description": "The password. Many providers want an application password here rather than the one you log in with.",
+                    },
+                    "for_sending": { "type": "boolean", "description": "Store this as the submission password only, for a provider that wants a different one. Default false, which uses it for both." },
+                },
+                "required": ["account", "password"],
+            })
+        },
+        admin::set_password,
+    )
+    .titled("Set a password")
+    .doing(Hints::WRITES.networked()),
+    Tool::new(
+        "test_account",
+        "Sign in and report what is there. This is the call that proves the host, the user name, and \
+         the password work together.",
+        || {
+            json!({
+                "type": "object",
+                "properties": { "account": { "type": "string", "description": "Which account, by id or name." } },
+                "required": ["account"],
+            })
+        },
+        admin::test_account,
+    )
+    .titled("Test an account")
+    .doing(Hints::READS.networked()),
+    Tool::new(
+        "spam_lists",
+        "The two domain lists: always spam, and never spam. The allow list wins over every other check.",
+        || json!({ "type": "object", "additionalProperties": false }),
+        admin::spam_lists,
+    )
+    .titled("The spam lists")
+    .doing(Hints::READS),
+    Tool::new(
+        "edit_spam_list",
+        "Add domains to one of the lists, or take them off. An address is accepted where a domain is \
+         wanted, and its domain is used.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "list": { "type": "string", "enum": ["spam", "allowed"], "description": "Which list to change." },
+                    "add": { "type": "array", "items": { "type": "string" }, "description": "Domains to add." },
+                    "remove": { "type": "array", "items": { "type": "string" }, "description": "Domains to take off." },
+                },
+                "required": ["list"],
+            })
+        },
+        admin::edit_spam_list,
+    )
+    .titled("Edit a spam list")
+    .doing(Hints::WRITES),
+    Tool::new(
+        "delete_spam",
+        "Delete everything the spam checks flag at or above a confidence. Shows what it would delete \
+         and deletes nothing until called again with `preview: false`.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "account": { "type": "string", "description": "Which account, by id or name." },
+                    "folder": { "type": "string", "description": "Which folder. Defaults to INBOX." },
+                    "confidence": { "type": "string", "enum": ["high", "medium", "low"], "description": "The weakest reason worth deleting on. Default high." },
+                    "limit": { "type": "integer", "description": "How many of the newest to check. Default 500." },
+                    "preview": { "type": "boolean", "description": "true, the default, shows what would go. false deletes." },
+                },
+            })
+        },
+        admin::delete_spam,
+    )
+    .titled("Delete the spam")
+    .doing(Hints::DESTROYS.networked()),
+    Tool::new(
+        "delete_by_domain",
+        "Delete every message in a folder from one domain. Shows what it would delete and deletes \
+         nothing until called again with `preview: false`.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "account": { "type": "string", "description": "Which account, by id or name." },
+                    "folder": { "type": "string", "description": "Which folder. Defaults to INBOX." },
+                    "domain": { "type": "string", "description": "The domain, such as newsletter.example.org." },
+                    "preview": { "type": "boolean", "description": "true, the default, shows what would go. false deletes." },
+                },
+                "required": ["domain"],
+            })
+        },
+        admin::delete_by_domain,
+    )
+    .titled("Delete everything from a domain")
+    .doing(Hints::DESTROYS.networked()),
+    Tool::new(
+        "delete_by_search",
+        "Delete every message matching a rule. At least one of the rules is required: with none of \
+         them this would match the whole folder. Shows what it would delete and deletes nothing until \
+         called again with `preview: false`.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "account": { "type": "string", "description": "Which account, by id or name." },
+                    "folder": { "type": "string", "description": "Which folder. Defaults to INBOX." },
+                    "from": { "type": "string", "description": "Text in the sender." },
+                    "to": { "type": "string", "description": "Text in the recipients." },
+                    "subject": { "type": "string", "description": "Text in the subject." },
+                    "since": { "type": "string", "description": "On or after this date, as 2026-08-21. A date with no zone means the day here." },
+                    "before": { "type": "string", "description": "Before this date, as 2026-08-21." },
+                    "preview": { "type": "boolean", "description": "true, the default, shows what would go. false deletes." },
+                },
+            })
+        },
+        admin::delete_by_search,
+    )
+    .titled("Delete by a rule")
+    .doing(Hints::DESTROYS.networked()),
+];
+
+// `described` is the line systemd shows; `instructing` is what the model is told on connecting. They
+// are different audiences, and each door says its own: a client that arrived at the admin door has no
+// `search` to be advised about, and one at the mail door cannot set a password.
+const DOORS: &[Door] = &[
+    Door::new(None, MAIL_TOOLS)
+        .described("imap MCP - reading, filing and sending mail, for an agent")
+        .instructing(
+            "Mail on an IMAP server, read live rather than from a local copy. Call `list_folders` \
+             first: folder names differ by provider and by language, so match on the `role` field \
+             (\\Sent, \\Trash, \\Junk, \\Archive, \\Drafts) rather than on the name. It also reports \
+             this machine's clock and zone. Reading a message does not mark it read. `read` returns \
+             the body as Markdown by default. `delete` moves messages to the trash where the server \
+             has one. Times come back as the local wall clock with its offset; write one the same \
+             way, or with a Z, or with no zone at all, which is read as local.",
+        ),
+    Door::new(Some("admin"), ADMIN_TOOLS)
+        .described("imap MCP - the admin door, where a person sets up accounts and sweeps mail")
+        .instructing(
+            "Mail accounts, the spam lists, and the sweeps that delete in bulk. To set an account up: \
+             `add_account`, then `set_password`, then `test_account`, which is the one call that \
+             proves the host, the user name and the password work together. No tool here returns a \
+             password. The three delete tools show what they would remove and delete nothing until \
+             called again with `preview: false`.",
+        ),
+];
+
+struct Imap;
+
+impl Mcp for Imap {
+    const NAME: &'static str = "imap";
+    const VERSION: &'static str = env!("CARGO_PKG_VERSION");
+
+    fn doors() -> &'static [Door] {
+        DOORS
+    }
+
+    /// The accounts and their settings, and never a connection. A page reads this on every load and
+    /// subscribes to it, so a status that signed in would make a mail server that is down into a page
+    /// that hangs.
+    fn status() -> Value {
+        accounts::status()
+    }
+}
+
+fn main() -> ! {
+    mcp::run::<Imap>()
+}

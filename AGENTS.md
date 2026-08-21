@@ -384,6 +384,7 @@ the keyboard, never for a caller.
   files behind the wall clocks in them, the keyring, and the state file. It knows nothing about MCP and does not depend on `mcp`. It is at the top level
   rather than under `mcps/`, beside `mcpcat/`, because it is not an MCP either.
 - `mcps/caldav/` - calendars and tasks on a CalDAV server. Nothing is mirrored: every read is a request.
+- `mcps/imap/` - mail on an IMAP server, several accounts, sending over SMTP. Nothing is mirrored either.
 - `mcps/<name>/` - `src/`, `deploy/` (the `.service` + `env.example`), `tests/`. Its views live in
   `ui/<name>/`.
 - `ui/` - one Bun source tree, built into one Cockpit package per MCP. All Cockpit contact lives in
