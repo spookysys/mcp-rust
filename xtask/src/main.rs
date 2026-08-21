@@ -207,7 +207,7 @@ fn install(chosen: &[String], ui: bool, modern: bool) -> Result<(), String> {
     }
 
     // What each backend serves, filled in as the units are written and reused below.
-    let mut serving: Vec<(String, Vec<String>)> = Vec::new();
+    let mut serving: Vec<(String, Vec<Door>)> = Vec::new();
     let target = root().join("target/release");
     fs::create_dir_all(libexec()).map_err(|e| format!("{}: {e}", libexec().display()))?;
     fs::create_dir_all(units()).map_err(|e| format!("{}: {e}", units().display()))?;
@@ -228,10 +228,6 @@ fn install(chosen: &[String], ui: bool, modern: bool) -> Result<(), String> {
         // answer is carried to the enable list and the registration lines: it cannot change in between,
         // and a second ask after `daemon-reload` could fail with the units already written.
         let declared = doors(name)?;
-        serving.push((
-            name.clone(),
-            declared.iter().map(Door::unit).collect::<Vec<_>>(),
-        ));
         for door in &declared {
             write_unit(&units().join(door.unit()), &socket_unit(name, door))?;
         }
@@ -258,6 +254,7 @@ fn install(chosen: &[String], ui: bool, modern: bool) -> Result<(), String> {
                 remove(&units().join(&unit));
             }
         }
+        serving.push((name.clone(), declared));
     }
 
     run("systemctl", &["--user", "daemon-reload"])?;
@@ -269,7 +266,7 @@ fn install(chosen: &[String], ui: bool, modern: bool) -> Result<(), String> {
             serving
                 .iter()
                 .filter(|(b, _)| b == name)
-                .flat_map(|(_, sockets)| sockets.iter().cloned()),
+                .flat_map(|(_, doors)| doors.iter().map(Door::unit)),
         );
         run(
             "systemctl",
@@ -295,8 +292,11 @@ fn install(chosen: &[String], ui: bool, modern: bool) -> Result<(), String> {
 
     println!("\nRegister with an agent:\n");
     // One line per door, because each door is its own MCP. Register against the door an agent should
-    // have, not all of them.
-    for target in targets(chosen)? {
+    // have, not all of them. From the answer taken above, not a second ask: by here the units are
+    // written, reloaded and enabled, and a daemon that failed to answer now would abort an install that
+    // has already happened.
+    for door in serving.iter().flat_map(|(_, doors)| doors) {
+        let target = door.target();
         println!(
             "  claude mcp add {target} -- {} {target}",
             mcpcat().display()
