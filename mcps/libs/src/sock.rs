@@ -92,6 +92,17 @@ struct Bound {
     door: &'static Door,
 }
 
+/// Tells [`serve`] that an accept loop has ended, and which door has gone quiet.
+///
+/// It reports from `Drop`, so a loop that panicked counts the same as one that returned.
+struct Ended(&'static str, mpsc::Sender<&'static str>);
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        let _ = self.1.send(self.0);
+    }
+}
+
 pub(crate) fn serve<T: Mcp>() -> ! {
     // The one argument a daemon reads, and it never starts one. `cargo xtask install` asks the binary
     // what doors it declares, then writes the units from the answer, so the `const DOORS` in the
@@ -112,19 +123,28 @@ pub(crate) fn serve<T: Mcp>() -> ! {
             .join(", ")
     );
 
-    let mut accepting: Vec<_> = bound
-        .into_iter()
-        .map(|b| thread::spawn(move || accept_forever::<T>(b)))
-        .collect();
-
-    // An accept loop returns only when its listener breaks. A broken listener serves no traffic, so
-    // the daemon exits and lets systemd report the failure, rather than staying up with a dead door.
-    while let Some(handle) = accepting.pop() {
-        let _ = handle.join();
+    // The first accept loop to end, for any reason, ends the daemon. One door that stops accepting while
+    // the others carry on is the failure this project keeps naming: systemd reports the unit active, a
+    // `ping` on another door answers, and nothing says the socket has gone quiet. Waiting for every
+    // thread instead would report a dead door only once the last one died, which may be never.
+    //
+    // `Ended` reports from `Drop`, so a panicking loop counts the same as one that returned. That case is
+    // real: the per-connection `thread::spawn` below fails when the process is out of threads.
+    let (ended, door_ended) = mpsc::channel();
+    for b in bound {
+        let tell = Ended(fd_name(b.door), ended.clone());
+        thread::spawn(move || {
+            let _tell = tell;
+            accept_forever::<T>(b)
+        });
     }
-    fatal::<T>("every listener stopped", 1)
+    drop(ended);
+
+    let door = door_ended.recv().unwrap_or(MAIN_FD);
+    fatal::<T>(&format!("the {door} door stopped accepting"), 1)
 }
 
+/// Accept connections on one door until the listener stops being usable. Returning ends the daemon.
 fn accept_forever<T: Mcp>(bound: Bound) {
     loop {
         match bound.listener.accept() {
