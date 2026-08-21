@@ -116,49 +116,42 @@ pub(crate) fn capabilities(door: &Door) -> Value {
 
 pub(crate) fn tools_list(door: &Door, params: &Value) -> Result<Value, Fault> {
     let (page, next) = paginate(door.tools, params)?;
-    let mut tools = Vec::with_capacity(page.len());
-    for t in page {
-        // `schema` and `output` are the backend's own closures, so they can panic like any other
-        // backend code, and every other backend call in this file is already caught. Uncaught, a panic
-        // here unwinds the request thread, which then sends no reply at all: the caller waits until its
-        // own timeout for a list that is never coming.
-        let entry = panic::catch_unwind(AssertUnwindSafe(|| {
-            let mut entry = titled(
-                json!({
-                    "name": t.name,
-                    "description": t.description,
-                    "inputSchema": (t.schema)(),
-                    "annotations": {
-                        "readOnlyHint": t.hints.read_only,
-                        "destructiveHint": t.hints.destructive,
-                        "idempotentHint": t.hints.idempotent,
-                        "openWorldHint": t.hints.open_world,
-                    },
-                }),
-                t.title,
-            );
-            // Absent, never null, for the same reason `titled` omits a missing title.
-            if let Some(output) = t.output {
-                entry["outputSchema"] = output();
-            }
-            entry
-        }));
-        match entry {
-            Ok(entry) => tools.push(entry),
-            // Fault the whole list rather than leave the tool out of it. A list missing one tool looks
-            // like a backend that does not have it, so the model would plan around an absence we
-            // invented, and the broken schema would never be reported to anyone.
-            Err(_) => {
-                return Err(Fault::new(
+    // `schema` and `output` are the backend's own closures and can panic like any other backend code,
+    // and this was the last place in this file that called one without catching. A panic here would
+    // unwind the request thread, which then answers nothing at all. Faulting names the tool, where
+    // leaving it out of the list would read as a backend that does not have it.
+    let tools: Vec<Value> = page
+        .iter()
+        .map(|t| {
+            panic::catch_unwind(AssertUnwindSafe(|| {
+                let mut entry = titled(
+                    json!({
+                        "name": t.name,
+                        "description": t.description,
+                        "inputSchema": (t.schema)(),
+                        "annotations": {
+                            "readOnlyHint": t.hints.read_only,
+                            "destructiveHint": t.hints.destructive,
+                            "idempotentHint": t.hints.idempotent,
+                            "openWorldHint": t.hints.open_world,
+                        },
+                    }),
+                    t.title,
+                );
+                // Absent, never null, for the same reason `titled` omits a missing title.
+                if let Some(output) = t.output {
+                    entry["outputSchema"] = output();
+                }
+                entry
+            }))
+            .map_err(|_| {
+                Fault::new(
                     INTERNAL_ERROR,
-                    format!(
-                        "the schema for `{}` panicked; see the journal for the backtrace",
-                        t.name
-                    ),
-                ));
-            }
-        }
-    }
+                    format!("the schema for `{}` panicked; see the journal", t.name),
+                )
+            })
+        })
+        .collect::<Result<_, _>>()?;
     Ok(listing(json!({ "tools": tools }), next))
 }
 

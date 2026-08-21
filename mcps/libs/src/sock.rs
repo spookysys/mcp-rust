@@ -168,18 +168,15 @@ pub(crate) fn serve<T: Mcp>() -> ! {
 
 /// Accept connections on one door until the listener stops being usable. Returning ends the daemon.
 fn accept_forever<T: Mcp>(bound: Bound) {
-    // How long to wait after a failure. Without it a repeated failure spins at full speed, burning a
-    // core and filling the journal while the unit still reports active.
+    // Waiting keeps a repeated failure from spinning at full speed, and giving up after a minute of
+    // them turns a door that can no longer accept into an exit systemd can report. A minute, because
+    // what reaches here usually clears on its own: running out of descriptors is the common one, and it
+    // clears as open connections close. Exiting sooner restarts the daemon into the same condition
+    // until the start limit leaves it down for good, which is worse than waiting.
     const PAUSE: Duration = Duration::from_millis(100);
-    // How long a door may fail to accept before the daemon gives up on it: a minute at `PAUSE` apart.
-    // Long, because the failures that reach here clear on their own, and short of forever, because a
-    // door that has stopped accepting must end the daemon rather than sit dead behind a green unit.
     const GIVE_UP: u32 = 600;
-    // A persistent failure is one line every five seconds rather than ten a second. The count in the
-    // line is what tells you it has been going on.
-    const REPORT_EVERY: u32 = 50;
 
-    let mut failures: u32 = 0;
+    let mut failures = 0;
     loop {
         match bound.listener.accept() {
             // One thread per connection. The thread gives the connection its identity, its
@@ -189,46 +186,16 @@ fn accept_forever<T: Mcp>(bound: Bound) {
                 let door = bound.door;
                 thread::spawn(move || session::<T>(conn, door));
             }
-            // Nothing here can be fixed by waiting, so waiting would only spin until someone kills the
-            // process. End the loop and let `serve` report which door died.
-            Err(e) if broken(&e) => {
-                eprintln!("{}: accept: {e}; this door cannot accept again", T::NAME);
-                return;
-            }
             Err(e) => {
                 failures += 1;
-                if failures == 1 || failures.is_multiple_of(REPORT_EVERY) {
-                    eprintln!("{}: accept: {e} ({failures} in a row)", T::NAME);
-                }
-                if failures >= GIVE_UP {
-                    eprintln!(
-                        "{}: accept has failed for {GIVE_UP} tries; giving up",
-                        T::NAME
-                    );
+                eprintln!("{}: accept: {e} ({failures} in a row)", T::NAME);
+                if failures == GIVE_UP {
                     return;
                 }
                 thread::sleep(PAUSE);
             }
         }
     }
-}
-
-/// Whether an `accept` error means the listener will never work again, rather than a condition that
-/// clears on its own.
-///
-/// The difference decides whether the daemon exits now or keeps trying, and getting it the wrong way
-/// round is expensive in both directions. Running out of descriptors is the case that matters: `EMFILE`
-/// clears the moment open connections close, so treating it as fatal turns a busy minute into a daemon
-/// that exits, gets restarted, exits again, and is finally left down by systemd's start limit. The three
-/// below are the opposite - the descriptor is no longer a socket this process can accept on - and no
-/// amount of waiting changes that.
-fn broken(e: &std::io::Error) -> bool {
-    // Linux errno numbers, written out because the tree carries no `libc` and `ErrorKind` still has no
-    // variant for any of them.
-    const EBADF: i32 = 9;
-    const EINVAL: i32 = 22;
-    const ENOTSOCK: i32 = 88;
-    matches!(e.raw_os_error(), Some(EBADF | EINVAL | ENOTSOCK))
 }
 
 /// The name a door is passed under, and the name its `.socket` unit must pin with
@@ -539,26 +506,6 @@ mod tests {
         Door::new(Some("readonly"), NONE),
         Door::new(Some("admin"), NONE),
     ];
-
-    /// Running out of descriptors must never be read as a broken listener. It clears as soon as open
-    /// connections close, and exiting instead would let systemd's start limit leave the daemon down
-    /// over a condition that was about to fix itself.
-    #[test]
-    fn only_a_listener_that_cannot_recover_counts_as_broken() {
-        let err = std::io::Error::from_raw_os_error;
-
-        // The descriptor is no longer a socket this process can accept on.
-        assert!(broken(&err(9)), "EBADF");
-        assert!(broken(&err(22)), "EINVAL");
-        assert!(broken(&err(88)), "ENOTSOCK");
-
-        // Out of descriptors, out of memory, and a peer that left between connecting and being
-        // accepted. Every one of these clears on its own.
-        assert!(!broken(&err(24)), "EMFILE");
-        assert!(!broken(&err(23)), "ENFILE");
-        assert!(!broken(&err(12)), "ENOMEM");
-        assert!(!broken(&err(103)), "ECONNABORTED");
-    }
 
     /// Names in, door names out, so a failure reads without `Door` needing `Debug`.
     fn matched(names: &str) -> Result<Vec<&'static str>, String> {
