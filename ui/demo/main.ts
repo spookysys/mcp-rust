@@ -25,10 +25,12 @@ page("demo", "Demo", async ({ mcp }: Page) => {
                 : [el("li", { class: "empty" }, "nothing written yet")]),
         );
     };
-    // The daemon can drop the connection mid-redraw, so the rejection is caught here rather than
-    // reaching the frame as an unhandled one.
+    // A redraw runs on a push, so there is nobody to return a rejection to and it has to be caught
+    // here. Report it rather than drop it: a dropped connection is the ordinary case and the page is
+    // finished anyway, but a resource that faults or a request that times out leaves the page alive,
+    // showing a list that has quietly stopped following the notebook.
     await mcp.watch(NOTES, () => {
-        draw().catch(() => {});
+        draw().catch((e) => console.error("demo: the notebook stopped redrawing:", e));
     });
 
     return card;

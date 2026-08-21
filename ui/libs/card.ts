@@ -29,9 +29,12 @@ export async function statusCard(mcp: Mcp): Promise<HTMLElement> {
             ),
         );
     };
-    // The daemon pushes when the resource changes; the card redraws on the push, never on a timer.
+    // The daemon pushes when the resource changes; the card redraws on the push, never on a timer. A
+    // push has nobody to return a rejection to, so a failed redraw is reported rather than dropped -
+    // otherwise the card goes on showing the last figures it managed to read, with nothing to say they
+    // have stopped being current.
     await mcp.watch(STATUS, () => {
-        draw().catch(() => {});
+        draw().catch((e) => console.error("mcp: the status card stopped redrawing:", e));
     });
     return card;
 }
