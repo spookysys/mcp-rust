@@ -398,6 +398,12 @@ impl Conn {
         self.stream.write_all(&line).expect("write");
     }
 
+    /// Write bytes exactly as given, for a test about input the daemon cannot parse. Include the newline;
+    /// nothing is added.
+    pub fn send_raw(&mut self, bytes: &str) {
+        self.stream.write_all(bytes.as_bytes()).expect("write");
+    }
+
     /// Block for the next message. Panics if the daemon is dead, rather than hanging.
     ///
     /// Every message is checked before it is returned, so a malformed reply fails the test that
@@ -456,7 +462,22 @@ impl Conn {
 /// message over one such field, which reads as a dead server. And every result of the newer protocol
 /// must name its kind, which a client uses to tell a finished answer from one asking for more input.
 fn well_formed(msg: &Value) {
-    no_nulls(msg, &mut String::new());
+    match msg.as_object() {
+        Some(fields) => {
+            for (key, value) in fields {
+                // The one null the protocol requires. JSON-RPC 2.0 says a reply to a message whose id
+                // could not be read carries `"id": null`, so refusing it here would forbid the daemon's
+                // correct answer to unparseable input, and no test could cover that path.
+                if key == "id" && value.is_null() {
+                    continue;
+                }
+                no_nulls(value, &mut format!(".{key}"));
+            }
+        }
+        // A message that is not an object at all breaks more than this rule, but the walk still names
+        // where, so keep the check total rather than passing what we did not expect.
+        None => no_nulls(msg, &mut String::new()),
+    }
 
     #[cfg(feature = "modern")]
     if let Some(result) = msg.get("result") {

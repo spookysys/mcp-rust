@@ -354,6 +354,53 @@ fn a_second_daemon_refuses_the_door_the_first_holds() {
     assert!(c.call("ping", json!({}))["result"].is_object());
 }
 
+/// Unparseable input is answered, not ignored, and the answer carries the null id JSON-RPC requires when
+/// the request's own id could not be read.
+#[test]
+fn invalid_json_is_answered_with_a_parse_error() {
+    let d = daemon();
+    let mut c = d.connect();
+    c.open();
+
+    c.send_raw("{ this is not json }\n");
+    let reply = c.recv();
+    assert_eq!(reply["error"]["code"], -32700, "{reply}");
+    assert!(reply["id"].is_null(), "the id must be null: {reply}");
+
+    // The connection survives: one bad line is that caller's mistake, not the end of the conversation.
+    assert!(c.call("ping", json!({}))["result"].is_object());
+}
+
+/// Past the in-flight limit the daemon refuses plainly and keeps serving, rather than spawning threads
+/// without bound.
+#[test]
+fn too_many_requests_at_once_are_refused_and_the_connection_survives() {
+    let d = daemon();
+    let mut c = d.connect();
+    c.open();
+
+    // One more than the limit, all held open at once. Each `slowly` runs for about a second, so they are
+    // still in flight when the last request arrives.
+    const LIMIT: i64 = 64;
+    for id in 1..=LIMIT + 1 {
+        c.request(
+            id,
+            "tools/call",
+            json!({ "name": "slowly", "arguments": { "steps": 10 } }),
+        );
+    }
+
+    let mut refused = 0;
+    for _ in 1..=LIMIT + 1 {
+        let reply = c.recv();
+        if reply["error"]["code"] == -32000 {
+            refused += 1;
+        }
+    }
+    assert_eq!(refused, 1, "exactly the request past the limit is refused");
+    assert!(c.call("ping", json!({}))["result"].is_object());
+}
+
 /// A subscribed page is told about a change another connection made, and stops being told once it
 /// unsubscribes.
 #[test]
