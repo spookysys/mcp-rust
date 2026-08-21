@@ -20,3 +20,8 @@ RestartSec=2
 # No [Install] here on purpose: the sockets are the enabled units, not the service. The first
 # connection starts the daemon, and it may exit when idle with nothing lost. A backend that must keep
 # running to receive, such as Signal, adds WantedBy=default.target here.
+#
+# That line is not enough on its own. `systemd --user` runs only while you have a session, so an enabled
+# service still stops when you log out. `loginctl enable-linger` keeps the user manager running with
+# nobody logged in. It is set once for the account rather than per daemon, so one backend that needs it
+# turns it on for every backend.
