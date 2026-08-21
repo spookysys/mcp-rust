@@ -159,7 +159,9 @@ impl Mcp for Demo {
 
 `NAME` becomes the stem of every socket and unit name. A `Door` is a suffix and what it serves. `status()`
 returns extra fields for the status card and is read on every page refresh, so keep it cheap.
-`instructions()` is an optional note handed to the model with the server's identity.
+`instructions()` is an optional note handed to the model with the server's identity. A `Door` may carry
+its own with `.instructing(...)`, which is what a backend whose doors serve different work wants: the
+note reaches a client per connection, and a connection is to one door.
 
 ### A tool
 

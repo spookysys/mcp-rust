@@ -578,3 +578,39 @@ fn two_subscriptions_on_one_connection_are_told_apart_by_their_id() {
     assert_eq!(id(&told_notes), notes);
     assert_eq!(id(&told_status), status);
 }
+
+/// Each door says what it is for, and the two say different things.
+///
+/// `instructions` is the note handed to the model when a connection opens. It is per door because
+/// everything else a door offers is: the admin door here serves one tool the other does not, and a
+/// client that arrived there should not be told to start by reading a notebook it cannot write to.
+/// Nothing tested this before the doors could differ, so this is the first test of the field at all.
+#[test]
+fn each_door_says_what_it_is_for() {
+    let daemon = daemon();
+
+    let mut main = daemon.connect();
+    main.open();
+    let mut admin = daemon.door("admin");
+    admin.open();
+
+    let on_main = main
+        .instructions()
+        .expect("the bare door sends the backend's own text");
+    let on_admin = admin.instructions().expect("the admin door sends its own");
+
+    // The bare door declares none of its own, so it falls back to `Mcp::instructions`.
+    assert!(on_main.contains("notebook"), "{on_main}");
+    assert!(on_main.contains("mcp://note/"), "{on_main}");
+
+    // The admin door overrides it, and names the tool only it has.
+    assert!(on_admin.contains("clear"), "{on_admin}");
+    assert_ne!(on_main, on_admin, "both doors sent the same text");
+
+    // The override replaces rather than appends: a door that speaks for itself speaks only for
+    // itself, so its text is not the backend's with something added.
+    assert!(
+        !on_admin.contains("read_all"),
+        "the admin text carries the bare door's: {on_admin}"
+    );
+}

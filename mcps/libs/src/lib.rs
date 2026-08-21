@@ -82,6 +82,10 @@ pub trait Mcp {
 
     /// A note handed to the model with the server's identity, if the backend wants to say how to be
     /// used. The default, `None`, sends nothing, and the lib omits the field rather than sending null.
+    ///
+    /// This is what every door says unless it says otherwise. A door with its own
+    /// [`Door::instructing`] uses that instead, which is what a backend whose doors serve different
+    /// work wants: see `mcps/demo`.
     fn instructions() -> Option<&'static str> {
         None
     }
@@ -103,6 +107,14 @@ pub struct Door {
     /// door's `.socket` unit as `Description=`. The default says only which door it is, so set this
     /// when the door has a purpose worth naming.
     pub description: Option<&'static str>,
+    /// What a client connecting here is told about this door, handed to the model with the server's
+    /// identity. `None` falls back to [`Mcp::instructions`].
+    ///
+    /// This is not [`Door::description`], which goes to systemd for a person reading `systemctl`.
+    /// This one goes on the wire, for the model, and it is per door because every other thing a door
+    /// offers is: a door serving four settings tools should not be told to start by listing folders it
+    /// does not have.
+    pub instructions: Option<&'static str>,
     pub tools: &'static [Tool],
     pub resources: &'static [Resource],
     pub templates: &'static [Template],
@@ -114,6 +126,7 @@ impl Door {
         Door {
             suffix,
             description: None,
+            instructions: None,
             tools,
             resources: &[],
             templates: &[],
@@ -125,6 +138,15 @@ impl Door {
     pub const fn described(self, description: &'static str) -> Door {
         Door {
             description: Some(description),
+            ..self
+        }
+    }
+
+    /// Say what this door is for, to the model rather than to systemd. It replaces
+    /// [`Mcp::instructions`] on this door and leaves the other doors with it.
+    pub const fn instructing(self, instructions: &'static str) -> Door {
+        Door {
+            instructions: Some(instructions),
             ..self
         }
     }

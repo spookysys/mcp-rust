@@ -129,14 +129,15 @@ pub(crate) fn answer<T: Mcp>(req: &Value, session: &Session) -> Option<Value> {
 }
 
 /// The handshake: agree one protocol version for the whole connection, and report capabilities and
-/// identity. `instructions` is omitted when the backend has none, never sent as null.
+/// identity. `instructions` is this door's own text, or the backend's when the door has none, and is
+/// omitted when there is neither, never sent as null.
 fn initialize<T: Mcp>(door: &Door, params: &Value) -> Value {
     let mut result = json!({
         "protocolVersion": negotiate(params),
         "capabilities": feature::capabilities(door),
         "serverInfo": { "name": T::NAME, "version": T::VERSION },
     });
-    if let Some(text) = T::instructions() {
+    if let Some(text) = door.instructions.or_else(T::instructions) {
         result["instructions"] = json!(text);
     }
     result

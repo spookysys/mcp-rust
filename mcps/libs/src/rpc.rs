@@ -185,14 +185,15 @@ fn declared(params: &Value, session: &Session) -> Result<Wire, Fault> {
 }
 
 /// The versions, capabilities, and identity this daemon reports. `supportedVersions` names one, because
-/// a client copies it into the `_meta` of every later request. `instructions` is omitted when the
-/// backend has none, never sent as null, which a strict client would reject.
+/// a client copies it into the `_meta` of every later request. `instructions` is this door's own text,
+/// or the backend's when the door has none; it is omitted when there is neither, never sent as null,
+/// which a strict client would reject.
 fn discover<T: Mcp>(door: &Door) -> Value {
     let mut result = json!({
         "supportedVersions": [PROTOCOL],
         "capabilities": feature::capabilities(door),
     });
-    if let Some(text) = T::instructions() {
+    if let Some(text) = door.instructions.or_else(T::instructions) {
         result["instructions"] = json!(text);
     }
     result

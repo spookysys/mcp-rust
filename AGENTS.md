@@ -192,6 +192,12 @@ comes from reading what each client calls and handles, not from what its schemas
 hints; resources; resource templates; `completion/complete`; prompts; pagination on all four list
 methods; `notifications/progress`; `notifications/cancelled`; logging; and resource subscriptions.
 
+**`instructions` is per door, like everything else a door offers.** The wire has always carried it per
+connection, and a connection is to exactly one door, so a door with its own `.instructing(...)` sends
+that and any other door falls back to `Mcp::instructions()`. Set it wherever the doors serve different
+work: a client that arrived at an admin door should not be told to begin by listing folders it does not
+have, which is exactly what one text for the whole backend used to do.
+
 Three things are left out on purpose:
 
 - **Sampling, elicitation, and roots.** Both clients support them, but they are deprecated, and the two
@@ -282,6 +288,7 @@ may depend on it or need it to run.
 | binary | `<name>d` - so the install directory says which files are daemons and which is `mcpcat` |
 | installed to | `~/.local/libexec/mcp/` for a daemon, `~/.local/bin/` for `mcpcat` |
 | socket | `$XDG_RUNTIME_DIR/mcp-<name>-<door>.sock`, or `mcp-<name>.sock` for a null-suffix door |
+| lock | `$XDG_RUNTIME_DIR/mcp-<name>[-<door>].lock`, held for the process's life so a second daemon cannot take a live door |
 | units | one `.socket` per door, generated from `const DOORS`, plus one `mcp-<name>.service` |
 | config | `~/.config/mcp-<name>/env` (0600), environment only - there is no config-file parser |
 

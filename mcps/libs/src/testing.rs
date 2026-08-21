@@ -114,6 +114,9 @@ pub struct Conn {
     /// `logging/setLevel` by the time this is read.
     #[cfg_attr(not(feature = "modern"), allow(dead_code))]
     logging: Option<&'static str>,
+    /// What the daemon said this door is for, kept from the handshake so a test can read it without
+    /// naming a protocol. `None` when the door sent none.
+    instructions: Option<String>,
 }
 
 impl Conn {
@@ -127,7 +130,16 @@ impl Conn {
             subscriptions: Vec::new(),
             progress: false,
             logging: None,
+            instructions: None,
         }
+    }
+
+    /// The `instructions` this door sent when the connection opened.
+    ///
+    /// Each door may send its own, so this is the door's text, or the backend's when the door has
+    /// none. [`Conn::open`] must have been called.
+    pub fn instructions(&self) -> Option<&str> {
+        self.instructions.as_deref()
     }
 
     /// Ask to be told how far along each later call is.
@@ -165,6 +177,7 @@ impl Conn {
             "the daemon must serve {}: {reply}",
             crate::rpc::PROTOCOL
         );
+        self.instructions = reply["result"]["instructions"].as_str().map(str::to_owned);
         reply["result"]["_meta"]["io.modelcontextprotocol/serverInfo"].clone()
     }
 
@@ -185,6 +198,7 @@ impl Conn {
             "the daemon must echo the version it was asked for: {reply}"
         );
         self.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+        self.instructions = reply["result"]["instructions"].as_str().map(str::to_owned);
         reply["result"]["serverInfo"].clone()
     }
 
