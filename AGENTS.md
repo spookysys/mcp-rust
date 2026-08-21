@@ -62,9 +62,11 @@ Cockpit page ----------------------------> the same socket, directly (no mcpcat)
   below structural, not something to remember. Sort by side effect, not by who you imagine calling.
   `Hints` says the same on the wire, but a client is told to treat it as untrusted, so it never replaces
   the sorting.
-- **Secrets are write-only.** A secret goes in, the daemon uses it, and no method ever returns it, so even
-  full socket access cannot read one back. Store them in the keyring (`secret-tool`). **Never in the
-  tree**, not even in `private/`: no passwords, phone numbers, or API hashes in committed files.
+- **Secrets are write-only, and there is one way to store one.** A secret goes in, the daemon uses it,
+  and no method ever returns it, so even full socket access cannot read one back. **Never in the tree**,
+  not even in `private/`: no passwords, phone numbers, or API hashes in committed files. The one way is
+  `net::secret`, which is the login keyring through `secret-tool`, and every backend uses it the same
+  way. See *Secrets* below for the whole of it.
 - **`panic = "abort"` is never set, and every call is caught.** One bad request must not kill the daemon.
   A panic in a tool is that caller's logic error, so it comes back as a failed call. Most tool bugs are
   that kind - a bad index, an `unwrap` on a parse - and they touch nothing another caller can see.
@@ -123,6 +125,59 @@ Cockpit page ----------------------------> the same socket, directly (no mcpcat)
   daemon runs a timer for a page nobody has open. A subscription ends when the client cancels it or the
   connection drops, and the daemon must see both. It holds no thread and no in-flight slot:
   `subscriptions/listen` registers and returns, so the entry outlives the request that opened it.
+
+## Time
+
+**A time on the wire is a wall clock carrying its offset**, such as `2026-08-21T16:30:00+02:00`. Every
+tool argument and every tool result in every backend uses that one form.
+
+It is not UTC, and the reason is the caller. A model asked for "lunch at 12:30 tomorrow" would have to
+know the zone, know today's date, and convert; reading the answer back it would have to convert again
+to say anything to a person. Both directions fail silently by exactly one hour, twice a year. An offset
+names the same single instant a `Z` does and removes the arithmetic from both ends.
+
+`net::tz` owns the whole of it. `tz::read` turns a tool argument into an instant - a time that names its
+zone is taken at its word, one that does not is this machine's wall clock - and `tz::show` writes an
+instant back out. `tz::here` gives the zone name and the current offset, which the tool a caller must
+invoke first anyway (`list_calendars`, `list_folders`, `list_accounts`) reports as `now` and `timezone`,
+so a relative time needs no guessing. Zones come from `/usr/share/zoneinfo`, so a phone's
+`TZID=Europe/Berlin` resolves exactly. With no zone files at all it answers UTC and says `"timezone":
+"UTC"`, because wrong-but-silent is the failure this exists to remove.
+
+`Stamp::iso()` still writes UTC and is what the parsers are tested against. Nothing on the wire uses it.
+
+## Secrets
+
+One policy, so that a person who has learned where one backend keeps a password has learned where all
+of them do, and so that a reviewer has one place to check.
+
+**A secret lives in the login keyring and nowhere else.** `net::secret` is the only code that touches
+it, and it shells out to `secret-tool`, the libsecret command line the desktop already ships. That
+costs no dependency; the keyring crate measured 37 of them and pulled in `syn`, which this workspace
+does not build.
+
+**Two attributes name a secret**: `service` is `mcp-<backend>`, and `account` says which account within
+it. So `mcp-imap` + an account id is one mailbox's password, and adding a second mailbox at the same
+provider cannot overwrite the first. A backend that needs a second secret for one account suffixes the
+account (`<id>+smtp`), never the service.
+
+**A password never appears in a command line.** `/proc` makes an argument list readable to every process
+of this user, so `secret-tool store` is handed the password on standard input.
+
+**Nothing reads a secret back out.** No tool returns one, no status field carries one, and no log
+record names one. What a caller may learn is whether there is one: `net::secret::present` answers that
+and nothing more. Write the check into the status card, so the Cockpit page can say "no password yet"
+without ever having seen one.
+
+**A locked keyring is an error, not a wait.** The first lookup after login caches the password in
+memory for the life of the process, so a keyring that locks later costs nothing. One that is locked
+when a tool runs fails that tool with a message telling the person to unlock it. The sibling repo
+waited five minutes instead, which turns a fixable state into a hung agent.
+
+**Settings are not secrets, and they go somewhere else.** Which server, which user name, which folder:
+those are `net::store`, under `$XDG_STATE_HOME/mcp-<name>/`, written atomically and validated on read.
+That is separate from `~/.config/mcp-<name>/env`, which a person edits and systemd reads at start.
+State is what the daemon changes while it runs, which is everything the Cockpit page sets.
 
 ## Comments and documentation
 
@@ -274,7 +329,15 @@ backend reads it.
 
 `mcpcat` depends on nothing, and that empty list is why we ship it instead of `ncat`. `mcps/libs` and
 every backend depend on **`serde_json`** and nothing else, and without its `derive` feature, so `syn`
-never enters the build. (`#[derive(Debug)]` is fine: it is built into the compiler and pulls in no crate.
+never enters the build.
+
+`net/` is the one exception, and it is **`rustls`**, with `ring` rather than the default `aws-lc-rs`.
+The reason is that `mcps/imap` and `mcps/caldav` send a password to a server on the internet on every
+request, so the TLS has to be right, and hand-written OpenSSL FFI is not the place to be right about
+certificate verification. It was measured against the alternatives before it was chosen: 1.17 MB of
+binary and 1.85 MB PSS, against 2.63 MB PSS for OpenSSL through FFI and 2.86 MB for the same rustls with
+`aws-lc-rs`. Fifteen crates come with it and none is `syn`. Certificates come from the machine's own
+trust store rather than a bundle compiled in, so a CA the person added is trusted and nothing goes stale. (`#[derive(Debug)]` is fine: it is built into the compiler and pulls in no crate.
 The rule is about serde's derive macros.) Adding any dependency needs a paragraph here saying why, and a
 lib may never depend on a backend. `ui/` is the only directory with `node_modules`, and nothing in Rust
 may depend on it or need it to run.
@@ -291,6 +354,8 @@ may depend on it or need it to run.
 | lock | `$XDG_RUNTIME_DIR/mcp-<name>[-<door>].lock`, held for the process's life so a second daemon cannot take a live door |
 | units | one `.socket` per door, generated from `const DOORS`, plus one `mcp-<name>.service` |
 | config | `~/.config/mcp-<name>/env` (0600), environment only - there is no config-file parser |
+| state | `$XDG_STATE_HOME/mcp-<name>/` (0700), written by the daemon through `net::store` |
+| secrets | the login keyring, `service=mcp-<name>` and `account=<id>`. See *Secrets* |
 
 **A daemon never goes on `PATH`; `mcpcat` does.** The two are different things. Nobody starts a daemon
 by hand - systemd's `ExecStart` names an absolute path and never consults `PATH` - and a daemon sitting
@@ -314,6 +379,10 @@ the keyboard, never for a caller.
   MCP server is, so it is the shorter thing to copy, and it is the proof that the rest is optional.
   Its Cockpit page is the same proof: `ui/hello/main.ts` is one call to `page()`, and it still gets a
   status card and a form for `set_greeting` built from that tool's schema.
+- `net/` - packaged `net`: what a backend needs when the thing it serves is on somebody else's machine.
+  A connection with TLS, HTTP/1.1 for CalDAV, base64, the date spellings the protocols use, the zone
+  files behind the wall clocks in them, the keyring, and the state file. It knows nothing about MCP and does not depend on `mcp`. It is at the top level
+  rather than under `mcps/`, beside `mcpcat/`, because it is not an MCP either.
 - `mcps/<name>/` - `src/`, `deploy/` (the `.service` + `env.example`), `tests/`. Its views live in
   `ui/<name>/`.
 - `ui/` - one Bun source tree, built into one Cockpit package per MCP. All Cockpit contact lives in

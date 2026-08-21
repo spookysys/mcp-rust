@@ -1,0 +1,17 @@
+[package]
+name = "net"
+description = "Reaching a server that is not on this machine: TCP with TLS, HTTP/1.1, base64, and the date formats that go over the wire."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+# The one dependency in this workspace that is not serde_json, and the reason is in AGENTS.md: a mail
+# password and a calendar password leave this machine on every request, so the TLS has to be right, and
+# hand-written OpenSSL FFI is not the place to be right. `ring` rather than the default `aws-lc-rs`
+# because it measured 1.0 MB smaller in PSS for the same handshake. No `logging`, no `aws-lc-rs`.
+# The workspace's one other dependency, already carried by `mcp` and every backend. `store` writes the
+# settings a backend keeps between runs, and JSON is what the rest of this workspace speaks.
+serde_json = { workspace = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
