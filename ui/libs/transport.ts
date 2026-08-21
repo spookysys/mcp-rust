@@ -25,10 +25,16 @@ export interface Wire {
     close(): void;
 }
 
-/** Open one of a backend's doors. The default is `admin`, the door a page uses by convention. */
+/**
+ * Open one of a backend's doors. The default is `admin`, the door a page uses by convention. Pass an
+ * empty string for a backend whose only door is the bare one, which is most of them.
+ */
 export async function openDoor(backend: string, door = "admin"): Promise<Wire> {
     const user = await cockpit.user();
-    return open(`/run/user/${user.id}/mcp-${backend}-${door}.sock`);
+    // A bare door has no suffix, so it is `mcp-<name>.sock`, matching `Door::stem` in the lib. Joining an
+    // empty suffix with a dash would ask for `mcp-<name>-.sock`, which no daemon ever binds.
+    const stem = door ? `mcp-${backend}-${door}` : `mcp-${backend}`;
+    return open(`/run/user/${user.id}/${stem}.sock`);
 }
 
 export function open(path: string): Wire {
