@@ -141,12 +141,12 @@ const ADMIN_TOOLS: &[Tool] = &[/* clear */];
 
 const DOORS: &[Door] = &[
     Door::new(None, MAIN_TOOLS)                  // mcp-demo.sock
-        .reading(RESOURCES)
-        .matching(TEMPLATES)
-        .asking(PROMPTS),
+        .resources(RESOURCES)
+        .templates(TEMPLATES)
+        .prompts(PROMPTS),
     Door::new(Some("admin"), ADMIN_TOOLS)        // mcp-demo-admin.sock
-        .reading(RESOURCES)
-        .matching(TEMPLATES),
+        .resources(RESOURCES)
+        .templates(TEMPLATES),
 ];
 
 impl Mcp for Demo {

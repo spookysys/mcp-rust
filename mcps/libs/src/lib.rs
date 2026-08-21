@@ -152,17 +152,17 @@ impl Door {
     }
 
     /// Add resources to this door. [`STATUS`] is served without adding it, so leave it out.
-    pub const fn reading(self, resources: &'static [Resource]) -> Door {
+    pub const fn resources(self, resources: &'static [Resource]) -> Door {
         Door { resources, ..self }
     }
 
     /// Add resource templates: URI shapes such as `mcp://note/{id}` that stand for many resources.
-    pub const fn matching(self, templates: &'static [Template]) -> Door {
+    pub const fn templates(self, templates: &'static [Template]) -> Door {
         Door { templates, ..self }
     }
 
     /// Add prompts, the slash commands a person picks.
-    pub const fn asking(self, prompts: &'static [Prompt]) -> Door {
+    pub const fn prompts(self, prompts: &'static [Prompt]) -> Door {
         Door { prompts, ..self }
     }
 

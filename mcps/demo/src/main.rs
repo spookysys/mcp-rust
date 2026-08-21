@@ -314,17 +314,17 @@ const PROMPTS: &[Prompt] = &[Prompt::new(
 // the Cockpit page connects to the admin socket and reads the notebook from there.
 const DOORS: &[Door] = &[
     Door::new(None, MAIN_TOOLS)
-        .reading(RESOURCES)
-        .matching(TEMPLATES)
-        .asking(PROMPTS),
+        .resources(RESOURCES)
+        .templates(TEMPLATES)
+        .prompts(PROMPTS),
     Door::new(Some("admin"), ADMIN_TOOLS)
         .described("demo MCP - the admin door, for clearing the notebook")
         // `described` above goes to systemd; `instructing` here goes to the model. This door serves
         // one tool the other does not, so it says something the other's text would not: that is the
         // whole reason instructions are per door and not per backend.
         .instructing("The demo notebook's admin door. `clear` empties it, and there is no undo.")
-        .reading(RESOURCES)
-        .matching(TEMPLATES),
+        .resources(RESOURCES)
+        .templates(TEMPLATES),
 ];
 
 struct Demo;
