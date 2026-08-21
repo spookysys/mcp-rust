@@ -129,8 +129,18 @@ pub(crate) fn serve<T: Mcp>() -> ! {
     // The one argument a daemon reads, and it never starts one. `cargo xtask install` asks the binary
     // what doors it declares, then writes the units from the answer, so the `const DOORS` in the
     // backend is the only place a door is named. Nobody types this.
-    if env::args().skip(1).any(|arg| arg == DOORS_ARG) {
-        describe::<T>()
+    //
+    // Anything else is refused rather than ignored. A typo would otherwise fall through to serving,
+    // take the socket its unit owns, and never return; `xtask` would then time out and report a build
+    // too old to be asked, sending the reader to reinstall a binary that is already current.
+    let args: Vec<String> = env::args().skip(1).collect();
+    match args.as_slice() {
+        [] => {}
+        [only] if only == DOORS_ARG => describe::<T>(),
+        _ => fatal::<T>(
+            &format!("unknown arguments {args:?}; the only one is `{DOORS_ARG}`"),
+            MISCONFIGURED,
+        ),
     }
 
     let bound = listen::<T>().unwrap_or_else(|e| fatal::<T>(&e, MISCONFIGURED));
