@@ -19,8 +19,8 @@ store. Its failures are the reason for most of the rules in `AGENTS.md`:
 - three daemons that each passed an existence check on a truncated file and then broke the same day;
 - tests named after the implementation that stayed green while the daemon they described could not start.
 
-This project does the same job in Rust: threads not async, sockets not HTTP, one process per user, with
-those failures designed out.
+This project does the same job in Rust: sockets not HTTP, one process per user, with those failures
+designed out.
 
 The pieces:
 

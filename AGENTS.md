@@ -65,9 +65,6 @@ Cockpit page ----------------------------> the same socket, directly (no mcpcat)
 - **Secrets are write-only.** A secret goes in, the daemon uses it, and no method ever returns it, so even
   full socket access cannot read one back. Store them in the keyring (`secret-tool`). **Never in the
   tree**, not even in `private/`: no passwords, phone numbers, or API hashes in committed files.
-- **Threads, not async.** Twenty threads at 8 to 16 KB resident is not a cost worth a runtime, function
-  colouring, a `spawn_blocking` around every SQLite call, or stack traces gdb cannot read. Revisit only
-  for thousands of concurrent connections, which a per-user daemon will never see.
 - **`panic = "abort"` is never set, and every call is caught.** One bad request must not kill the daemon.
   A panic in a tool is that caller's logic error, on a thread that touched no shared state, so it comes
   back as a failed call. Long-lived work - a network connection, a sync loop - runs in a **supervised
@@ -254,7 +251,7 @@ rows are why `mcpcat` exists, rather than a line of `ncat` in each registration;
 question comes back every six months.
 
 The first row also shows that transport cost is four orders of magnitude below the 10 to 100 ms of real
-work in a tool call. That is why threads-not-async and NDJSON-not-HTTP were never performance decisions.
+work in a tool call. That is why NDJSON over a socket, rather than HTTP, was never a performance decision.
 
 ## Dependencies
 
