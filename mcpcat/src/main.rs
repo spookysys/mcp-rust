@@ -18,6 +18,11 @@
 //! This program is smaller. One connection costs 0.5 MB PSS, against 1.3 MB for socat and 2.9 MB
 //! for ncat. That difference in size is why we keep our own program instead of ncat.
 //!
+//! Both need an option to behave, which is the other reason to prefer our own. Give `socat` the
+//! `-t60`: without it, socat closes the connection half a second after the input ends, and a tool
+//! that takes longer than that loses its result. Never give `ncat` the `--no-shutdown`: the daemon
+//! then never sees the end of the input, and the client waits for a reply that cannot come.
+//!
 //! # Rules
 //!
 //! Three properties must hold. The design fails if you weaken one.
