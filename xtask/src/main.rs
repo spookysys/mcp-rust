@@ -568,6 +568,10 @@ fn plain(text: &str) -> String {
 /// Reverse an install: disable and remove the sockets and units, remove the daemon and its page, and
 /// remove `mcpcat` once no backend still needs it. Only a unit this tool wrote is removed, so nothing
 /// here can touch another `mcp-` daemon.
+///
+/// Units installed before this tool began marking them are not removed, because nothing in them says
+/// they are ours. Run `cargo xtask install <name>` once and they are rewritten with the marker, which is
+/// what you would do before uninstalling anyway.
 fn uninstall(chosen: &[String]) -> Result<(), String> {
     for name in chosen {
         let mut args = vec![
@@ -819,7 +823,13 @@ fn service_unit(name: &str, doors: &[Door], template: &str) -> Result<String, St
     // block into a comment that happens to mention `[Unit]`, leaving the whole of it, `Requires=`
     // included, inside that comment. systemd would then hand the daemon one socket and it would refuse
     // to start, with nothing in the unit to show why.
-    let mut out = String::with_capacity(template.len() + 200);
+    // The first line is what makes this file ours to remove later: `installed_units` skips anything
+    // without it. Without the marker the service unit survives an uninstall that has already deleted
+    // the binary it names, leaving a unit pointing at nothing.
+    let mut out = format!(
+        "{GENERATED} from mcps/{name}/deploy/mcp-{name}.service. Editing it\n\
+         # here does nothing: the next install overwrites it.\n"
+    );
     let mut placed = false;
     for line in template.lines() {
         out.push_str(line);
@@ -1065,8 +1075,11 @@ demo-admin: /home/you/.local/bin/mcpcat demo-admin - ✘ Failed to connect — -
             out.contains("Requires=mcp-demo.socket mcp-demo-admin.socket\n"),
             "{out}"
         );
+        // The marker is the first line, which is what lets `installed_units` recognise this file as
+        // ours and lets uninstall remove it.
+        assert!(out.starts_with(GENERATED), "{out}");
         // Inserted into [Unit], and the rest of the unit is untouched.
-        assert!(out.starts_with("[Unit]\n"), "{out}");
+        assert!(out.contains("\n[Unit]\n"), "{out}");
         assert!(out.contains("Description=demo MCP daemon\n"), "{out}");
         assert!(out.contains("[Service]\nExecStart=/x\n"), "{out}");
         assert!(
