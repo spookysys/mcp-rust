@@ -120,7 +120,9 @@ fn fails(_: &Ctx) -> Result<Out, String> {
     Err("this tool fails on purpose, so you can see what a failure looks like".to_owned())
 }
 
-/// Emptying the notebook is destructive, so it lives on the admin door: a person may, an agent may not.
+/// Emptying the notebook is destructive, so it lives on the admin door and off the bare one. That keeps
+/// it out of the tool list an ordinary agent is offered. It does not stop anyone: a door is not a
+/// boundary, and whoever can open this socket can call this tool.
 fn clear(_: &Ctx) -> Result<Out, String> {
     let gone = {
         let mut notes = notes();
