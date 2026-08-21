@@ -323,6 +323,37 @@ fn a_cancelled_call_is_never_spoken_of_again() {
     );
 }
 
+/// A door belongs to one daemon. A second daemon on the same runtime directory refuses to start, rather
+/// than unlink a socket the first is serving and leave it bound to an inode no client can reach.
+#[test]
+fn a_second_daemon_refuses_the_door_the_first_holds() {
+    let d = daemon();
+    // Open a connection first, so the door is certainly bound before the second daemon looks at it.
+    let mut c = d.connect();
+    c.open();
+
+    let second = std::process::Command::new(env!("CARGO_BIN_EXE_demod"))
+        .env("XDG_RUNTIME_DIR", &d.dir)
+        .env_remove("LISTEN_FDS")
+        .env_remove("LISTEN_PID")
+        .output()
+        .expect("start a second demod");
+
+    assert_eq!(
+        second.status.code(),
+        Some(2),
+        "a daemon that cannot have its door exits 2, so the unit does not restart it"
+    );
+    let said = String::from_utf8_lossy(&second.stderr);
+    assert!(
+        said.contains("has this door") || said.contains("already being served"),
+        "the reason must name the conflict: {said}"
+    );
+
+    // The first daemon kept its door through all of that.
+    assert!(c.call("ping", json!({}))["result"].is_object());
+}
+
 /// A subscribed page is told about a change another connection made, and stops being told once it
 /// unsubscribes.
 #[test]

@@ -10,10 +10,11 @@
 //! daemon can also bind the paths itself. The tests use the second path and the units use the first.
 //! Keep both working, or `mcpcat`'s error messages start to mislead the next person who reads them.
 
+use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::io::FromRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -91,6 +92,13 @@ fn describe<T: Mcp>() -> ! {
 struct Bound {
     listener: UnixListener,
     door: &'static Door,
+    /// The door's lock, held open for as long as this process serves the door. Empty when systemd passed
+    /// the listener, because then systemd owns the socket and no second daemon can bind it.
+    #[allow(
+        dead_code,
+        reason = "held for its lock; the kernel reads it, this code never does"
+    )]
+    lock: Option<File>,
 }
 
 /// Tells [`serve`] that an accept loop has ended, and which door has gone quiet.
@@ -208,9 +216,16 @@ fn listen<T: Mcp>() -> Result<Vec<Bound>, String> {
     let mut bound = Vec::new();
     for door in doors {
         let path = socket_path(door, T::NAME)?;
-        // A leftover socket file from a dead daemon should be cleared. Never take a name a live
-        // daemon holds: two writers would split the single state this design keeps whole. So connect
-        // first and refuse if something answers, and remove the file only when nothing does.
+        // Take the door's lock before looking at the socket, and hold it for the life of the process.
+        // Probing alone is not enough: connect, unlink, bind has a window in which two daemons both find
+        // nothing listening, both unlink, and the loser is left bound to an inode no client can reach
+        // while its log says it is serving. That splits the single state this design keeps whole. The
+        // lock closes the window, and the kernel releases it when a process dies, so a crash leaves
+        // nothing stale to clean up.
+        let lock = hold(&path)?;
+        // A leftover socket file from a dead daemon should be cleared. Something answering here now is a
+        // daemon that does not take the lock - one built before this file existed - so refuse rather than
+        // take a name it is serving, and remove the file only when nothing answers.
         if UnixStream::connect(&path).is_ok() {
             return Err(format!(
                 "{} is already being served - another {} is running",
@@ -221,9 +236,31 @@ fn listen<T: Mcp>() -> Result<Vec<Bound>, String> {
         let _ = fs::remove_file(&path);
         let listener = UnixListener::bind(&path)
             .map_err(|e| format!("cannot listen on {}: {e}", path.display()))?;
-        bound.push(Bound { listener, door });
+        bound.push(Bound {
+            listener,
+            door,
+            lock: Some(lock),
+        });
     }
     Ok(bound)
+}
+
+/// Take the lock that says this process owns a door.
+///
+/// The file sits beside the socket and stays there once made. It is empty, and removing it on exit would
+/// reopen the race it closes, so it is left in the runtime directory, which the machine clears at logout.
+/// `try_lock` refuses rather than waits: a daemon that cannot have the door should say so and exit, not
+/// block for as long as another daemon lives.
+fn hold(sock: &Path) -> Result<File, String> {
+    let path = sock.with_extension("lock");
+    let file = File::create(&path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(e) => Err(format!(
+            "{} is held - another daemon has this door ({e})",
+            path.display()
+        )),
+    }
 }
 
 /// The listeners systemd passed, when systemd was the process that started the daemon.
@@ -263,6 +300,9 @@ fn handed_over(doors: &'static [Door]) -> Result<Option<Vec<Bound>>, String> {
                 // for passed sockets.
                 listener: unsafe { UnixListener::from_raw_fd(3 + offset as i32) },
                 door,
+                // systemd owns this socket and holds it across restarts, so there is nothing to lock
+                // against: no second daemon can bind a listener systemd already has.
+                lock: None,
             })
             .collect(),
     ))
