@@ -118,6 +118,13 @@ fn root() -> PathBuf {
 
 /// The backend names: every subdirectory of `mcps/` that has a `Cargo.toml`, minus the shared `libs`
 /// crate, sorted.
+///
+/// Two backends may not be named so that one plus a dash begins the other. A unit belongs to a backend
+/// by its name and then a door, so `mcp-imap-sync.socket` reads as a door of `imap` as readily as a
+/// backend of its own, and `install imap` would disable and delete it. The generated marker does not
+/// help, because this tool wrote that file too. One check here is cheaper than teaching every place
+/// that matches a unit name which doors exist, and it fails when a backend is added rather than when
+/// one is uninstalled.
 fn backends() -> Vec<String> {
     let mut found: Vec<String> = fs::read_dir(root().join("mcps"))
         .expect("mcps/")
@@ -127,7 +134,23 @@ fn backends() -> Vec<String> {
         .filter(|name| name != "libs")
         .collect();
     found.sort();
+    if let Some((name, other)) = clashing(&found) {
+        panic!(
+            "the backends `{name}` and `{other}` cannot both exist: a unit named for the second reads \
+             as a door of the first, so installing one would remove the other's units. Rename one."
+        );
+    }
     found
+}
+
+/// The first pair of names where one plus a dash begins the other, if there is one.
+fn clashing(names: &[String]) -> Option<(&str, &str)> {
+    names.iter().find_map(|name| {
+        names
+            .iter()
+            .find(|other| other.starts_with(&format!("{name}-")))
+            .map(|other| (name.as_str(), other.as_str()))
+    })
 }
 
 /// The backends a task acts on: the ones named on the command line, or all of them when none is named.
@@ -1021,6 +1044,26 @@ fn yes(b: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A unit belongs to a backend by its name and then a door, so two backends where one plus a dash
+    /// begins the other cannot be told apart by any unit name. `mcp-imap-sync.socket` is either a door
+    /// `sync` of `imap` or the bare door of `imap-sync`, and installing one would remove the other's
+    /// units. The pair is refused when the backends are listed, which is long before that can happen.
+    #[test]
+    fn two_backends_cannot_be_named_so_one_looks_like_a_door_of_the_other() {
+        let names = |all: &[&str]| all.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+
+        assert_eq!(
+            clashing(&names(&["imap", "imap-sync"])),
+            Some(("imap", "imap-sync"))
+        );
+
+        // A shared prefix without the dash is fine: `mcp-hello2.socket` cannot be read as a door of
+        // `hello`, because a door is always joined with one.
+        assert_eq!(clashing(&names(&["hello", "hello2"])), None);
+        assert_eq!(clashing(&names(&["caldav", "demo", "hello", "imap"])), None);
+        assert_eq!(clashing(&names(&[])), None);
+    }
 
     /// Real output from `claude mcp list`, 2.1.238.
     const CLAUDE: &str = "\
