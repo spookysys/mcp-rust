@@ -240,14 +240,14 @@ impl From<Value> for Out {
 /// The `Err` string is not a JSON-RPC error. The lib delivers it as an ordinary result with `isError`
 /// set, so the model reads the message and tries another move. A panic inside the tool is caught and
 /// delivered the same way, so one broken tool fails its own call and the daemon keeps running.
-pub type Call = fn(&Ctx) -> Result<Out, String>;
+pub type CallFn = fn(&Ctx) -> Result<Out, String>;
 
 /// The function behind a resource or a template read. It returns the text of the resource.
-pub type Read = fn(&Ctx) -> Result<String, String>;
+pub type ReadFn = fn(&Ctx) -> Result<String, String>;
 
 /// The function behind completion. It is given the [`Ctx`] and the text typed so far, and returns the
 /// candidates that match.
-pub type Suggest = fn(&Ctx, &str) -> Vec<String>;
+pub type SuggestFn = fn(&Ctx, &str) -> Vec<String>;
 
 // ---- the things a door serves ---------------------------------------------------------------------
 
@@ -267,7 +267,7 @@ pub struct Tool {
     pub output: Option<fn() -> Value>,
     /// What the tool does to the world, as advice to a client. See [`Hints`].
     pub hints: Hints,
-    pub call: Call,
+    pub call: CallFn,
 }
 
 impl Tool {
@@ -275,7 +275,7 @@ impl Tool {
         name: &'static str,
         description: &'static str,
         schema: fn() -> Value,
-        call: Call,
+        call: CallFn,
     ) -> Tool {
         Tool {
             name,
@@ -383,7 +383,7 @@ pub struct Resource {
     /// `application/json` from [`Resource::new`]. Set another type in a struct literal when a resource
     /// is not JSON.
     pub mime: &'static str,
-    pub read: Read,
+    pub read: ReadFn,
 }
 
 impl Resource {
@@ -391,7 +391,7 @@ impl Resource {
         uri: &'static str,
         name: &'static str,
         description: &'static str,
-        read: Read,
+        read: ReadFn,
     ) -> Resource {
         Resource {
             uri,
@@ -425,10 +425,10 @@ pub struct Template {
     pub title: Option<&'static str>,
     pub description: &'static str,
     pub mime: &'static str,
-    pub read: Read,
+    pub read: ReadFn,
     /// Completions while a variable is typed, set with [`Template::suggesting`]. It gets the other
     /// variables in [`Ctx::args`] and the text typed so far.
-    pub suggest: Option<Suggest>,
+    pub suggest: Option<SuggestFn>,
 }
 
 impl Template {
@@ -436,7 +436,7 @@ impl Template {
         uri: &'static str,
         name: &'static str,
         description: &'static str,
-        read: Read,
+        read: ReadFn,
     ) -> Template {
         Template {
             uri,
@@ -457,7 +457,7 @@ impl Template {
     }
 
     /// Offer completions while one of the variables is typed.
-    pub const fn suggesting(self, suggest: Suggest) -> Template {
+    pub const fn suggesting(self, suggest: SuggestFn) -> Template {
         Template {
             suggest: Some(suggest),
             ..self
@@ -536,7 +536,7 @@ pub struct Prompt {
     pub arguments: &'static [Arg],
     pub render: fn(&Ctx) -> Result<Vec<Msg>, String>,
     /// Completions while an argument is typed.
-    pub suggest: Option<Suggest>,
+    pub suggest: Option<SuggestFn>,
 }
 
 impl Prompt {
@@ -564,7 +564,7 @@ impl Prompt {
     }
 
     /// Offer completions while one of the arguments is typed.
-    pub const fn suggesting(self, suggest: Suggest) -> Prompt {
+    pub const fn suggesting(self, suggest: SuggestFn) -> Prompt {
         Prompt {
             suggest: Some(suggest),
             ..self
