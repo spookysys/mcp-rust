@@ -29,6 +29,21 @@ const MODERN = "2026-07-28";
 const OLDER = "2025-11-25";
 const SUBSCRIPTION_ID = "io.modelcontextprotocol/subscriptionId";
 
+/**
+ * An error the daemon itself sent, as opposed to a connection that failed.
+ *
+ * `probe` needs the difference: a daemon that refuses a method is alive and older, while a wire that
+ * broke must not be asked a second question.
+ */
+class Fault extends Error {
+    constructor(
+        readonly code: number,
+        message: string,
+    ) {
+        super(message);
+    }
+}
+
 export class Mcp {
     private nextId = 1;
     private pending = new Map<number, { ok: (v: any) => void; fail: (e: Error) => void }>();
@@ -61,7 +76,11 @@ export class Mcp {
         try {
             await this.request("server/discover", {});
             return;
-        } catch {
+        } catch (e) {
+            // Only the daemon answering means the older build. A closed or timed-out connection has to
+            // propagate: asking `initialize` on a wire that has already failed waits for a reply that
+            // cannot arrive, and the page would stay blank with no error to show.
+            if (!(e instanceof Fault)) throw e;
             this.modern = false;
         }
         await this.request("initialize", {
@@ -149,7 +168,7 @@ export class Mcp {
         const waiting = this.pending.get(id);
         if (!waiting) return;
         this.pending.delete(id);
-        if (msg.error) waiting.fail(new Error(msg.error.message ?? "failed"));
+        if (msg.error) waiting.fail(new Fault(msg.error.code, msg.error.message ?? "failed"));
         else waiting.ok(ack ? {} : msg.result);
     }
 }
