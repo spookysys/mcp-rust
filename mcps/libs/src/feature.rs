@@ -477,11 +477,17 @@ pub(crate) fn complete(door: &Door, params: &Value, wire: &Wire) -> Result<Value
 /// into the backend's own `status()`.
 pub(crate) fn status_json<T: Mcp>() -> Value {
     let mut v = T::status();
-    if let Some(obj) = v.as_object_mut() {
-        obj.insert("name".into(), json!(T::NAME));
-        obj.insert("version".into(), json!(T::VERSION));
-        obj.insert("connections".into(), json!(subs::connections()));
+    // `status()` returns a `Value`, so a backend may hand back a list or a string. Merging into that is
+    // impossible, and dropping the three fields would leave the status card empty with nothing to say
+    // why, so put the backend's value under a key and carry on. Every caller then finds the fields the
+    // lib promises, whatever the backend returned.
+    if !v.is_object() {
+        v = json!({ "status": v });
     }
+    let obj = v.as_object_mut().expect("just made it an object");
+    obj.insert("name".into(), json!(T::NAME));
+    obj.insert("version".into(), json!(T::VERSION));
+    obj.insert("connections".into(), json!(subs::connections()));
     v
 }
 
