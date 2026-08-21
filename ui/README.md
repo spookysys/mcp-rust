@@ -28,8 +28,12 @@ A free page, with no UI code: a status card, plus one form per tool on the admin
 from that tool's JSON Schema. One line gives you that:
 
 ```ts
-page("demo", "Demo");
+page("hello", "Hello");
 ```
+
+That line is the whole of `hello/main.ts`, and the page it gives you shows hello's name, version and
+connection count, plus a form for `set_greeting` built from the schema of that tool. Nothing else was
+written to get it.
 
 For what a form cannot express - a live list, a message browser, a job log - add a bespoke view: a
 callback that returns a node, placed after the free part. `demo/main.ts` shows one. A new configuration
@@ -43,6 +47,8 @@ field is a new property in a tool's schema in Rust, never a line of HTML.
 | `libs/mcp.ts` | an MCP client, the same protocol the agents speak, so nothing exists twice |
 | `libs/page.ts` | the free page |
 | `libs/card.ts`, `libs/form.ts`, `libs/dom.ts` | the status card, the schema-to-form, and DOM without a framework |
+| `hello/` | the free page and nothing else, which is the whole of its `main.ts` |
+| `demo/` | the free page plus a bespoke view, for when a form is not enough |
 | `<backend>/` | `main.ts`, `index.html`, `manifest.json` - one package each |
 
 A page opens the admin door by convention, because that is where a backend puts its settings tools. Doors

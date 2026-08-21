@@ -1,0 +1,11 @@
+{
+  "version": "0.1.0",
+  "dashboard": {
+    "index": {
+      "label": "Hello",
+      "order": 42,
+      "path": "index.html",
+      "keywords": [{ "matches": ["mcp", "hello", "greeting"] }]
+    }
+  }
+}
