@@ -880,7 +880,11 @@ fn write_unit(to: &Path, text: &str) -> Result<(), String> {
             to.display()
         ));
     }
-    let staged = to.with_extension("xtask-new");
+    // Appended, not `with_extension`, which would replace `.socket` and `.service` and stage both of a
+    // backend's units to the same `mcp-<name>.xtask-new`.
+    let mut staged = to.as_os_str().to_owned();
+    staged.push(".xtask-new");
+    let staged = PathBuf::from(staged);
     fs::write(&staged, text).map_err(|e| format!("{}: {e}", staged.display()))?;
     fs::set_permissions(&staged, fs::Permissions::from_mode(0o644))
         .map_err(|e| format!("{}: {e}", staged.display()))?;
