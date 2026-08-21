@@ -280,6 +280,9 @@ fn a_cancelled_call_is_never_spoken_of_again() {
     let d = daemon();
     let mut c = d.connect();
     c.open();
+    // Ask for progress, or the tool sends nothing and the assertion below cannot fail. `slowly` reports
+    // after every step, so without the cancel this connection would see several notifications.
+    c.wants_progress();
 
     let running = 7;
     c.request(
@@ -294,18 +297,30 @@ fn a_cancelled_call_is_never_spoken_of_again() {
         "params": { "requestId": running },
     }));
 
+    // A reply carries the id; a progress note names the request in `progressToken` instead. Count both,
+    // because "nothing more about that request" covers the reply and the notifications alike.
+    fn spoken_of(c: &mcp::testing::Conn, request: i64) -> usize {
+        c.notifications()
+            .iter()
+            .filter(|m| m["id"] == request || m["params"]["progressToken"] == request)
+            .count()
+    }
+
     // The connection is still good, and a ping answered here proves the daemon read the cancellation: it
-    // handles a notification on the reader thread, before it reads the next line.
+    // handles a notification on the reader thread, before it reads the next line. The steps the tool
+    // finished before that point were reported legitimately, so they are the baseline, not a failure.
     c.call("ping", json!({}));
+    let before = spoken_of(&c, running);
+
+    // Long enough for several more steps of a twenty-step call. The tool runs to the end either way, so
+    // if the daemon still spoke for a cancelled request, this is where it would show.
     std::thread::sleep(std::time::Duration::from_millis(400));
     c.call("ping", json!({}));
-
-    let spoken = c
-        .notifications()
-        .iter()
-        .filter(|m| m["id"] == running)
-        .count();
-    assert_eq!(spoken, 0, "a cancelled call was answered anyway");
+    assert_eq!(
+        spoken_of(&c, running),
+        before,
+        "a cancelled call was spoken of again"
+    );
 }
 
 /// A subscribed page is told about a change another connection made, and stops being told once it
