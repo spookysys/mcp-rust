@@ -309,6 +309,12 @@ fn a_cancelled_call_is_never_spoken_of_again() {
     // The connection is still good, and a ping answered here proves the daemon read the cancellation: it
     // handles a notification on the reader thread, before it reads the next line. The steps the tool
     // finished before that point were reported legitimately, so they are the baseline, not a failure.
+    //
+    // The settle is for one narrow race: `Ctx::notify` reads the cancel flag and then sends, and the
+    // reader thread can set the flag in between. That note is owed and on its way, and without a pause
+    // it can arrive after the first ping's reply, landing in the second drain and failing the assertion
+    // for a step the daemon was entitled to report.
+    std::thread::sleep(std::time::Duration::from_millis(50));
     c.call("ping", json!({}));
     let before = spoken_of(&c, running);
 
