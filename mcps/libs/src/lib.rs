@@ -628,7 +628,7 @@ pub(crate) struct Wire {
     pub progress: Option<Value>,
     /// The least severe level the caller wants to hear, or `None` if it wants no log records.
     pub logging: Option<Level>,
-    /// Set when the caller cancels, or its connection drops. A running tool watches it and stops.
+    /// Set when the caller cancels this request. A running tool watches it and stops.
     pub cancelled: Arc<AtomicBool>,
 }
 
@@ -672,11 +672,16 @@ impl Ctx<'_> {
             .ok_or_else(|| format!("`{key}` is required and must be a whole number"))
     }
 
-    /// True once the caller has cancelled, or its connection has dropped.
+    /// True once the caller has cancelled this request with `notifications/cancelled`.
     ///
     /// A long-running tool should check this between steps and return early. Nothing forces a thread to
     /// stop: the daemon only sets the flag, and the tool decides when to honour it. A cheap tool can
     /// ignore it.
+    ///
+    /// A caller that simply goes away does not set this. The daemon cannot tell a peer that has left
+    /// from one that has finished sending and is waiting for the answer, so it treats neither as a
+    /// cancellation, and the tool runs to completion writing into a channel nobody reads. A tool whose
+    /// work is expensive enough for that to matter should be cancelled explicitly.
     pub fn cancelled(&self) -> bool {
         self.wire.cancelled.load(Ordering::Relaxed)
     }
