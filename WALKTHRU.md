@@ -65,8 +65,9 @@ MCP here is newline-delimited JSON-RPC over a Unix socket. Each message is one J
 `\n`. A request carries an `id`, and its reply echoes it. A message with no `id` is a notification and
 gets no reply.
 
-The framing is the same on stdio and on the socket, so `mcpcat` has nothing to translate. That is the
-whole point of the relay: no HTTP anywhere in the Rust, and no server spawned per session.
+The framing is the same on stdio and on the socket, so `mcpcat` has nothing to translate and only moves
+bytes. Because the transport is a Unix socket, there is no HTTP anywhere in the Rust, and no server is
+spawned per session.
 
 ---
 
@@ -82,9 +83,10 @@ outlive the process.
 One subtlety in the handover: the daemon gets one socket per door and must tell them apart. The order
 systemd passes descriptors in is not safe to assume, so each unit pins its own name with
 `FileDescriptorName=` (`admin`, `main` for a bare door), and the daemon reads `LISTEN_FDNAMES`. That
-pinning is generated, not typed, because systemd otherwise names the descriptor after the unit file. The match
-must be exact both ways. A name the daemon does not declare, or a declared door nothing was passed for,
-and it refuses to start with exit 2, rather than run with a door that silently serves nothing.
+pinning is generated, not typed, because systemd otherwise names the descriptor after the unit file. The
+match must be exact both ways. If the daemon meets a name it does not declare, or a declared door nothing
+was passed for, it refuses to start with exit 2, rather than run with a door that silently serves
+nothing.
 
 **By hand (tests).** With no `LISTEN_FDS`, the daemon binds the socket paths itself in
 `$XDG_RUNTIME_DIR`. Both paths have to keep working, or `mcpcat`'s error messages would mislead. The tests
@@ -116,8 +118,8 @@ Two things keep the design honest:
 - **Doors do not nest, and none is a superset of another.** An agent that must read something and change
   it registers both doors. There is no one admin socket that serves everything.
 - **A door is not a boundary.** Everything on the machine is one user, so a door never contains anything
-  or protects the user from themselves. It shapes what an agent is offered, which is about a short, sharp
-  tool list, not defence.
+  or protects the user from themselves. It shapes what an agent is offered, which is about a short tool
+  list, not defence.
 
 The library has no idea what "admin" means. `Door` is a suffix and a few slices; nothing in `mcps/libs`
 mentions administration. That a door named `admin` is where a person configures a backend is a convention,
@@ -278,7 +280,8 @@ Why keep our own program? Because it is smaller: 0.5 MB PSS per connection, agai
 ## 8. The backends: `demo` and `hello`
 
 `mcps/demo/src/main.rs` is one minimal example of every feature the library serves. Its state is a
-notebook, a `Mutex<Vec<String>>`, because the point is the surface, not the storage. What each part shows:
+notebook, a `Mutex<Vec<String>>`, kept deliberately trivial so the storage never distracts from the
+features it shows. What each part shows:
 
 | | shows |
 |---|---|

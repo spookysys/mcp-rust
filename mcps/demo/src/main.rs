@@ -4,8 +4,8 @@
 //! Everything the daemon does is here: two doors, six tools, three resources, a template, and a prompt,
 //! plus the three things a running call can do - report progress, log to its caller, and notice it was
 //! cancelled. There is no protocol code, because a backend writes none: the same source serves both
-//! protocol builds. The state is a notebook held in memory, a `Mutex<Vec<String>>` and nothing more,
-//! because the point here is the surface, not the storage.
+//! protocol builds. The state is a notebook held in memory, a `Mutex<Vec<String>>` and nothing more, so
+//! nothing about the storage distracts from the features this file exists to show.
 
 use std::sync::Mutex;
 
