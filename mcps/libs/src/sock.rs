@@ -101,6 +101,19 @@ struct Bound {
     lock: Option<File>,
 }
 
+/// One connection's in-flight slot, returned when the request thread ends however it ends.
+///
+/// Decrementing at the foot of the thread instead would skip a panic that escaped the dispatcher, and
+/// the count would stay raised for the life of the connection. MAX_INFLIGHT of those and the connection
+/// answers only BUSY while the daemon, the socket, and every other connection look healthy.
+struct Slot(Arc<AtomicUsize>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Tells [`serve`] that an accept loop has ended, and which door has gone quiet.
 ///
 /// It reports from `Drop`, so a loop that panicked counts the same as one that returned.
@@ -464,13 +477,13 @@ fn session<T: Mcp>(conn: UnixStream, door: &'static Door) {
             continue;
         }
 
-        let inflight = Arc::clone(&inflight);
         let session = session.clone();
+        let slot = Slot(Arc::clone(&inflight));
         thread::spawn(move || {
+            let _slot = slot;
             if let Some(reply) = rpc::answer::<T>(&req, &session) {
                 let _ = session.tx.send(line(reply));
             }
-            inflight.fetch_sub(1, Ordering::Relaxed);
         });
     }
 

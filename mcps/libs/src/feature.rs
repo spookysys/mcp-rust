@@ -29,6 +29,9 @@ pub(crate) const PAGE: usize = 3;
 
 pub(crate) const METHOD_NOT_FOUND: i32 = -32601;
 pub(crate) const INVALID_PARAMS: i32 = -32602;
+/// A fault on our side of the wire, not the caller's. A backend closure that panicked is the only
+/// thing here that uses it: nothing the caller sent could have been different.
+pub(crate) const INTERNAL_ERROR: i32 = -32603;
 
 /// A JSON-RPC error being returned to the caller: a code, a message, and an optional data payload.
 /// This is a real protocol error, unlike a failing tool, which comes back as a normal result.
@@ -113,9 +116,13 @@ pub(crate) fn capabilities(door: &Door) -> Value {
 
 pub(crate) fn tools_list(door: &Door, params: &Value) -> Result<Value, Fault> {
     let (page, next) = paginate(door.tools, params)?;
-    let tools: Vec<Value> = page
-        .iter()
-        .map(|t| {
+    let mut tools = Vec::with_capacity(page.len());
+    for t in page {
+        // `schema` and `output` are the backend's own closures, so they can panic like any other
+        // backend code, and every other backend call in this file is already caught. Uncaught, a panic
+        // here unwinds the request thread, which then sends no reply at all: the caller waits until its
+        // own timeout for a list that is never coming.
+        let entry = panic::catch_unwind(AssertUnwindSafe(|| {
             let mut entry = titled(
                 json!({
                     "name": t.name,
@@ -135,8 +142,23 @@ pub(crate) fn tools_list(door: &Door, params: &Value) -> Result<Value, Fault> {
                 entry["outputSchema"] = output();
             }
             entry
-        })
-        .collect();
+        }));
+        match entry {
+            Ok(entry) => tools.push(entry),
+            // Fault the whole list rather than leave the tool out of it. A list missing one tool looks
+            // like a backend that does not have it, so the model would plan around an absence we
+            // invented, and the broken schema would never be reported to anyone.
+            Err(_) => {
+                return Err(Fault::new(
+                    INTERNAL_ERROR,
+                    format!(
+                        "the schema for `{}` panicked; see the journal for the backtrace",
+                        t.name
+                    ),
+                ));
+            }
+        }
+    }
     Ok(listing(json!({ "tools": tools }), next))
 }
 
@@ -540,6 +562,33 @@ pub(crate) fn wanted_level(named: Option<&str>) -> Result<Option<Level>, Fault> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Tool;
+
+    /// A backend's schema closure is backend code, so it may panic. `tools/list` must answer with a
+    /// fault naming the tool, rather than unwind into the request thread, which would send no reply at
+    /// all and leave the caller waiting for a list that never comes.
+    #[test]
+    fn a_panicking_schema_faults_the_listing_instead_of_the_thread() {
+        fn boom() -> Value {
+            panic!("this schema is broken")
+        }
+        fn never(_: &Ctx) -> Result<Out, String> {
+            unreachable!("the test never calls the tool")
+        }
+
+        const BROKEN: &[Tool] = &[Tool::new("broken", "has a bad schema", boom, never)];
+        const DOOR: Door = Door::new(None, BROKEN);
+
+        // The panic message still reaches stderr. Silence it, or the test output reads like a failure.
+        let previous = panic::take_hook();
+        panic::set_hook(Box::new(|_| {}));
+        let answered = tools_list(&DOOR, &json!({}));
+        panic::set_hook(previous);
+
+        let fault = answered.expect_err("a panicking schema must fault");
+        assert_eq!(fault.code, INTERNAL_ERROR);
+        assert!(fault.message.contains("broken"), "{}", fault.message);
+    }
 
     /// A template variable stands for one run of characters and never crosses a `/`, so one shape
     /// cannot capture another one's namespace.
