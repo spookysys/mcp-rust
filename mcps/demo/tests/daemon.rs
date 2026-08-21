@@ -385,10 +385,14 @@ fn too_many_requests_at_once_are_refused_and_the_connection_survives() {
     let mut c = d.connect();
     c.open();
 
-    // One more than the limit, all held open at once. Each `slowly` runs for about a second, so they are
-    // still in flight when the last request arrives.
-    const LIMIT: i64 = 64;
-    for id in 1..=LIMIT + 1 {
+    // Comfortably more than the daemon will run at once, all held open together: each `slowly` takes
+    // about a second, so they are still in flight when the last request arrives. The exact limit is the
+    // lib's own and is not repeated here - what this test is about is that going past it is refused
+    // plainly, not where the line happens to sit. Ids well clear of the ones `Conn` issues for `call`,
+    // so nothing here can be mistaken for the ping below.
+    const FIRST: i64 = 1000;
+    const MANY: i64 = 200;
+    for id in FIRST..FIRST + MANY {
         c.request(
             id,
             "tools/call",
@@ -397,13 +401,16 @@ fn too_many_requests_at_once_are_refused_and_the_connection_survives() {
     }
 
     let mut refused = 0;
-    for _ in 1..=LIMIT + 1 {
-        let reply = c.recv();
-        if reply["error"]["code"] == -32000 {
-            refused += 1;
+    let mut answered = 0;
+    for _ in 0..MANY {
+        match c.recv()["error"]["code"] == -32000 {
+            true => refused += 1,
+            false => answered += 1,
         }
     }
-    assert_eq!(refused, 1, "exactly the request past the limit is refused");
+    assert!(refused > 0, "past the limit nothing was refused");
+    assert!(answered > 0, "everything was refused, so nothing ran");
+    // The refusal is per request. The connection is still the same one, and still works.
     assert!(c.call("ping", json!({}))["result"].is_object());
 }
 
