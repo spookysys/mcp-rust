@@ -21,7 +21,7 @@ static STARTED: LazyLock<Instant> = LazyLock::new(Instant::now);
 static GREETING: LazyLock<Mutex<String>> = LazyLock::new(|| Mutex::new("Hello".to_owned()));
 
 fn greeting() -> std::sync::MutexGuard<'static, String> {
-    GREETING.lock().expect("the greeting lock is poisoned")
+    mcp::state(&GREETING, "the greeting")
 }
 
 // ---- tools ----------------------------------------------------------------------------------------

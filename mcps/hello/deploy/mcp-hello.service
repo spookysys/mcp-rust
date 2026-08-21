@@ -7,6 +7,10 @@ Documentation=https://github.com/spookysys/mcp-rust
 [Service]
 ExecStart=%h/.local/libexec/mcp/hellod
 # No EnvironmentFile: this backend reads no configuration. `mcps/demo/deploy/` shows that pattern.
+# A panic writes its message and location to stderr, which is the journal. Without this it stops there
+# and says "run with RUST_BACKTRACE=1", so the line a failed tool sends its caller - "see the journal
+# for the backtrace" - would point at a backtrace nobody enabled. It costs nothing until a panic.
+Environment=RUST_BACKTRACE=1
 # Exit 2 means the daemon is misconfigured, not that it crashed. A restart cannot fix a missing door,
 # so a restart on exit 2 is prevented; it would only loop.
 RestartPreventExitStatus=2

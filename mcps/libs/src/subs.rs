@@ -9,7 +9,6 @@
 //! `subscriptions/listen` that opened it. The older `resources/subscribe` has no id, and its URIs
 //! collect on the one subscription whose id is `None`.
 
-use std::process;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -56,27 +55,15 @@ struct Conn {
 /// dependency, and a per-user daemon never holds more than a handful of connections.
 static CONNS: Mutex<Vec<Conn>> = Mutex::new(Vec::new());
 
-/// Take the registry lock. A poisoned lock aborts the process.
+/// Take the registry lock. A poisoned lock stops the daemon, the same as any other.
 ///
-/// A poisoned lock means a thread panicked while holding this registry, so what is behind it may be
-/// half-written. Rust signals that once, and there is no way to earn the state back, so the daemon
-/// stops rather than run on data it has just been told not to trust. Being strict is cheap here:
-/// systemd owns the sockets, they outlive the process, the service restarts, and every client
-/// reconnects.
-///
-/// This is the opposite of a panicking tool, which is caught and comes back as a failed call. That
-/// panic is one caller's mistake on a thread that touched no shared state. A panic that may have left
-/// this registry inconsistent is not something the daemon can step over.
+/// The registry is the strongest case for that policy: it holds the live channels to the writer
+/// threads and the subscriptions sitting on them, and none of that can be rebuilt by guessing. See
+/// [`crate::state`], which is the same answer for a backend's own state.
 fn conns() -> std::sync::MutexGuard<'static, Vec<Conn>> {
-    CONNS.lock().unwrap_or_else(|_| {
-        eprintln!(
-            "mcp: a thread panicked while holding the connection registry, so its contents can no \
-             longer be trusted. Stopping; systemd owns the sockets and will start a fresh daemon."
-        );
-        // abort, not exit: this is the one failure worth a core dump, and no cleanup should run on
-        // state the language has just called untrustworthy.
-        process::abort()
-    })
+    CONNS
+        .lock()
+        .unwrap_or_else(|_| crate::poisoned("the connection registry"))
 }
 
 /// A fresh id for the next connection. Monotonic, so two connections never collide in the registry.

@@ -66,14 +66,21 @@ Cockpit page ----------------------------> the same socket, directly (no mcpcat)
   full socket access cannot read one back. Store them in the keyring (`secret-tool`). **Never in the
   tree**, not even in `private/`: no passwords, phone numbers, or API hashes in committed files.
 - **`panic = "abort"` is never set, and every call is caught.** One bad request must not kill the daemon.
-  A panic in a tool is that caller's logic error, on a thread that touched no shared state, so it comes
-  back as a failed call. Long-lived work - a network connection, a sync loop - runs in a **supervised
-  thread that can die and restart on its own**, so a failure there never reaches the accept loop.
-- **A poisoned lock stops the daemon.** This is the opposite case, and the line is drawn where the
-  evidence is. A poisoned lock means a thread panicked while holding shared state, so what is behind it may
-  be half-written, and Rust signals that once. Carrying on with data the language has just told us not to
-  trust is how a small fault becomes a strange one an hour later. Being strict is cheap: systemd owns the
-  sockets, they outlive the process, and every client reconnects.
+  A panic in a tool is that caller's logic error, so it comes back as a failed call. Most tool bugs are
+  that kind - a bad index, an `unwrap` on a parse - and they touch nothing another caller can see.
+- **A poisoned lock stops the daemon, wherever that lock is.** A poison flag means a panic left state
+  half-written, and Rust says so once. There is no earning that trust back, and serving from it anyway is
+  how a small fault becomes a strange one an hour later. So a backend calls `mcp::state`, never
+  `lock().unwrap()` of its own, and it aborts exactly as the connection registry does. Stopping is loud,
+  and loud is what we want: every session here is the same person, so a bug found early is worth more
+  than a daemon that keeps answering from data it has been told to distrust.
+- **A crash loop is allowed to end.** systemd restarts the daemon, but five failures in ten seconds trip
+  its start limit, and the unit then stays down until `systemctl --user reset-failed`. For a fault that
+  repeats, that is the right end: a restart cannot fix a bug, and looping would bury it. It is the same
+  reasoning as the `RestartPreventExitStatus=2` beside it in the unit.
+- **Every `.service` sets `RUST_BACKTRACE=1`.** A failed tool tells its caller to read the journal for the
+  backtrace. Without this the journal answers "run with `RUST_BACKTRACE=1`" instead, so the one diagnostic
+  the message names is the one thing missing. It costs nothing until something panics.
 - **Offline reads are never gated on the network.** With a local store, only sending and fetching new
   data can fail when the far end is down. Never `await` the network on a read path, even to enrich it:
   refresh behind the response. Test with the far end **hung**, not merely stopped.

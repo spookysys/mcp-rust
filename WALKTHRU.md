@@ -191,7 +191,8 @@ two doors is two tools, each on the door it belongs to.
 error, so the model can read what went wrong and try something else. A panicking tool is treated the same
 way: the call runs inside `catch_unwind`, so a panic becomes a failed call, not a dead connection. This is
 why `panic = "abort"` is deliberately not set: with a per-user daemon shared by every session and the
-page, one bad request must not take the whole process down.
+page, one bad request must not take the whole process down. The exception is a panic that poisons a lock,
+which is the next rule down.
 
 **A door is its tool list, so there is no filtering step.** `tools/list` is the door's own tools;
 `tools/call` searches the door's own tools. A call to a tool on some other door is answered exactly like a
@@ -217,9 +218,13 @@ subscriptions it opened and the requests it has in flight. `changed(uri)` sends
 `notifications/resources/updated` to exactly the subscriptions that asked for that URI. With no
 subscribers, the daemon does no work, so no timer runs for a page nobody has open.
 
-A poisoned lock on this registry aborts the daemon. A poison means a thread panicked while holding shared
-state, so what is behind it may be half-written, and the daemon stops rather than run on it. That is the
-opposite of a panicking tool, which is caught and confined: the line is drawn where the evidence is.
+A poisoned lock aborts the daemon, here and in a backend alike. A poison means a panic left state
+half-written, and the daemon stops rather than serve from it. A backend gets the same answer from
+`mcp::state`, so there is one policy and not one per lock. Stopping is the loud outcome, which is the one
+we want: a bug found is a bug fixed, and a daemon still answering from data it distrusts hides it.
+
+A tool that panics touching nothing shared is still caught and confined, and costs one call. That is most
+tool bugs.
 
 ### 6a. Two protocols, one built
 

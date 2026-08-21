@@ -43,9 +43,10 @@ mod sock;
 mod subs;
 pub mod testing;
 
-use std::sync::Arc;
+use std::process;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 pub use serde_json;
 pub use serde_json::{Value, json};
@@ -693,6 +694,52 @@ impl Ctx<'_> {
     }
 }
 
+// ---- a backend's own state ------------------------------------------------------------------------
+
+/// Take a lock on a backend's state, and stop the daemon if a panic has poisoned it.
+///
+/// Use it wherever a backend reaches its own `static`, in place of `lock().unwrap()`:
+///
+/// ```ignore
+/// static NOTES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+///
+/// fn notes() -> MutexGuard<'static, Vec<String>> {
+///     mcp::state(&NOTES, "the notebook")
+/// }
+/// ```
+///
+/// A poisoned lock means a tool panicked while holding this state, so what is behind it may be
+/// half-written. Rust says so once and there is no way to earn the trust back, so the daemon stops
+/// rather than serve from it. That is the same answer the connection registry gives, and for the same
+/// reason; there is one policy here, not one per lock.
+///
+/// It is the opposite of a tool that panics touching nothing shared. That is one caller's logic error,
+/// it is caught, and it comes back as a failed call. Most tool bugs are that kind.
+///
+/// `name` is what the journal will call this lock, so write it as a person would say it: "the notebook",
+/// not "NOTES".
+///
+/// The abort happens at the next lock rather than at the panic, because only a backend knows its own
+/// locks. So the caller whose tool panicked gets an ordinary failed call, and the caller after it brings
+/// the daemon down. One call late, still loud.
+pub fn state<T>(lock: &'static Mutex<T>, name: &str) -> MutexGuard<'static, T> {
+    lock.lock().unwrap_or_else(|_| poisoned(name))
+}
+
+/// What a poisoned lock does, wherever it is found. It never returns.
+pub(crate) fn poisoned(name: &str) -> ! {
+    eprintln!(
+        "mcp: a thread panicked while holding {name}, so its contents can no longer be trusted. \
+         Stopping. The sockets belong to systemd, so they outlive this process and every client \
+         reconnects. If this repeats five times in ten seconds systemd stops trying, which is what we \
+         want: a restart cannot fix a bug, and a loop would only hide it. Set RUST_BACKTRACE=1 in the \
+         unit to get the panic's backtrace in the journal."
+    );
+    // abort, not exit: this is the one failure worth a core dump, and no cleanup should run on state the
+    // language has just called untrustworthy.
+    process::abort()
+}
+
 /// Serve `T` on its doors until the process ends. The return type is `!` because it never returns.
 ///
 /// If startup fails - a door with no unit, a socket another daemon already holds - it prints the reason
@@ -700,4 +747,68 @@ impl Ctx<'_> {
 /// down.
 pub fn run<T: Mcp>() -> ! {
     sock::serve::<T>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Command;
+
+    /// What the kernel reports for a process that called `abort`.
+    const SIGABRT: i32 = 6;
+
+    static GUARDED: Mutex<u8> = Mutex::new(0);
+
+    /// The ordinary path: nothing has panicked, so the guard comes back and the value is reachable.
+    #[test]
+    fn an_untouched_lock_hands_over_its_guard() {
+        static FINE: Mutex<u8> = Mutex::new(7);
+        assert_eq!(*state(&FINE, "the test lock"), 7);
+    }
+
+    /// A poisoned lock stops the daemon, which is the requirement this whole policy rests on.
+    ///
+    /// The abort would take the test runner with it, so the assertion runs in a child. The child
+    /// poisons the lock the way a panicking tool does, asks for it again, and must die on the way out.
+    /// The parent checks how it died: returning a guard, or exiting some tidier way, both fail the test.
+    #[test]
+    fn a_poisoned_lock_stops_the_daemon() {
+        if std::env::var_os("MCP_POISONED_CHILD").is_some() {
+            // A tool panicking while it holds backend state, caught by the lib exactly as `tools_call`
+            // catches it. The failed call goes back to its caller and the daemon is still up.
+            let _ = std::panic::catch_unwind(|| {
+                let _held = state(&GUARDED, "the test lock");
+                panic!("a bug inside a tool, while the lock is held");
+            });
+            // The next caller is the one that finds the poison. This must not return.
+            let _found = state(&GUARDED, "the test lock");
+            unreachable!("`state` returned a guard for a poisoned lock");
+        }
+
+        let child = Command::new(std::env::current_exe().expect("the path to this test binary"))
+            // `--nocapture` because the abort never flushes libtest's capture buffer, so without it
+            // the message we are checking for dies with the child.
+            .args([
+                "--exact",
+                "tests::a_poisoned_lock_stops_the_daemon",
+                "--nocapture",
+            ])
+            .env("MCP_POISONED_CHILD", "1")
+            .output()
+            .expect("re-running this test binary");
+
+        assert_eq!(
+            child.status.signal(),
+            Some(SIGABRT),
+            "expected the child to abort, but it ended as {:?}",
+            child.status
+        );
+        // The journal is where a person looks afterwards, so the name has to be in it.
+        let said = String::from_utf8_lossy(&child.stderr);
+        assert!(
+            said.contains("the test lock"),
+            "the abort message must name the lock, but said: {said}"
+        );
+    }
 }

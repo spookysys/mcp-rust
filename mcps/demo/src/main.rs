@@ -22,10 +22,7 @@ static NOTES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 const NOTES_URI: &str = "mcp://notes";
 
 fn notes() -> std::sync::MutexGuard<'static, Vec<String>> {
-    // If a tool panicked while holding this lock, the notebook may be half-written, so `expect` panics
-    // rather than pressing on. That panic is caught per call by the lib, so it fails this one call, not
-    // the daemon. (The lib's own registry lock is stricter and aborts; see `subs.rs` for why.)
-    NOTES.lock().expect("the notebook lock is poisoned")
+    mcp::state(&NOTES, "the notebook")
 }
 
 // ---- tools ----------------------------------------------------------------------------------------
