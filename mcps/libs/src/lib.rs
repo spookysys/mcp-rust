@@ -690,6 +690,14 @@ impl Ctx<'_> {
     }
 
     fn notify(&self, method: &str, params: Value) {
+        // Once a request is cancelled the daemon says nothing more under it, and that includes a progress
+        // report and a parting log record. The check belongs here, not in each tool: `progress` and `log`
+        // are the only ways a running call reaches its caller, and both arrive on this line. A tool that
+        // keeps working after a cancel - it may not check `cancelled` between every step - therefore
+        // cannot speak by accident.
+        if self.wire.cancelled.load(Ordering::Relaxed) {
+            return;
+        }
         let _ = self.wire.tx.send(subs::notification(method, params));
     }
 }
