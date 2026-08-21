@@ -1,0 +1,383 @@
+//! Calendars and tasks on a CalDAV server.
+//!
+//! Nothing is kept here. Every read is a request to the server, and every write goes straight to it, so
+//! what a tool reports is what is on the server at that moment and an appointment added on a phone a
+//! second ago needs no sync to appear. The cost is that every calendar tool needs the network and none
+//! of them answers while the server is unreachable. That is the trade we chose: a calendar is small,
+//! it is edited from several devices, and a stale copy of one is worse than no copy.
+//!
+//! Two doors. The bare `mcp-caldav.sock` serves the calendar: reading, adding, changing, and removing
+//! events and tasks. `mcp-caldav-admin.sock` serves the account: which server, which user, the
+//! password, and a connection test. That is the door the Cockpit page opens. An agent given the bare
+//! door cannot change which server this daemon talks to, and cannot read the password back, because
+//! nothing anywhere returns it.
+//!
+//! ```text
+//! agent  --> mcpcat caldav       --> mcp-caldav.sock       --> the calendar
+//! person --> the Cockpit page    --> mcp-caldav-admin.sock --> the account
+//! ```
+
+mod config;
+mod dav;
+mod ical;
+mod tools;
+mod xml;
+
+use mcp::{Door, Hints, Mcp, Tool, Value, json};
+
+/// The `calendar` argument every calendar tool takes: which collection to work in.
+fn calendar_arg() -> Value {
+    json!({
+        "type": "string",
+        "description": "The calendar's URL, exactly as `list_calendars` returned it.",
+    })
+}
+
+/// The `uid` argument the tools that address one object take.
+fn uid_arg(what: &str) -> Value {
+    json!({
+        "type": "string",
+        "description": format!("The {what}'s `uid`, from the tool that listed it."),
+    })
+}
+
+/// The recurrence an event may repeat on, as parts rather than as an `RRULE` string. A caller that has
+/// to write `FREQ=WEEKLY;BYDAY=FR` gets it wrong; a caller filling in fields does not.
+fn repeats_arg() -> Value {
+    json!({
+        "type": "object",
+        "description": "How the event repeats. Leave it out for an event that happens once.",
+        "properties": {
+            "freq": {
+                "type": "string",
+                "enum": ["DAILY", "WEEKLY", "MONTHLY", "YEARLY"],
+                "description": "How often. Required when `repeats` is given.",
+            },
+            "interval": { "type": "integer", "description": "Every N of those. 2 with WEEKLY is every other week." },
+            "count": { "type": "integer", "description": "Stop after this many. Cannot be used with `until`." },
+            "until": { "type": "string", "description": "Stop after this date. Cannot be used with `count`." },
+            "byday": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Which days: MO TU WE TH FR SA SU. `2FR` is the second Friday of the month.",
+            },
+            "bymonthday": { "type": "array", "items": { "type": "integer" }, "description": "Which days of the month, 1 to 31." },
+            "bymonth": { "type": "array", "items": { "type": "integer" }, "description": "Which months, 1 to 12." },
+        },
+        "required": ["freq"],
+    })
+}
+
+const CALENDAR_TOOLS: &[Tool] = &[
+    Tool::new(
+        "list_calendars",
+        "Every calendar in the account, with the URL each other tool needs. Start here: no other \
+         calendar tool can be called without a calendar URL from this one.",
+        || json!({ "type": "object", "additionalProperties": false }),
+        tools::list_calendars,
+    )
+    .titled("List the calendars")
+    .returning(tools::list_calendars_out)
+    .doing(Hints::READS.networked()),
+    Tool::new(
+        "list_events",
+        "The appointments between two moments, oldest first. The server does the filtering, so a wide \
+         window costs the same here as a narrow one costs on the server. Times come back as the local \
+         wall clock with its offset.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "calendar": calendar_arg(),
+                    "from": { "type": "string", "description": "Start of the window, such as 2026-08-21T00:00 for local midnight, or with a Z for UTC." },
+                    "to": { "type": "string", "description": "End of the window, written the same way." },
+                },
+                "required": ["calendar", "from", "to"],
+            })
+        },
+        tools::list_events,
+    )
+    .titled("List appointments")
+    .doing(Hints::READS.networked()),
+    Tool::new(
+        "create_event",
+        "Add an appointment, and return the `uid` that addresses it afterwards. For an all-day event \
+         set `whole_day` and give `end` as the day after the last one, which is how iCalendar counts.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "calendar": calendar_arg(),
+                    "summary": { "type": "string", "description": "What it is called." },
+                    "start": { "type": "string", "description": "When it starts. A time with no zone is read as local; add a Z or an offset to say otherwise." },
+                    "end": { "type": "string", "description": "When it ends. With `whole_day`, the day AFTER the last one: iCalendar counts the end as exclusive." },
+                    "whole_day": { "type": "boolean", "description": "An all-day event, with no time of day. Then `end` is the day after the last one, so a one-day event on the 21st ends on the 22nd. Default false." },
+                    "description": { "type": "string" },
+                    "location": { "type": "string" },
+                    "repeats": repeats_arg(),
+                },
+                "required": ["calendar", "summary", "start", "end"],
+            })
+        },
+        tools::create_event,
+    )
+    .titled("Add an appointment")
+    .doing(Hints::WRITES.networked()),
+    Tool::new(
+        "update_event",
+        "Change an appointment. Only the fields given are changed and the rest are left as they are. \
+         Passing empty text for `description` or `location` clears it. Refused if somebody else \
+         changed the event since it was read.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "calendar": calendar_arg(),
+                    "uid": uid_arg("event"),
+                    "summary": { "type": "string" },
+                    "start": { "type": "string", "description": "A time with no zone is read as local." },
+                    "end": { "type": "string", "description": "With `whole_day`, the day AFTER the last one: iCalendar counts the end as exclusive." },
+                    "whole_day": { "type": "boolean", "description": "Then `end` is the day after the last one, so a one-day event on the 21st ends on the 22nd." },
+                    "description": { "type": "string", "description": "Empty text clears it." },
+                    "location": { "type": "string", "description": "Empty text clears it." },
+                    "repeats": repeats_arg(),
+                },
+                "required": ["calendar", "uid"],
+            })
+        },
+        tools::update_event,
+    )
+    .titled("Change an appointment")
+    .doing(Hints::WRITES.networked()),
+    Tool::new(
+        "delete_event",
+        "Remove an appointment. It does not go to a bin; the server has it or it does not.",
+        || {
+            json!({
+                "type": "object",
+                "properties": { "calendar": calendar_arg(), "uid": uid_arg("event") },
+                "required": ["calendar", "uid"],
+            })
+        },
+        tools::delete_event,
+    )
+    .titled("Remove an appointment")
+    .doing(Hints::DESTROYS.networked()),
+    Tool::new(
+        "list_todos",
+        "The tasks in a calendar. By default the open ones, in the order a task list shows them: what \
+         somebody dragged into place first, then what is due soonest.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "calendar": calendar_arg(),
+                    "status": {
+                        "type": "string",
+                        "enum": ["OPEN", "ALL", "NEEDS-ACTION", "IN-PROCESS", "COMPLETED", "CANCELLED"],
+                        "description": "OPEN, the default, is NEEDS-ACTION and IN-PROCESS together.",
+                    },
+                    "due_after": { "type": "string", "description": "Only tasks due at or after this, ISO 8601. Undated tasks are left out when either bound is given." },
+                    "due_before": { "type": "string", "description": "Only tasks due at or before this, ISO 8601." },
+                    "limit": { "type": "integer", "description": "How many to return. Default 50, most 500." },
+                    "offset": { "type": "integer", "description": "How many to skip, for reading a long list in pages." },
+                },
+                "required": ["calendar"],
+            })
+        },
+        tools::list_todos,
+    )
+    .titled("List tasks")
+    .doing(Hints::READS.networked()),
+    Tool::new(
+        "create_todo",
+        "Add a task. Only `summary` is needed: a task may have no dates at all. `due` is the deadline \
+         and `start` is when work on it should begin.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "calendar": calendar_arg(),
+                    "summary": { "type": "string", "description": "What the task is." },
+                    "due": { "type": "string", "description": "The deadline, ISO 8601." },
+                    "start": { "type": "string", "description": "When to begin, ISO 8601." },
+                    "description": { "type": "string" },
+                    "location": { "type": "string" },
+                    "status": {
+                        "type": "string",
+                        "enum": ["NEEDS-ACTION", "IN-PROCESS", "COMPLETED", "CANCELLED"],
+                        "description": "Default NEEDS-ACTION.",
+                    },
+                },
+                "required": ["calendar", "summary"],
+            })
+        },
+        tools::create_todo,
+    )
+    .titled("Add a task")
+    .doing(Hints::WRITES.networked()),
+    Tool::new(
+        "update_todo",
+        "Change a task. Only the fields given are changed. To mark one done, `complete_todo` is \
+         shorter and records the completion time for you.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "calendar": calendar_arg(),
+                    "uid": uid_arg("task"),
+                    "summary": { "type": "string" },
+                    "due": { "type": "string", "description": "ISO 8601." },
+                    "start": { "type": "string", "description": "ISO 8601." },
+                    "description": { "type": "string", "description": "Empty text clears it." },
+                    "location": { "type": "string", "description": "Empty text clears it." },
+                    "status": {
+                        "type": "string",
+                        "enum": ["NEEDS-ACTION", "IN-PROCESS", "COMPLETED", "CANCELLED"],
+                    },
+                },
+                "required": ["calendar", "uid"],
+            })
+        },
+        tools::update_todo,
+    )
+    .titled("Change a task")
+    .doing(Hints::WRITES.networked()),
+    Tool::new(
+        "complete_todo",
+        "Mark a task done, and record the moment. This is what to call when somebody says a task is \
+         finished.",
+        || {
+            json!({
+                "type": "object",
+                "properties": { "calendar": calendar_arg(), "uid": uid_arg("task") },
+                "required": ["calendar", "uid"],
+            })
+        },
+        tools::complete_todo,
+    )
+    .titled("Finish a task")
+    .doing(Hints::WRITES.networked()),
+    Tool::new(
+        "delete_todo",
+        "Remove a task. To keep it but stop it showing as open, set its status to CANCELLED instead.",
+        || {
+            json!({
+                "type": "object",
+                "properties": { "calendar": calendar_arg(), "uid": uid_arg("task") },
+                "required": ["calendar", "uid"],
+            })
+        },
+        tools::delete_todo,
+    )
+    .titled("Remove a task")
+    .doing(Hints::DESTROYS.networked()),
+];
+
+const ADMIN_TOOLS: &[Tool] = &[
+    Tool::new(
+        "set_server",
+        "Set which CalDAV server this daemon talks to and who it signs in as. The password is set \
+         separately, with `set_password`.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "url": {
+                        "type": "string",
+                        "description": "The CalDAV address, such as https://dav.example.org. The path is found from there, so the bare server address is usually right.",
+                    },
+                    "user": { "type": "string", "description": "The name the server knows you by, often your mail address." },
+                },
+                "required": ["url", "user"],
+            })
+        },
+        tools::set_server,
+    )
+    .titled("Set the server")
+    .doing(Hints::WRITES),
+    Tool::new(
+        "set_password",
+        "Put the account's password in the login keyring. Nothing ever reads it back out: no tool \
+         returns it, and the status card says only whether one is stored.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "password": {
+                        "type": "string",
+                        "format": "password",
+                        "description": "The CalDAV password. Many providers want an app password here rather than the one you log in with.",
+                    },
+                },
+                "required": ["password"],
+            })
+        },
+        tools::set_password,
+    )
+    .titled("Set the password")
+    .doing(Hints::WRITES.networked()),
+    Tool::new(
+        "test_connection",
+        "Connect to the server and list what is there. This is the one call that proves the address, \
+         the user name, and the password all work together.",
+        || json!({ "type": "object", "additionalProperties": false }),
+        tools::test_connection,
+    )
+    .titled("Test the connection")
+    .doing(Hints::READS.networked()),
+    Tool::new(
+        "forget",
+        "Remove the account and delete its password from the keyring. The calendars on the server are \
+         untouched; this daemon simply stops knowing about them.",
+        || json!({ "type": "object", "additionalProperties": false }),
+        tools::forget,
+    )
+    .titled("Forget the account")
+    .doing(Hints::DESTROYS),
+];
+
+// `described` is the line systemd shows; `instructing` is what the model is told on connecting. They
+// are different audiences, and each door says its own, because a client that arrived at the admin door
+// should not be told to start by listing calendars it cannot reach from there.
+const DOORS: &[Door] = &[
+    Door::new(None, CALENDAR_TOOLS)
+        .described("caldav MCP - calendars and tasks, for an agent")
+        .instructing(
+            "Calendars and tasks on a CalDAV server, read live rather than from a local copy. Call \
+             `list_calendars` first: every other tool needs a calendar URL from it, and it also \
+             reports this machine's clock and zone. Times come back as the local wall clock with its \
+             offset, such as 2026-08-21T16:30:00+02:00. Write one the same way, or with a Z, or with \
+             no zone at all, which is read as local. An all-day event ends on the day after the last \
+             one, which is how iCalendar counts.",
+        ),
+    Door::new(Some("admin"), ADMIN_TOOLS)
+        .described("caldav MCP - the admin door, where a person sets the server and the password")
+        .instructing(
+            "The CalDAV account this daemon signs in with: which server, which user, and the \
+             password. Set the server with `set_server`, then the password with `set_password`, then \
+             call `test_connection`, which is the one call that proves all three work together. No \
+             tool here returns the password, and nothing anywhere reads one back out.",
+        ),
+];
+
+struct CalDav;
+
+impl Mcp for CalDav {
+    const NAME: &'static str = "caldav";
+    const VERSION: &'static str = env!("CARGO_PKG_VERSION");
+
+    fn doors() -> &'static [Door] {
+        DOORS
+    }
+
+    /// Settings only, and never a request to the server. A page reads this on every load and subscribes
+    /// to it, so a status that connected would make an unreachable server into a page that hangs.
+    fn status() -> Value {
+        config::status()
+    }
+}
+
+fn main() -> ! {
+    mcp::run::<CalDav>()
+}

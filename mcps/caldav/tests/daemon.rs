@@ -1,0 +1,333 @@
+//! Integration tests for the calendar backend, each driving the real binary over a real socket.
+//!
+//! No test here reaches a CalDAV server. What is tested is everything up to the moment a request would
+//! be sent: which tools each door offers, what the status card says, and that a tool called before the
+//! account is set up says so in a sentence a person can act on rather than hanging or panicking. The
+//! protocol work either side of that is tested in the unit tests, against captured server answers.
+//!
+//! The daemon keeps its settings under `$XDG_STATE_HOME`, so this binary points that at a directory of
+//! its own before it starts anything. Otherwise a test run would rewrite the developer's real calendar
+//! account, which is the sort of thing you only notice afterwards.
+
+use std::sync::{Mutex, MutexGuard, Once};
+
+use mcp::json;
+use mcp::testing::{Conn, Daemon};
+
+/// A daemon, and the lock that makes this test the only one running.
+///
+/// Every daemon here reads and writes the same account file, because the settings live under
+/// `$XDG_STATE_HOME` and that is one directory per process, not one per test. Two tests running at
+/// once would then see each other's account. Holding one lock for the whole of each test makes them
+/// run one at a time, and the test that sets an account up forgets it again at the end, so the order
+/// does not matter either.
+///
+/// The same lock is what makes setting `XDG_STATE_HOME` safe. A child inherits this process's
+/// environment, so the variable has to be set here rather than passed in; `Command::spawn` reads that
+/// environment, so no spawn may run while it is being written.
+struct Alone {
+    daemon: Daemon,
+    _held: MutexGuard<'static, ()>,
+}
+
+impl std::ops::Deref for Alone {
+    type Target = Daemon;
+
+    fn deref(&self) -> &Daemon {
+        &self.daemon
+    }
+}
+
+fn daemon() -> Alone {
+    static PREPARED: Once = Once::new();
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+    let held = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    PREPARED.call_once(|| {
+        let state = std::env::temp_dir().join(format!("mcp-caldav-tests-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        // SAFETY: the lock above means no other thread of this binary is running a test, so none is
+        // spawning a process or reading the environment. `Once` means this runs exactly once.
+        unsafe { std::env::set_var("XDG_STATE_HOME", &state) };
+    });
+    Alone {
+        daemon: Daemon::start(env!("CARGO_BIN_EXE_caldavd"), "caldav"),
+        _held: held,
+    }
+}
+
+/// The names of the tools a door offers.
+fn tool_names(conn: &mut Conn) -> Vec<String> {
+    let mut names: Vec<String> = conn
+        .list_all("tools/list", "tools")
+        .iter()
+        .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+        .collect();
+    names.sort();
+    names
+}
+
+/// `cargo xtask install` writes every unit from this list, so it is the one place a door is named.
+#[test]
+fn the_daemon_reports_the_doors_it_declares_and_serves_none() {
+    let dir = std::env::temp_dir().join(format!("mcp-caldav-doors-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a temp runtime dir");
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_caldavd"))
+        .env("XDG_RUNTIME_DIR", &dir)
+        .env_remove("LISTEN_FDS")
+        .env_remove("LISTEN_PID")
+        .arg("--doors")
+        .output()
+        .expect("the daemon runs");
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        !dir.join("mcp-caldav.sock").exists(),
+        "--doors bound a socket instead of only reporting"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let said = String::from_utf8_lossy(&out.stdout);
+    let doors: Vec<Vec<&str>> = said
+        .lines()
+        .map(|line| line.split('\t').collect())
+        .collect();
+    assert_eq!(doors.len(), 2, "caldav declares two doors: {said}");
+    assert_eq!(doors[0][0..2], ["main", "mcp-caldav"], "{said}");
+    assert_eq!(doors[1][0..2], ["admin", "mcp-caldav-admin"], "{said}");
+}
+
+/// Each door is its own MCP. A door that offered both sets would make the split pointless, and one
+/// that offered the wrong set would be worse than no split at all.
+#[test]
+fn the_calendar_door_cannot_reconfigure_the_account_and_the_admin_door_cannot_read_the_calendar() {
+    let daemon = daemon();
+
+    let mut calendar = daemon.connect();
+    calendar.open();
+    let calendar_tools = tool_names(&mut calendar);
+    assert_eq!(
+        calendar_tools,
+        [
+            "complete_todo",
+            "create_event",
+            "create_todo",
+            "delete_event",
+            "delete_todo",
+            "list_calendars",
+            "list_events",
+            "list_todos",
+            "update_event",
+            "update_todo",
+        ]
+    );
+
+    let mut admin = daemon.door("admin");
+    admin.open();
+    let admin_tools = tool_names(&mut admin);
+    assert_eq!(
+        admin_tools,
+        ["forget", "set_password", "set_server", "test_connection"]
+    );
+
+    // Nothing is on both, which is what "doors do not nest" means in practice.
+    assert!(
+        !calendar_tools.iter().any(|name| admin_tools.contains(name)),
+        "a tool is on both doors"
+    );
+}
+
+/// The status card is read on every page load and subscribed to. It must answer from the settings
+/// alone: a status that connected would turn an unreachable server into a page that hangs.
+#[test]
+fn the_status_card_answers_without_a_server() {
+    let daemon = daemon();
+    let mut admin = daemon.door("admin");
+    admin.open();
+
+    let status = admin.resource(mcp::STATUS);
+    assert_eq!(status["name"], "caldav");
+    // `configured` and `password` are always there, so the page reads one field rather than testing
+    // for absence. The server and the user are left out until there are some, because a field with no
+    // value is left out everywhere on this wire.
+    assert_eq!(status["configured"], false, "{status}");
+    assert_eq!(status["password"], false, "{status}");
+    assert!(status.get("server").is_none(), "{status}");
+}
+
+/// A calendar tool called before anybody has set the account up. The answer has to say what to do,
+/// because this is the first thing a new install does.
+#[test]
+fn a_calendar_tool_with_no_account_says_how_to_set_one_up() {
+    let daemon = daemon();
+    let mut calendar = daemon.connect();
+    calendar.open();
+
+    let said = calendar.text("list_calendars", json!({}));
+    assert!(
+        said.contains("Cockpit"),
+        "the message must point at the page: {said}"
+    );
+    assert!(
+        said.contains("server address") || said.contains("no calendar server"),
+        "the message must say what is missing: {said}"
+    );
+}
+
+/// An argument that could send the account's password to a server of somebody else's choosing.
+#[test]
+fn a_calendar_url_that_is_not_a_url_is_refused_before_anything_is_sent() {
+    let daemon = daemon();
+    let mut calendar = daemon.connect();
+    calendar.open();
+
+    let reply = calendar.tool(
+        "list_events",
+        json!({ "calendar": "not a url", "from": "2026-01-01T00:00:00Z", "to": "2026-02-01T00:00:00Z" }),
+    );
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    let said = reply["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        said.contains("list_calendars"),
+        "it must say where a real URL comes from: {said}"
+    );
+}
+
+/// A time argument that is not a time is refused with a message naming the field, rather than being
+/// read as some other moment.
+#[test]
+fn a_time_that_is_not_a_time_names_the_field_it_came_from() {
+    let daemon = daemon();
+    let mut calendar = daemon.connect();
+    calendar.open();
+
+    let said = calendar.text(
+        "list_events",
+        json!({
+            "calendar": "https://dav.example.org/c/",
+            "from": "last tuesday",
+            "to": "2026-02-01T00:00:00Z",
+        }),
+    );
+    assert!(said.contains("from"), "{said}");
+    // The message shows both shapes that work, since either is accepted.
+    assert!(
+        said.contains("2026-08-21T14:30"),
+        "it must show the shape wanted: {said}"
+    );
+    assert!(
+        said.contains('Z'),
+        "it must say a zoned time works too: {said}"
+    );
+}
+
+/// Setting the account up, using it, and forgetting it again. One test rather than four, because they
+/// share one settings file and the order is the point.
+#[test]
+fn an_account_is_set_up_used_and_forgotten() {
+    let daemon = daemon();
+    let mut admin = daemon.door("admin");
+    admin.open();
+    // The page watches the status card, so a change to the account must reach it without a poll.
+    admin.watch(&[mcp::STATUS]);
+
+    // A server address that is not an address is refused, and nothing is stored.
+    let refused = admin.tool(
+        "set_server",
+        json!({ "url": "dav.example.org", "user": "me" }),
+    );
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+
+    let said = admin.text(
+        "set_server",
+        json!({ "url": "https://dav.example.org", "user": "me@example.org" }),
+    );
+    assert!(said.contains("me@example.org"), "{said}");
+    assert!(
+        said.contains("set_password"),
+        "it must say what is still missing: {said}"
+    );
+
+    let status = admin.resource(mcp::STATUS);
+    assert_eq!(status["server"], "https://dav.example.org/");
+    assert_eq!(status["user"], "me@example.org");
+    assert_eq!(status["password"], false);
+
+    // A calendar tool now gets past "no account" and stops at "no password", which is the next thing
+    // for a person to do.
+    let mut calendar = daemon.connect();
+    calendar.open();
+    let said = calendar.text("list_calendars", json!({}));
+    assert!(said.contains("password"), "{said}");
+    assert!(
+        said.contains("me@example.org"),
+        "it must name the account: {said}"
+    );
+
+    // Forgetting leaves the daemon as it started, so setting up again is a clean slate.
+    admin.text("forget", json!({}));
+    let status = admin.resource(mcp::STATUS);
+    assert_eq!(status["server"], serde_json::Value::Null, "{status}");
+    assert_eq!(status["password"], false, "{status}");
+
+    // Two writes changed the card and both told the page. The refused `set_server` told it nothing,
+    // which is the half of this worth pinning: a page that redrew on every refused form would flicker.
+    let updates = admin.seen("notifications/resources/updated");
+    assert_eq!(
+        updates.len(),
+        2,
+        "the page was told {} times: {updates:?}",
+        updates.len()
+    );
+}
+
+/// A daemon serves the same source whichever protocol it was built for. Every test above runs under
+/// both builds, so this only has to pin that the handshake names the backend.
+#[test]
+fn the_daemon_names_itself() {
+    let daemon = daemon();
+    let mut calendar = daemon.connect();
+    let named = calendar.open();
+    assert_eq!(named["name"], "caldav", "{named}");
+}
+
+/// Each door says what it is for, and says something true of itself.
+///
+/// The bug this pins: one text for the whole backend told whoever connected to the admin door to
+/// "call `list_calendars` first", and `list_calendars` is not on that door.
+#[test]
+fn each_door_tells_a_client_about_itself_and_not_about_the_other() {
+    let daemon = daemon();
+
+    let mut calendar = daemon.connect();
+    calendar.open();
+    let mut admin = daemon.door("admin");
+    admin.open();
+
+    let on_calendar = calendar
+        .instructions()
+        .expect("the calendar door says what it is for");
+    let on_admin = admin
+        .instructions()
+        .expect("the admin door says what it is for");
+    assert_ne!(on_calendar, on_admin);
+
+    // Each names a tool it has, and neither sends a client after one it has not.
+    assert!(on_calendar.contains("list_calendars"), "{on_calendar}");
+    assert!(
+        !on_admin.contains("list_calendars"),
+        "the admin door has no list_calendars: {on_admin}"
+    );
+    assert!(on_admin.contains("set_server"), "{on_admin}");
+    assert!(
+        !on_calendar.contains("set_server"),
+        "the calendar door has no set_server: {on_calendar}"
+    );
+
+    // The time wording belongs where times are read and written, not on the settings door.
+    assert!(on_calendar.contains("offset"), "{on_calendar}");
+    // And the admin door says the thing a person setting a password most needs to hear.
+    assert!(on_admin.contains("password"), "{on_admin}");
+}
