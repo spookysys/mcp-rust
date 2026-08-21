@@ -4,9 +4,11 @@
 //! `~/.local/libexec/mcp`, off `PATH`; only the `.socket` units are enabled, never the service; and the
 //! Cockpit pages go somewhere else again. `cargo xtask install` is the whole procedure.
 //!
-//! One rule keeps uninstall safe: every filename it touches comes from a backend in this workspace, and
-//! there is no wildcard anywhere. So it can never remove a unit belonging to some other `mcp-` daemon on
-//! the machine.
+//! Two rules keep uninstall safe, and the second is what makes the first enough. A unit must be named
+//! `mcp-<backend>`, then nothing or a dash and a door. And it must be a plain file this tool wrote,
+//! which it says on its first line. Uninstall reads the unit directory to find units for doors that
+//! have since left the code, so the name alone decides nothing: eleven units there are symlinks into
+//! another repo and share the `mcp-` prefix, and the marker is what keeps this tool off them.
 
 use std::fs;
 use std::io::Write;
@@ -926,7 +928,7 @@ fn write_unit(to: &Path, text: &str) -> Result<(), String> {
 /// other MCP daemons on this machine keep their units here, several as symlinks into another repo, and
 /// `mcp-bridge-health.service` matches a backend called `bridge` by that rule while belonging to
 /// something else entirely. So the file must also be a plain file we wrote, carrying [`GENERATED`].
-/// This is the directory AGENTS.md forbids wildcards against, and a symlink is never touched at all.
+/// A symlink is never read for the marker, never written through, and never removed.
 fn installed_units(name: &str) -> Result<Vec<String>, String> {
     let dir = units();
     let listing = match fs::read_dir(&dir) {
