@@ -17,5 +17,5 @@ RestartPreventExitStatus=2
 Restart=on-failure
 RestartSec=2
 
-# No [Install] here on purpose: the socket is the enabled unit, not the service. The first connection
+# No [Install] here on purpose: the sockets are the enabled units, not the service. The first connection
 # starts the daemon, and it may exit when idle with nothing lost.
