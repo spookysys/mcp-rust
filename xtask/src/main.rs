@@ -227,7 +227,7 @@ fn install(chosen: &[String], ui: bool, modern: bool) -> Result<(), String> {
         // answer. Adding a door is one edit to `const DOORS` and nothing else. Asked once here, and the
         // answer is carried to the enable list and the registration lines: it cannot change in between,
         // and a second ask after `daemon-reload` could fail with the units already written.
-        let declared = doors(name)?;
+        let declared = doors(name, true)?;
         for door in &declared {
             write_unit(&units().join(door.unit()), &socket_unit(name, door))?;
         }
@@ -360,7 +360,7 @@ fn verify(chosen: &[String]) -> Result<(), String> {
 fn targets(chosen: &[String]) -> Result<Vec<String>, String> {
     let mut all = Vec::new();
     for name in chosen {
-        all.extend(doors(name)?.iter().map(|d| d.target().to_owned()));
+        all.extend(doors(name, false)?.iter().map(|d| d.target().to_owned()));
     }
     Ok(all)
 }
@@ -621,7 +621,7 @@ fn status(chosen: &[String]) -> Result<(), String> {
         let installed = libexec().join(format!("{name}d")).exists();
         // What the daemon declares, not what is installed. A door whose unit never got written is then
         // visibly missing here, rather than absent from the report altogether.
-        let asked = doors(name);
+        let asked = doors(name, false);
         let declared = asked.as_deref().unwrap_or(&[]);
         // Every door must be up. The daemon refuses to start unless it is handed all of them, so a
         // partial set is not "half working" - report it as not up.
@@ -711,8 +711,10 @@ impl Door {
 /// enable, what to register with an agent, what `status` prints: all of it comes from this one answer,
 /// so a door cannot exist in one of those places and be missing from another. The daemon prints the
 /// list when it is passed `--doors`, and starts no listener.
-fn doors(name: &str) -> Result<Vec<Door>, String> {
-    let bin = daemon_bin(name)?;
+///
+/// `prefer_built` picks which binary answers when both exist; see [`daemon_bin`].
+fn doors(name: &str, prefer_built: bool) -> Result<Vec<Door>, String> {
+    let bin = daemon_bin(name, prefer_built)?;
     // A build from before `--doors` existed ignores the flag and goes on to serve, which would bind the
     // socket this daemon's unit owns and never return. So it is given a deadline and killed.
     let mut child = Command::new(&bin)
@@ -775,12 +777,20 @@ fn doors(name: &str) -> Result<Vec<Door>, String> {
     }
 }
 
-/// The binary to ask. The freshly built one when there is one, so `install` sees the doors it is about
-/// to write units for; the installed one otherwise, so `status` answers on a checkout nobody has built.
-fn daemon_bin(name: &str) -> Result<PathBuf, String> {
+/// The binary to ask, when a freshly built one and an installed one both exist.
+///
+/// `install` wants the build it is about to place, so the units it writes match the doors that binary
+/// will serve. Everything else wants the installed one, because it is reporting the machine: `status`
+/// asking a local build would list a door that has no unit, or stop listing one whose unit is still
+/// installed and enabled - which is the leftover the install-time cleanup exists to catch.
+fn daemon_bin(name: &str, prefer_built: bool) -> Result<PathBuf, String> {
     let built = root().join(format!("target/release/{name}d"));
     let installed = libexec().join(format!("{name}d"));
-    [built, installed]
+    let order = match prefer_built {
+        true => [built, installed],
+        false => [installed, built],
+    };
+    order
         .into_iter()
         .find(|p| p.exists())
         .ok_or_else(|| format!("no {name}d binary yet; `cargo xtask install {name}` builds one"))
