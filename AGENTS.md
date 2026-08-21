@@ -298,6 +298,8 @@ the keyboard, never for a caller.
 - `mcps/hello/` - tools and doors, and nothing else: two tools on the bare door, one on `admin`,
   no resource, no template, no prompt, no `status` fields, no instructions. That is what almost every
   MCP server is, so it is the shorter thing to copy, and it is the proof that the rest is optional.
+  Its Cockpit page is the same proof: `ui/hello/main.ts` is one call to `page()`, and it still gets a
+  status card and a form for `set_greeting` built from that tool's schema.
 - `mcps/<name>/` - `src/`, `deploy/` (the `.service` + `env.example`), `tests/`. Its views live in
   `ui/<name>/`.
 - `ui/` - one Bun source tree, built into one Cockpit package per MCP. All Cockpit contact lives in
