@@ -1,0 +1,22 @@
+[package]
+name = "hello"
+description = "The smallest backend worth running: tools over two doors, and no other feature."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# `d` for the daemon, as everywhere here: the install directory then says which files are daemons and
+# which one is `mcpcat`. The package keeps the plain name, matching `mcps/hello/`.
+[[bin]]
+name = "hellod"
+path = "src/main.rs"
+
+# The same pass-through as `mcps/demo`, so `cargo test --workspace --features modern` reaches this
+# crate's tests and the dispatcher they drive. No source file here reads it: a backend never asks
+# which protocol it is serving.
+[features]
+modern = ["mcp/modern"]
+
+[dependencies]
+mcp = { workspace = true }

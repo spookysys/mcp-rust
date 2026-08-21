@@ -1,0 +1,18 @@
+[Unit]
+Description=hello MCP daemon
+Documentation=https://github.com/spookysys/mcp-rust
+# Both sockets, because the daemon refuses to start unless it is handed every door it declares:
+# whichever one takes the first connection, it ends up with the whole set.
+Requires=mcp-hello.socket mcp-hello-admin.socket
+
+[Service]
+ExecStart=%h/.local/libexec/mcp/hellod
+# No EnvironmentFile: this backend reads no configuration. `mcps/demo/deploy/` shows that pattern.
+# Exit 2 means the daemon is misconfigured, not that it crashed: retrying cannot cure it, and a
+# restart loop would only paper over it.
+RestartPreventExitStatus=2
+Restart=on-failure
+RestartSec=2
+
+# No [Install] on purpose: the socket is the enabled unit, this one is not. The first connection
+# starts the daemon, and it may exit when idle with nothing lost.
