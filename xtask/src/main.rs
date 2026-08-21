@@ -10,7 +10,7 @@
 
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
@@ -651,7 +651,31 @@ fn status(chosen: &[String]) -> Result<(), String> {
         );
     }
     println!("\n`!` marks a door whose socket file is not present.");
+    // The `page` column says a page is installed, not that it can reach anything. This is the only place
+    // that holds both paths at once, so it is where a mismatch has to be reported.
+    if let Some(expected) = page_runtime_dir()
+        && Path::new(&runtime) != expected
+    {
+        println!(
+            "\nnote: XDG_RUNTIME_DIR is {runtime}, and a Cockpit page looks in {}.",
+            expected.display()
+        );
+        println!("      The pages cannot reach these sockets.");
+    }
     Ok(())
+}
+
+/// Where a Cockpit page looks for the sockets.
+///
+/// `ui/libs/transport.ts` builds `/run/user/<uid>`, because a page runs in a browser and cannot read an
+/// environment variable. systemd defines the per-user runtime directory as exactly that path, so the page
+/// and the daemon agree in every login session. They disagree when someone sets `XDG_RUNTIME_DIR` by
+/// hand, as the test harness does, and then the daemon is listening where no page can reach it.
+///
+/// `/proc/self` is owned by this process's uid, which is the uid without a `libc` dependency.
+fn page_runtime_dir() -> Option<PathBuf> {
+    let uid = fs::metadata("/proc/self").ok()?.uid();
+    Some(PathBuf::from(format!("/run/user/{uid}")))
 }
 
 // ---- plumbing -------------------------------------------------------------------------------------

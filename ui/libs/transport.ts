@@ -3,7 +3,8 @@
 // Everything above this file sees a `Wire`: send a JSON-RPC message, get messages back. So replacing
 // Cockpit means rewriting this file, plus a small server-side WebSocket relay, and no view changes. The
 // daemon does all the real work, so there is no `cockpit.spawn` here, and configuration goes through the
-// admin door's tools, so there is no `cockpit.file` either.
+// admin door's tools, so there is no `cockpit.file` either. The runtime directory is derived rather than
+// read for the same reason: see `openDoor`.
 
 /** The slice of the `../base1/cockpit.js` global this file actually uses. */
 declare const cockpit: {
@@ -29,11 +30,16 @@ export interface Wire {
  * Open one of a backend's doors. The default is `admin`, the door a page uses by convention. Pass an
  * empty string for a backend whose only door is the bare one, which is most of them.
  *
- * The daemon builds this path from `$XDG_RUNTIME_DIR`, and this file cannot read that variable: the page
- * runs in a browser, and the rule at the top of this file keeps `cockpit.spawn` out. `/run/user/<uid>` is
- * what logind sets it to for a login session, which is how these daemons run. If a session ever puts it
- * elsewhere, the failure names the path that was tried, so the cause is on screen rather than a bare
- * "not found".
+ * The daemon takes its runtime directory from `$XDG_RUNTIME_DIR`, and this file builds `/run/user/<uid>`.
+ * Those are the same path, not a guess that usually works: systemd defines the per-user runtime directory
+ * as `/run/user/<uid>`, logind sets `XDG_RUNTIME_DIR` from it, and a Cockpit session is a logind session.
+ * Asking logind for it over D-Bus would return this same string, at the cost of a second Cockpit
+ * subsystem in the one file that exists to keep Cockpit contact small.
+ *
+ * What that does not cover is a daemon started by hand with `XDG_RUNTIME_DIR` overridden, as the tests do.
+ * No page can read another process's environment, so nothing here can find that daemon. `cargo xtask
+ * status` reports the mismatch instead, because it runs in the session and holds both paths. If it
+ * happens anyway, the failure names the path that was tried.
  */
 export async function openDoor(backend: string, door = "admin"): Promise<Wire> {
     const user = await cockpit.user();
