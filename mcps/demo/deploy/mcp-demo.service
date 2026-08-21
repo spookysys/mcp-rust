@@ -1,19 +1,19 @@
 [Unit]
 Description=demo MCP daemon
 Documentation=https://github.com/spookysys/mcp-rust
-# Every door, because the daemon refuses to start unless it is handed all of them: whichever one
-# takes the first connection, it ends up with the whole set.
+# The service requires every socket, so whichever door takes the first connection, the daemon is
+# handed all of them. It refuses to start otherwise.
 Requires=mcp-demo.socket mcp-demo-admin.socket
 
 [Service]
 ExecStart=%h/.local/libexec/mcp/demod
 EnvironmentFile=-%h/.config/mcp-demo/env
-# Exit 2 means the daemon is misconfigured, not that it crashed: retrying cannot cure it, and a
-# restart loop would only paper over it.
+# Exit 2 means the daemon is misconfigured, not that it crashed. A restart cannot fix a missing door,
+# so a restart on exit 2 is prevented; it would only loop.
 RestartPreventExitStatus=2
 Restart=on-failure
 RestartSec=2
 
-# No [Install] on purpose: the sockets are the enabled units, this one is not. The first connection
-# starts the daemon, and it may exit when idle with nothing lost. A backend that must keep running to
-# receive (e.g. Signal) adds WantedBy=default.target here.
+# No [Install] here on purpose: the sockets are the enabled units, not the service. The first
+# connection starts the daemon, and it may exit when idle with nothing lost. A backend that must keep
+# running to receive, such as Signal, adds WantedBy=default.target here.

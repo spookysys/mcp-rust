@@ -63,7 +63,7 @@ fn a_missing_argument_comes_back_as_a_failed_call() {
 }
 
 #[test]
-fn the_everyday_door_lists_its_two_tools_and_says_what_they_do_to_the_world() {
+fn the_bare_door_lists_its_two_tools_and_says_what_they_do_to_the_world() {
     let d = daemon();
     let mut c = d.connect();
     c.open();
@@ -77,8 +77,8 @@ fn the_everyday_door_lists_its_two_tools_and_says_what_they_do_to_the_world() {
     assert_eq!(greet["inputSchema"]["required"][0], "name");
 }
 
-/// The point of this backend: everything it does not declare is simply absent. A client that asks
-/// anyway is answered with an empty list, not an error.
+/// This backend declares only tools, so its resources, templates, and prompts are simply absent. A
+/// client that lists them anyway gets an empty list, not an error.
 #[test]
 fn a_door_with_only_tools_offers_no_resource_of_its_own_and_no_prompt() {
     let d = daemon();
@@ -98,7 +98,7 @@ fn a_door_with_only_tools_offers_no_resource_of_its_own_and_no_prompt() {
     assert!(c.list_all("prompts/list", "prompts").is_empty());
 }
 
-/// A backend that overrides nothing still has a status card, because the spine fills it in.
+/// A backend that overrides nothing still has a status card, because the lib fills it in.
 #[test]
 fn the_status_names_the_backend_even_though_it_adds_no_fields_of_its_own() {
     let d = daemon();
@@ -122,18 +122,18 @@ fn a_tool_no_door_has_is_refused_by_name() {
     assert_eq!(reply["error"]["message"], "no such tool: clear");
 }
 
-/// The doors do not nest, so each one is refused the other's tools - and the refusal is the same
-/// words either way, because "no such tool" is the honest answer from that connection's viewpoint.
+/// The doors do not nest, so each one refuses the other's tools, with the same words either way.
+/// "no such tool" is the truth from that connection, which only sees its own door's tools.
 #[test]
 fn neither_door_can_call_the_other_ones_tools() {
     let d = daemon();
-    let mut everyday = d.connect();
-    everyday.open();
+    let mut bare = d.connect();
+    bare.open();
     let mut admin = d.door("admin");
     admin.open();
 
     assert_eq!(
-        everyday.tool("set_greeting", json!({ "word": "Hei" }))["error"]["message"],
+        bare.tool("set_greeting", json!({ "word": "Hei" }))["error"]["message"],
         "no such tool: set_greeting"
     );
     assert_eq!(
@@ -147,14 +147,14 @@ fn neither_door_can_call_the_other_ones_tools() {
 }
 
 /// One daemon behind both sockets: what a person sets on the admin door is what the agent on the
-/// everyday door says next.
+/// bare door says next.
 #[test]
-fn what_the_admin_door_sets_the_everyday_door_uses() {
+fn what_the_admin_door_sets_the_bare_door_uses() {
     let d = daemon();
-    let mut everyday = d.connect();
-    everyday.open();
+    let mut bare = d.connect();
+    bare.open();
     assert_eq!(
-        everyday.text("greet", json!({ "name": "Ada" })),
+        bare.text("greet", json!({ "name": "Ada" })),
         "Hello, Ada!"
     );
 
@@ -167,7 +167,7 @@ fn what_the_admin_door_sets_the_everyday_door_uses() {
     );
 
     assert_eq!(
-        everyday.text("greet", json!({ "name": "Ada" })),
+        bare.text("greet", json!({ "name": "Ada" })),
         "Hei, Ada!"
     );
 }

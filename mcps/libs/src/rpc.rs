@@ -1,61 +1,53 @@
-//! The envelope for MCP `2026-07-28`, and nothing else.
+//! The envelope for MCP `2026-07-28`, the `--modern` build.
 //!
-//! There is no handshake. Every request declares its protocol version and its capabilities in `_meta`,
-//! and the daemon accepts or refuses each request on its own. `server/discover` reports what the
-//! daemon speaks, and `subscriptions/listen` opens a stream of notifications that lasts until the
-//! client ends it.
-//!
-//! What each method *answers* lives in `feature.rs`, shared with the other protocol. This file holds
-//! only what is peculiar to this one: the metadata every request must carry, the wrapper every result
-//! wears, and how a subscription opens. Nothing here asks which protocol a request is using, because
-//! the build already decided.
+//! This protocol has no handshake. Every request declares its version and capabilities in `_meta`,
+//! `server/discover` reports what the daemon speaks, and `subscriptions/listen` opens a notification
+//! stream that lasts until the client ends it. The method bodies live in `feature.rs`; this file adds
+//! only what is peculiar to this protocol - the metadata each request must carry, the wrapper each
+//! result wears, and how a subscription opens. Nothing here asks which protocol a request uses, because
+//! the build has already settled that.
 
 use serde_json::{Value, json};
 
 use crate::feature::{self, Fault, INVALID_PARAMS, METHOD_NOT_FOUND};
 use crate::{Door, Mcp, Wire, subs};
 
-/// The one version this build serves. A client names its version on every request, so there is no list
-/// to negotiate against and no session to remember a choice in.
+/// The one version this build serves. A client repeats it in the `_meta` of every request, so there is
+/// no list to negotiate and no session to remember a choice in.
 pub(crate) const PROTOCOL: &str = "2026-07-28";
 
-/// Reserved `_meta` keys. Any prefix whose second label is `modelcontextprotocol` belongs to the
-/// specification, so these names are fixed and ours may never look like them.
+// The `_meta` keys the protocol reserves. Anything under `io.modelcontextprotocol/` belongs to the
+// specification, so these names are fixed and ours never look like them.
 const PROTOCOL_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 const CLIENT_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
 const SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
 const LOG_LEVEL: &str = "io.modelcontextprotocol/logLevel";
 const PROGRESS_TOKEN: &str = "progressToken";
 
-/// `UnsupportedProtocolVersionError`. The specification reserves -32020 to -32099 and defines this one,
-/// so it may only be sent with that meaning.
+/// The protocol's error code for a version it does not serve. The specification reserves this number
+/// for exactly this case.
 const UNSUPPORTED_VERSION: i32 = -32022;
 
-/// Who may keep a copy of a result. Always `private` here: every socket lives in one person's runtime
-/// directory and serves that person, so nothing a daemon says may be shared with another caller. It is
-/// also what stops a proxy handing one door's tool list to a connection on a different door.
+/// Who may keep a cached result. Always `private`: every socket serves one person in their own runtime
+/// directory, so nothing the daemon says may be shared with another caller.
 const CACHE_SCOPE: &str = "private";
-/// How long a list stays fresh. A door's tools, resources, templates and prompts are `const` slices and
-/// the version this build serves is fixed, so nothing in them can change while the process lives.
+/// How long a list stays fresh, in milliseconds. A door's lists are `const` and the version is fixed,
+/// so five minutes is safe; the value only has to be non-zero for a client to cache the result at all.
 const LIST_TTL: u64 = 300_000;
 
-/// Everything the dispatcher knows about one connection.
+/// What the dispatcher knows about one connection: the door it arrived on, its registry id, and the
+/// channel its writer thread drains. The door is the tool list, decided by the kernel in `sock.rs` and
+/// never by a message.
 pub(crate) struct Session {
-    /// The door this connection was accepted on, decided in `sock` by the kernel and passed in here -
-    /// never from a message. It *is* the tool list: there is no filtering step anywhere below,
-    /// because a door already carries exactly what it serves.
     pub door: &'static Door,
-    /// Identifies the connection to the registry.
     pub id: u64,
-    /// Where a notification for this connection goes.
     pub tx: std::sync::mpsc::Sender<Vec<u8>>,
 }
 
 /// Turn one message into at most one response.
 ///
-/// `None` means no response is owed now. That covers a notification, which is never answered; an open
-/// `subscriptions/listen`, whose reply is the stream that follows it; and a request the caller
-/// cancelled, about which nothing more may be said.
+/// `None` means no response is owed now: a notification, an open `subscriptions/listen` whose reply is
+/// the stream that follows it, or a request the caller cancelled while it ran.
 pub(crate) fn answer<T: Mcp>(req: &Value, session: &Session) -> Option<Value> {
     let method = req
         .get("method")
@@ -63,9 +55,8 @@ pub(crate) fn answer<T: Mcp>(req: &Value, session: &Session) -> Option<Value> {
         .unwrap_or_default();
     let params = req.get("params").unwrap_or(&Value::Null);
 
-    // A message with no id is a notification and gets no reply. It is read before the id because one
-    // of them ends a subscription or a running call, and that is the client's only way to say it has
-    // stopped waiting.
+    // A message with no id is a notification and gets no reply. The only one this build acts on is
+    // `notifications/cancelled`, a caller saying it has stopped waiting for a request or a subscription.
     let Some(id) = req.get("id").cloned() else {
         if method == "notifications/cancelled"
             && let Some(cancelled) = params.get("requestId")
@@ -75,10 +66,9 @@ pub(crate) fn answer<T: Mcp>(req: &Value, session: &Session) -> Option<Value> {
         return None;
     };
 
-    // The handshake of the older protocol arrives with no `_meta` at all, so it has to be answered
-    // before the check below or the client is told only that a field is missing. A client of that era
-    // cannot move forward on its own, and this message may be the only thing it can show a person, so
-    // it names the version this build does serve and the method that replaced the handshake.
+    // An `initialize`-era client sends this with no `_meta`, so it is answered before the `_meta` check
+    // below, or the client would hear only that a field is missing. The message names the version this
+    // build speaks and the call that replaced the handshake, which is all such a client can act on.
     if method == "initialize" {
         return Some(error(
             id,
@@ -97,14 +87,16 @@ pub(crate) fn answer<T: Mcp>(req: &Value, session: &Session) -> Option<Value> {
         Err(f) => return Some(error(id, f)),
     };
 
-    // A subscription is registered and acknowledged, and the request stays open. Returning here is
-    // what keeps it off the in-flight count: the registry entry outlives this thread, so nothing is
-    // parked and no slot is held for as long as a page is watching.
+    // Register the subscription and return. The request stays open: its reply is the notification
+    // stream, and the acknowledgment is sent from `subs::listen`. It never reaches `begin`/`finish`, so
+    // it holds no in-flight slot for as long as a page is watching.
     if method == "subscriptions/listen" {
         subs::listen(session.id, &id, watched(params));
         return None;
     }
 
+    // Record the request as in-flight and take its cancel flag, then hand that flag to the wire so a
+    // running tool can see a cancellation.
     let cancelled = subs::begin(session.id, &id);
     let stop = std::sync::Arc::clone(&cancelled);
     let wire = Wire { cancelled, ..wire };
@@ -126,26 +118,25 @@ pub(crate) fn answer<T: Mcp>(req: &Value, session: &Session) -> Option<Value> {
 
         "completion/complete" => feature::complete(door, params, &wire),
 
-        // Nothing else is registered. `logging/setLevel` lands here too: this protocol carries the
-        // level on each request instead, so there is nothing to set.
         other => Err(Fault::new(
             METHOD_NOT_FOUND,
             format!("method not found: {other}"),
         )),
     };
 
-    // The caller gave up while this ran. The protocol forbids another word about it. The flag is the
-    // one this request has held since it started, so a half-closed connection - which is still owed
-    // its answer - is not mistaken for a cancelled one.
     subs::finish(session.id, &id);
+    // If the caller cancelled while this ran, say nothing more about the request; the protocol forbids
+    // it. The flag is this request's own, so a half-closed connection, which is still owed its answer,
+    // is never mistaken for a cancelled one.
     if stop.load(std::sync::atomic::Ordering::Relaxed) {
         return None;
     }
 
     Some(match result {
         Ok(mut result) => {
-            // These belong on every result, so they are added at the one place that wraps one. A
-            // method cannot forget what it never writes.
+            // These belong on every result, so they are added in the one place that wraps one, where no
+            // method can forget them: the result kind, the server identity, and the caching hints for
+            // the methods the protocol makes cacheable.
             if let Some(obj) = result.as_object_mut() {
                 obj.insert("resultType".into(), json!("complete"));
                 obj.insert(
@@ -163,12 +154,12 @@ pub(crate) fn answer<T: Mcp>(req: &Value, session: &Session) -> Option<Value> {
     })
 }
 
-/// What every request must declare, because no handshake precedes it, and what it may ask for while it
-/// runs.
+/// Check the `_meta` fields this protocol requires on every request, and build the [`Wire`] from them.
 ///
-/// The daemon reads neither the client's name nor its capabilities: it never asks the client for
-/// anything, so it needs neither. They are still required here, because a field the specification
-/// makes mandatory is one a client must be told about while the mistake is cheap.
+/// The daemon never reads the client's name or capabilities - it asks the client for nothing - but the
+/// protocol makes `protocolVersion` and `clientCapabilities` mandatory, and a missing mandatory field
+/// is worth refusing while the mistake is cheap. A version this build does not serve is refused with the
+/// reserved code and the list of versions it does serve.
 fn declared(params: &Value, session: &Session) -> Result<Wire, Fault> {
     let meta = params.get("_meta").unwrap_or(&Value::Null);
 
@@ -192,40 +183,31 @@ fn declared(params: &Value, session: &Session) -> Result<Wire, Fault> {
         ));
     }
 
+    // Progress and log level ride on each request in this protocol, so both are read here, per request.
     Ok(Wire {
         tx: session.tx.clone(),
-        // Both are per-request here: a caller says on each request whether it wants to be told how far
-        // along the work is, and how much it wants to hear about.
         progress: meta.get(PROGRESS_TOKEN).cloned(),
         logging: feature::wanted_level(meta.get(LOG_LEVEL).and_then(Value::as_str))?,
         cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     })
 }
 
-/// The versions, capabilities and identity of this daemon, in one request.
-///
-/// `supportedVersions` names one version, because a client copies that value into the `_meta` of every
-/// later request, and a version this build does not serve would be useless there.
+/// The versions, capabilities, and identity this daemon reports. `supportedVersions` names one, because
+/// a client copies it into the `_meta` of every later request. `instructions` is omitted when the
+/// backend has none, never sent as null, which a strict client would reject.
 fn discover<T: Mcp>(door: &Door) -> Value {
     let mut result = json!({
         "supportedVersions": [PROTOCOL],
         "capabilities": feature::capabilities(door),
     });
-    // Absent, not null, when a backend stays silent. `instructions` is an optional *string* in the
-    // schema, so a null is a type error - and a strict client rejects the whole result over it, which
-    // is a dead server rather than a missing hint. Writing `"instructions": T::instructions()` inside
-    // the literal above emits exactly that null, because `json!` renders `None` rather than dropping
-    // the key.
     if let Some(text) = T::instructions() {
         result["instructions"] = json!(text);
     }
     result
 }
 
-/// The resource uris a `subscriptions/listen` asked to watch.
-///
-/// Only `resourceSubscriptions` is read. The other filters name lists that cannot change here, and a
-/// server may not send a notification type the client did not ask for.
+/// The resource URIs a `subscriptions/listen` asked to watch. Only `resourceSubscriptions` is read; the
+/// other notification filters name lists this daemon cannot change.
 fn watched(params: &Value) -> Vec<String> {
     params
         .get("notifications")
@@ -240,11 +222,11 @@ fn watched(params: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// How long a client may treat a result as fresh, for the methods the specification makes cacheable.
-/// `None` means the method is not one of them and its result carries no hint.
-///
-/// A strict client refuses a cacheable result that arrives without these, so this is not advice: the
-/// specification says a server must send them.
+/// How long a client may treat a result as fresh, for the methods the protocol makes cacheable. `None`
+/// means the method is not cacheable and its result carries no hint. A strict client refuses a cacheable
+/// result that arrives without these, so this is a requirement, not advice. `resources/read` returns 0:
+/// a resource is the thing that changes, and the daemon pushes the moment it does, so a cached copy would
+/// show something already corrected.
 fn ttl(method: &str) -> Option<u64> {
     match method {
         "server/discover"
@@ -252,13 +234,13 @@ fn ttl(method: &str) -> Option<u64> {
         | "resources/list"
         | "resources/templates/list"
         | "prompts/list" => Some(LIST_TTL),
-        // A resource is the thing that does change, and the daemon pushes the moment it does. A client
-        // holding a copy would be showing something already corrected, so nothing here stays fresh.
         "resources/read" => Some(0),
         _ => None,
     }
 }
 
+/// Build a JSON-RPC error for a bare code and message. `sock.rs` calls this for the failures it meets
+/// before a `Fault` exists - a parse error, or a connection over its in-flight limit.
 pub(crate) fn fault(id: Value, code: i32, message: &str) -> Value {
     error(id, Fault::new(code, message.to_owned()))
 }

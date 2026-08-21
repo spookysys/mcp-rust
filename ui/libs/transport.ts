@@ -1,11 +1,11 @@
-// This file is the whole Cockpit boundary: no other file in the tree may mention it.
+// The one file that talks to Cockpit. Nothing else in the tree may name `cockpit`.
 //
-// Everything above it sees `Wire` - push a JSON-RPC message in, get messages out. That is why swapping
-// Cockpit costs only this file plus a small server-side WebSocket relay and zero view changes. The
-// daemon does all real work, so `cockpit.spawn` never appears; configuration goes through the admin
-// door's tools, so `cockpit.file` never appears; and Cockpit i18n is unused.
+// Everything above this file sees a `Wire`: send a JSON-RPC message, get messages back. So replacing
+// Cockpit means rewriting this file, plus a small server-side WebSocket relay, and no view changes. The
+// daemon does all the real work, so there is no `cockpit.spawn` here, and configuration goes through the
+// admin door's tools, so there is no `cockpit.file` either.
 
-/** The slice of the `../base1/cockpit.js` global this transport actually touches. */
+/** The slice of the `../base1/cockpit.js` global this file actually uses. */
 declare const cockpit: {
     channel(options: Record<string, unknown>): {
         send(data: string): void;
@@ -25,13 +25,7 @@ export interface Wire {
     close(): void;
 }
 
-/**
- * Open one of a backend's doors.
- *
- * The daemon has no notion of an "admin" door - every door is just a socket serving what it was
- * declared with. That `admin` is the one you administer a backend through is a convention, and this
- * function is the only place in the UI that holds it.
- */
+/** Open one of a backend's doors. The default is `admin`, the door a page uses by convention. */
 export async function openDoor(backend: string, door = "admin"): Promise<Wire> {
     const user = await cockpit.user();
     return open(`/run/user/${user.id}/mcp-${backend}-${door}.sock`);
@@ -42,8 +36,8 @@ export function open(path: string): Wire {
 
     const handlers: ((msg: any) => void)[] = [];
     const closers: ((why: string) => void)[] = [];
-    // A stream channel delivers arbitrary chunks, not lines: the newline is the frame and a chunk may
-    // split one, so hold the trailing fragment until a newline completes it.
+    // A stream channel delivers arbitrary chunks, not whole lines. The newline is the frame, and a chunk
+    // may split one, so hold the trailing fragment until a newline completes it.
     let tail = "";
 
     channel.addEventListener("message", (_event, payload) => {

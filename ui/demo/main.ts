@@ -1,19 +1,11 @@
-// The whole page for a backend, and **the file to copy when you write your own**.
+// The whole page for the demo backend, and the file to copy when you write your own.
 //
-// Two things happen here, and only the second one is code you have to write:
+// `page()` gives the free part: the status card, and a form for each tool on the admin door. The
+// callback below adds what a form cannot - here, a list of notes that stays live. Whatever node it
+// returns is placed under the status card.
 //
-//   1. `page()` gives you the free part: a status card that the daemon pushes updates to, and one form
-//      per tool on the door it opened, each form generated from that tool's own JSON Schema. A backend
-//      that stops here still gets a usable page. `page("demo", "Demo")` on its own gives you that.
-//
-//   2. The callback below adds what a generated form cannot express - here, a list that stays live.
-//      Whatever node it returns is placed under the status card.
-//
-// The page opens the **admin** door, because that is where a backend puts the knobs a person turns.
-// That is a convention between backends and this file; the daemon has no idea what "admin" means.
-//
-// Nothing here polls. `mcp.watch` subscribes, the daemon says when the resource changed, and the
-// callback runs again. With nobody watching, the daemon does no work at all.
+// The page opens the admin door by convention. Nothing polls: `mcp.watch` subscribes, the daemon says
+// when the notebook changed, and the callback runs again.
 
 import { el, fill } from "../libs/dom.ts";
 import { page, type Page } from "../libs/page.ts";

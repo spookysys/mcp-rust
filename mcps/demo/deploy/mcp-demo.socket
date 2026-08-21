@@ -3,8 +3,8 @@ Description=demo MCP - the main door
 
 [Socket]
 ListenStream=%t/mcp-demo.sock
-# Pinned, never defaulted: without this systemd names the descriptor after the unit file, suffix and
-# all, and the daemon matches on the door's own name. It refuses to start if the two disagree.
+# Set this explicitly. Without it, systemd names the descriptor after the unit file, suffix and all,
+# and the daemon looks for the door's own name, `main`. It refuses to start if the two disagree.
 FileDescriptorName=main
 SocketMode=0600
 Service=mcp-demo.service

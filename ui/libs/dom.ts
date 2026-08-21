@@ -1,5 +1,5 @@
-// The minimum DOM surface that keeps a framework unnecessary. The moment to add one is when a view
-// genuinely needs more - a virtualised message browser, say - and it is crossed then, not in advance.
+// The small DOM helpers that keep a framework unnecessary. Add one when a view genuinely needs more - a
+// virtualised message browser, say - and not before.
 
 type Attrs = Record<string, string | number | boolean | EventListener>;
 type Child = Node | string | null | undefined | false;
@@ -23,7 +23,7 @@ export function fill(into: HTMLElement, ...children: Child[]): void {
     into.replaceChildren(...children.filter((c): c is Node | string => Boolean(c)));
 }
 
-/** The page's home in the document, plus a hook that replaces its contents with the boot failure. */
+/** The page's root in the document, and a hook that replaces it with the boot error. */
 export function shell(title: string): { main: HTMLElement; fail: (e: unknown) => void } {
     document.title = title;
     const main = el("main");

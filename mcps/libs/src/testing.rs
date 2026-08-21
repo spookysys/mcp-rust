@@ -1,14 +1,14 @@
-//! Test scaffolding that talks to a real daemon over a real socket.
+//! Test scaffolding that drives a real daemon over a real socket.
 //!
-//! It belongs in the spine, not in each backend's tests, because "start the binary and speak to it" is
-//! the same chore for everyone - a spine built to make backends cheap should make their tests cheap too.
-//! Crucially these tests walk the genuine production path: a spawned binary, a real socket,
-//! newline-delimited JSON-RPC. A lie in that path cannot hide behind a faked layer, so a green test
-//! here means the real thing works.
+//! It lives in the lib because "start the binary and speak to it" is the same chore for every backend.
+//! A test spawns the actual binary, connects to its socket, and speaks newline-delimited JSON-RPC - the
+//! production path, with nothing faked - so a green test here means the real thing works. The one blind
+//! spot is that this is a client of ours: it cannot see what a third-party client makes of the bytes,
+//! which is what `cargo xtask verify` is for.
 //!
 //! ```ignore
 //! let daemon = Daemon::start(env!("CARGO_BIN_EXE_botpartyd"), "botparty");
-//! let mut conn = daemon.connect();          // or door("admin") for a named one
+//! let mut conn = daemon.connect();          // or door("admin") for a named door
 //! conn.open();
 //! assert_eq!(conn.call("tools/call", json!({ "name": "guests" }))["result"]["isError"], false);
 //! ```
@@ -23,23 +23,23 @@ use std::{env, fs, thread};
 
 use serde_json::{Value, json};
 
-/// A spawned backend with its own sockets and its own runtime dir; killing and cleanup happen on drop.
+/// A spawned backend with its own sockets and its own runtime directory. Killed and cleaned up on drop.
 pub struct Daemon {
     child: Child,
     name: String,
-    /// The private `XDG_RUNTIME_DIR` this daemon was given, for a test that needs to hand a child
-    /// process the same one.
+    /// The private `XDG_RUNTIME_DIR` this daemon was given, for a test that must hand a child process
+    /// the same one.
     pub dir: PathBuf,
 }
 
 impl Daemon {
-    /// Launch `bin` inside its own `XDG_RUNTIME_DIR`.
+    /// Launch `bin` in its own private `XDG_RUNTIME_DIR`.
     ///
-    /// The runtime dir is private on purpose: a test must never connect to, or obstruct, the daemon
-    /// the developer truly has running.
-    ///
-    /// Waiting for the daemon to come up belongs to [`Daemon::door`], not here: a backend need not
-    /// have a bare door, so there is no one socket this function could sensibly block on.
+    /// The runtime directory is private on purpose, so a test never touches the daemon the developer has
+    /// running. Clearing `LISTEN_FDS` and `LISTEN_PID` forces the daemon to bind its own sockets - the
+    /// by-hand path, which the units do not use, so these tests are what keep it working. This does not
+    /// wait for the daemon to come up; [`Daemon::door`] does, because a backend need not have a bare door
+    /// for this to block on.
     pub fn start(bin: &str, name: &str) -> Daemon {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let dir = env::temp_dir().join(format!(
@@ -51,9 +51,6 @@ impl Daemon {
 
         let child = Command::new(bin)
             .env("XDG_RUNTIME_DIR", &dir)
-            // Strip every listener systemd might have passed: the daemon must bind its own sockets.
-            // Both construction paths have to work - the units use the handed-over one, these tests
-            // exercise the by-hand one - or `mcpcat`'s error hints start lying.
             .env_remove("LISTEN_FDS")
             .env_remove("LISTEN_PID")
             .stdin(Stdio::null())
@@ -67,12 +64,12 @@ impl Daemon {
         }
     }
 
-    /// Open a session on a named door, blocking until the daemon is accepting there.
+    /// Open a connection on a named door, waiting until the daemon accepts there.
     pub fn door(&self, suffix: &str) -> Conn {
         self.dial(&self.dir.join(format!("mcp-{}-{suffix}.sock", self.name)))
     }
 
-    /// Open a session on the bare door, for a backend that declares one.
+    /// Open a connection on the bare door, for a backend that declares one.
     pub fn connect(&self) -> Conn {
         self.dial(&self.dir.join(format!("mcp-{}.sock", self.name)))
     }
@@ -102,18 +99,18 @@ impl Drop for Daemon {
     }
 }
 
-/// A single session against a daemon: the same object an agent's `mcpcat` or a page holds.
+/// One connection to a daemon: the same thing an agent's `mcpcat` or a Cockpit page holds.
 pub struct Conn {
     stream: UnixStream,
     reader: BufReader<UnixStream>,
     next_id: i64,
     pub_notifications: Vec<Value>,
-    /// The subscriptions opened on this connection, so a notification can be matched to one.
+    /// The subscriptions opened on this connection, so an update can be matched to one.
     subscriptions: Vec<Value>,
-    /// Whether each request should ask to be told how far along the work is.
+    /// Whether each request asks to be told about progress.
     progress: bool,
-    /// The lowest level of log record each request should ask for. Only the newer protocol puts it on
-    /// a request; the older one has already sent `logging/setLevel` by the time this is read.
+    /// The level each request asks to hear, on the newer protocol. The older one has already sent
+    /// `logging/setLevel` by the time this is read.
     #[cfg_attr(not(feature = "modern"), allow(dead_code))]
     logging: Option<&'static str>,
 }
@@ -133,22 +130,18 @@ impl Conn {
     }
 
     /// Ask to be told how far along each later call is.
-    ///
-    /// Both protocols opt in the same way, on the request, so this needs no branch.
     pub fn wants_progress(&mut self) {
         self.progress = true;
     }
 
-    /// Ask to hear log records at this level or above.
-    ///
-    /// The two protocols ask differently: the newer one says so on each request, the older one says it
-    /// once for the connection. A test says `wants_logs` and never learns which.
+    /// Ask to hear log records at this level or worse. The newer protocol carries the level on each
+    /// request.
     #[cfg(feature = "modern")]
     pub fn wants_logs(&mut self, level: &'static str) {
         self.logging = Some(level);
     }
 
-    /// The same, for the build that serves the `initialize` era.
+    /// The same, for the older protocol, which sets the level once with `logging/setLevel`.
     #[cfg(not(feature = "modern"))]
     pub fn wants_logs(&mut self, level: &'static str) {
         self.call("logging/setLevel", json!({ "level": level }));
@@ -157,9 +150,9 @@ impl Conn {
     /// Open the connection the way this build's protocol requires, and return how the daemon named
     /// itself as `{ name, version }`.
     ///
-    /// The two builds open differently, so a test says `open()` and stays free of the protocol era.
-    /// The checks that *are* era-specific live here, which gives every test that opens a connection a
-    /// real assertion about the version on the wire.
+    /// A test says `open()` and stays free of the protocol era. The era-specific checks live here, so
+    /// every test that opens a connection gets a real assertion about the version on the wire. This
+    /// build calls `server/discover` and checks the daemon serves its version.
     #[cfg(feature = "modern")]
     pub fn open(&mut self) -> Value {
         let reply = self.call("server/discover", json!({}));
@@ -174,7 +167,8 @@ impl Conn {
         reply["result"]["_meta"]["io.modelcontextprotocol/serverInfo"].clone()
     }
 
-    /// The same, for the build that serves the `initialize` era.
+    /// The same, for the build that serves the `initialize` era: it handshakes, checks the echoed
+    /// version, and sends `notifications/initialized`.
     #[cfg(not(feature = "modern"))]
     pub fn open(&mut self) -> Value {
         let reply = self.call(
@@ -193,8 +187,9 @@ impl Conn {
         reply["result"]["serverInfo"].clone()
     }
 
-    /// Write one request, then block until the reply bearing its id arrives. Any notifications seen in
-    /// between are parked for [`Conn::notifications`], never confused with the answer.
+    /// Send a request and block until the reply with its id arrives. Any notification seen in between is
+    /// parked for [`Conn::notifications`], never confused with the answer. The reply is checked for the
+    /// caching fields its method must carry.
     pub fn call(&mut self, method: &str, params: Value) -> Value {
         self.next_id += 1;
         let id = self.next_id;
@@ -209,11 +204,11 @@ impl Conn {
         }
     }
 
-    /// Send a request without waiting for the reply, under an id of the caller's choosing.
+    /// Send a request under an id of the caller's choosing, without waiting for the reply.
     ///
-    /// Every request carries what its protocol requires, so a test never writes the metadata itself
-    /// and cannot forget it. Use this when the test is about ids or about two requests being live at
-    /// once; use [`Conn::call`] otherwise.
+    /// Each request carries whatever its protocol requires, added here, so a test never writes the
+    /// metadata and cannot forget it. Use this when the test is about ids, or about two requests being
+    /// live at once; use [`Conn::call`] otherwise.
     pub fn request(&mut self, id: i64, method: &str, params: Value) {
         let mut params = params;
         #[cfg(feature = "modern")]
@@ -233,12 +228,12 @@ impl Conn {
         self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
     }
 
-    /// Convenience for `tools/call`, the request tests use the most.
+    /// Shorthand for `tools/call`, the request tests make most.
     pub fn tool(&mut self, name: &str, args: Value) -> Value {
         self.call("tools/call", json!({ "name": name, "arguments": args }))
     }
 
-    /// The tool reply's text payload, success or `isError` alike.
+    /// The text of a tool reply, whether the tool succeeded or set `isError`.
     pub fn text(&mut self, name: &str, args: Value) -> String {
         let reply = self.tool(name, args);
         reply["result"]["content"][0]["text"]
@@ -247,10 +242,8 @@ impl Conn {
             .to_owned()
     }
 
-    /// Follow the cursor to the end, the way a client does, and return every item.
-    ///
-    /// `field` is what the list is called in the result: `tools`, `resources`, `prompts`,
-    /// `resourceTemplates`.
+    /// Follow `nextCursor` to the end, the way a client does, and return every item. `field` is the
+    /// list's name in the result: `tools`, `resources`, `prompts`, or `resourceTemplates`.
     pub fn list_all(&mut self, method: &str, field: &str) -> Vec<Value> {
         let mut items = Vec::new();
         let mut params = json!({});
@@ -267,14 +260,13 @@ impl Conn {
         }
     }
 
-    /// Build a prompt, and return its messages.
+    /// Build a prompt and return the reply.
     pub fn prompt(&mut self, name: &str, args: Value) -> Value {
         self.call("prompts/get", json!({ "name": name, "arguments": args }))
     }
 
-    /// Ask what could fill in an argument that is part way typed.
-    ///
-    /// `reference` is either `{"type":"ref/prompt","name":...}` or `{"type":"ref/resource","uri":...}`.
+    /// Ask what could complete an argument part way typed. `reference` is `{"type":"ref/prompt",...}` or
+    /// `{"type":"ref/resource",...}`.
     pub fn suggestions(&mut self, reference: Value, argument: &str, typed: &str) -> Vec<String> {
         let reply = self.call(
             "completion/complete",
@@ -288,7 +280,7 @@ impl Conn {
             .collect()
     }
 
-    /// Every notification of one method seen on this connection so far.
+    /// Every parked notification of one method seen on this connection so far.
     pub fn seen(&self, method: &str) -> Vec<&Value> {
         self.pub_notifications
             .iter()
@@ -296,7 +288,7 @@ impl Conn {
             .collect()
     }
 
-    /// Fetch a resource and return it parsed as JSON - the form a page consumes.
+    /// Read a resource and parse its text as JSON - the form a page consumes.
     pub fn resource(&mut self, uri: &str) -> Value {
         let reply = self.call("resources/read", json!({ "uri": uri }));
         let text = reply["result"]["contents"][0]["text"]
@@ -305,11 +297,11 @@ impl Conn {
         serde_json::from_str(text).unwrap_or_else(|e| panic!("not JSON: {text:?}: {e}"))
     }
 
-    /// Subscribe to every uri given, and return the subscription's id.
+    /// Subscribe to the given URIs and return the subscription's id.
     ///
-    /// The newer protocol opens a subscription as a request that stays open, so this blocks for the
-    /// acknowledgment rather than for a response: the response never comes while the subscription
-    /// lives. The older one has no id and no acknowledgment, so it answers `null`.
+    /// A subscription stays open: its reply is the stream of notifications, so this blocks for the
+    /// acknowledgment the daemon must send first, not for a response. The older protocol has no id and
+    /// no acknowledgment, so its version returns `null`.
     #[cfg(feature = "modern")]
     pub fn watch(&mut self, uris: &[&str]) -> Value {
         self.next_id += 1;
@@ -334,7 +326,7 @@ impl Conn {
         panic!("the daemon never acknowledged the subscription");
     }
 
-    /// The same, for the build that serves the `initialize` era.
+    /// The same, for the older protocol: subscribe to each URI by name, and return `null`.
     #[cfg(not(feature = "modern"))]
     pub fn watch(&mut self, uris: &[&str]) -> Value {
         for uri in uris {
@@ -343,10 +335,11 @@ impl Conn {
         Value::Null
     }
 
-    /// End a subscription, the way this build's protocol ends one.
+    /// End a subscription by cancelling the request that opened it, then round-trip a `ping`.
     ///
-    /// The newer protocol cancels the request that opened it, and the older one drops the uris one at
-    /// a time. Both mean the same thing: nobody is watching any more.
+    /// A notification has no reply, so nothing here would otherwise say when the daemon had acted on it.
+    /// The daemon handles a notification on the thread that reads the connection, before it reads the
+    /// next line, so an answer to the `ping` proves the cancellation already happened.
     #[cfg(feature = "modern")]
     pub fn unwatch(&mut self, subscription: &Value, _uris: &[&str]) {
         self.send(&json!({
@@ -356,13 +349,10 @@ impl Conn {
         }));
         self.subscriptions.retain(|s| s != subscription);
 
-        // A notification gets no reply, so nothing here would say when the daemon had acted on it.
-        // The daemon handles a notification on the thread that reads the connection, before it reads
-        // the next line, so an answer to any later request proves the cancellation already happened.
         self.call("ping", json!({}));
     }
 
-    /// The same, for the build that serves the `initialize` era.
+    /// The same, for the older protocol: unsubscribe from each URI by name.
     #[cfg(not(feature = "modern"))]
     pub fn unwatch(&mut self, _subscription: &Value, uris: &[&str]) {
         for uri in uris {
@@ -375,11 +365,11 @@ impl Conn {
         self.pub_notifications.clear();
     }
 
-    /// Force a round trip, then assert that no update for `uri` arrived.
+    /// Force a round trip, then assert no update for `uri` arrived.
     ///
-    /// The daemon writes every message for a connection through one writer, in order, so a
-    /// notification the daemon had already decided to send is on the socket before the reply to this
-    /// request. Seeing the reply and no update is therefore evidence, not a guess.
+    /// The daemon writes every message for a connection through one writer, in order, so an update it
+    /// had already decided to send would be on the socket before the reply to this request. Seeing the
+    /// reply and no update is evidence, not a guess.
     pub fn expect_no_update(&mut self, uri: &str) {
         self.call("tools/list", json!({}));
         let seen: Vec<&Value> = self
@@ -395,26 +385,26 @@ impl Conn {
         );
     }
 
-    /// Close the write half, the way a one-shot pipe does when its input ends.
-    ///
-    /// The daemon still owes an answer to anything already sent, so the connection stays readable.
+    /// Close the write half, the way a one-shot pipe does when its input ends. The daemon still owes an
+    /// answer to anything already sent, so the connection stays readable.
     pub fn done_sending(&mut self) {
         self.stream
             .shutdown(std::net::Shutdown::Write)
             .expect("shutdown the write half");
     }
 
+    /// Write one message, with a trailing newline and nothing else added.
     pub fn send(&mut self, msg: &Value) {
         let mut line = msg.to_string().into_bytes();
         line.push(b'\n');
         self.stream.write_all(&line).expect("write");
     }
 
-    /// Block for whatever message arrives next. If the daemon is dead this panics instead of hanging.
+    /// Block for the next message. Panics if the daemon is dead, rather than hanging.
     ///
-    /// Every message is checked before it is returned, so a fault in the shape of a reply fails the
-    /// test that provoked it rather than the next one to look closely. This scaffolding once stayed
-    /// green while the daemon sent a result that every strict client refused.
+    /// Every message is checked before it is returned, so a malformed reply fails the test that
+    /// provoked it, not the next one to look closely. This harness once stayed green while the daemon
+    /// sent a result every strict client refused, which is what [`well_formed`] guards against now.
     pub fn recv(&mut self) -> Value {
         let mut line = String::new();
         let read = self.reader.read_line(&mut line).expect("read");
@@ -431,20 +421,15 @@ impl Conn {
         &self.pub_notifications
     }
 
-    /// Block - or after a bounded wait, panic - until a `notifications/resources/updated` for `uri`
-    /// turns up, already-seen ones included, and return it. This asserts a push existed; it does not
-    /// assume one.
-    ///
-    /// The message is parked as well as returned, so [`Conn::notifications`] stays a full record of
-    /// what the daemon sent.
+    /// Block, or after a bounded wait panic, until a `notifications/resources/updated` for `uri`
+    /// arrives, and return it. Already-seen notifications count. Each update must name one of this
+    /// connection's subscriptions, or a client reading one channel could not tell two of them apart.
     pub fn expect_update(&mut self, uri: &str) -> Value {
         let subscriptions = self.subscriptions.clone();
         let names = |v: &Value| {
             if v["method"] != "notifications/resources/updated" || v["params"]["uri"] != uri {
                 return false;
             }
-            // A notification must say which subscription asked for it, or a client reading one channel
-            // cannot tell two of them apart.
             let id = &v["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"];
             assert!(
                 subscriptions.is_empty() || subscriptions.contains(id),
@@ -468,15 +453,13 @@ impl Conn {
 }
 
 /// What must hold for every message the daemon writes, whichever protocol it serves.
+///
+/// No optional field may be null: `json!` renders `None` as null, and a strict client refuses a whole
+/// message over one such field, which reads as a dead server. And every result of the newer protocol
+/// must name its kind, which a client uses to tell a finished answer from one asking for more input.
 fn well_formed(msg: &Value) {
-    // A field that is optional in the schema must be absent, never null. `json!` renders `None` as
-    // `null` rather than dropping the key, and a strict client refuses the whole message over one
-    // such field - which reads as a dead server, with nothing to point at. Ours carry no null at all,
-    // so any null is that fault.
     no_nulls(msg, "");
 
-    // Every result of the newer protocol says what kind it is. A client uses it to tell a finished
-    // answer from one that is asking for more input.
     #[cfg(feature = "modern")]
     if let Some(result) = msg.get("result") {
         assert_eq!(
@@ -486,9 +469,9 @@ fn well_formed(msg: &Value) {
     }
 }
 
-/// A result the specification makes cacheable must say how long it stays fresh and who may keep it.
+/// A result the protocol makes cacheable must say how long it stays fresh and who may keep it.
 ///
-/// A strict client refuses one that arrives without them, and the first time this was missed only a
+/// A strict client refuses one that arrives without these, and the first time this was missing only a
 /// real client noticed. Checking it here means the harness notices instead.
 #[cfg(feature = "modern")]
 fn cacheable(method: &str, msg: &Value) {
@@ -520,6 +503,7 @@ fn cacheable(method: &str, msg: &Value) {
 #[cfg(not(feature = "modern"))]
 fn cacheable(_method: &str, _msg: &Value) {}
 
+/// Walk a message and panic at the first null, naming its path. An optional field must be absent.
 fn no_nulls(v: &Value, path: &str) {
     match v {
         Value::Null => panic!("`{path}` is null; an optional field must be absent instead"),

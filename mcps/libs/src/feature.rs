@@ -1,12 +1,10 @@
-//! Every MCP feature, once.
+//! The body of every MCP method, written once and shared by both protocol builds.
 //!
-//! The two dispatchers differ in their envelope - how a session opens, what a result is wrapped in,
-//! how a subscription starts - and in nothing else. What a `tools/list` *says*, what a prompt renders
-//! to, how a template matches a URI: all of that is the same work whichever protocol carries it, so it
-//! lives here and is written once.
-//!
-//! The names are MCP `2026-07-28`'s. `rpc_legacy.rs` translates at the edge where the older protocol
-//! disagrees, which is a much smaller job than a second copy of this file.
+//! `rpc.rs` and `rpc_legacy.rs` differ only in the envelope: how a connection opens, how a result is
+//! wrapped, how a subscription starts. The work inside - what `tools/list` returns, what a tool call
+//! answers, how a template matches a URI, how a list is paged - is the same whichever protocol carries
+//! it, so it lives here. The names follow the newer protocol, and `rpc_legacy.rs` adapts at the few
+//! points where the older one differs.
 
 use std::panic::{self, AssertUnwindSafe};
 
@@ -20,20 +18,24 @@ const STATUS_DESC: &str = "This backend's state, as a status card would show it.
 
 /// How many items one page of a list holds.
 ///
-/// Small on purpose. A per-user daemon serves a handful of everything, so a large page would mean the
-/// paging path never runs outside a test, and a path that never runs is a path that rots. A round trip
-/// costs about 46 µs here, and both clients follow the cursor without being asked, so the only thing a
-/// small page buys is that the code is exercised every time anybody lists anything.
+/// Deliberately small. A per-user daemon serves only a handful of tools or resources, so a larger page
+/// would fit every list in one response, and the code that fetches a second page would run only in
+/// tests. At three, an ordinary `tools/list` or `resources/list` spans more than one page. A round trip
+/// is about 46 microseconds, and both clients follow the cursor without being asked, so paging this
+/// often is cheap.
 pub(crate) const PAGE: usize = 3;
 
 pub(crate) const METHOD_NOT_FOUND: i32 = -32601;
 pub(crate) const INVALID_PARAMS: i32 = -32602;
 
-/// A JSON-RPC error on its way out. `data` is absent unless the specification defines a payload for
-/// the code, because an optional field that arrives as `null` is a type error.
+/// A JSON-RPC error being returned to the caller: a code, a message, and an optional data payload.
+/// This is a real protocol error, unlike a failing tool, which comes back as a normal result.
 ///
-/// `Debug` is the built-in derive, which is part of the compiler and pulls in no crate. The rule
-/// against derives is about `serde`'s, which would put `syn` in the build.
+/// `data` stays absent unless the protocol defines a payload for the code. An optional field sent as
+/// `null` is a type error, and a strict client rejects the whole message over it.
+///
+/// The `Debug` derive is fine here: it is built into the compiler and adds no crate. The rule this
+/// project keeps is against serde's derive macros, which would pull `syn` into the build.
 #[derive(Debug)]
 pub(crate) struct Fault {
     pub code: i32,
@@ -60,11 +62,12 @@ impl Fault {
     }
 }
 
-/// What this daemon can do, as a door reports it.
+/// The capabilities this door advertises.
 ///
-/// `listChanged` is deliberately absent everywhere. A door's tools, resources, templates and prompts
-/// are `const` slices, so none of those lists can change while the process lives, and a capability the
-/// daemon could never act on would be a claim it cannot meet.
+/// Tools, resource subscriptions, and logging are always on. Prompts appear only if the door has any,
+/// and completions only if it has prompts or templates - the two features that offer them. There is no
+/// `listChanged` anywhere: a door's lists are `const` slices and cannot change while the process runs,
+/// so advertising it would promise a notification the daemon can never send.
 pub(crate) fn capabilities(door: &Door) -> Value {
     let mut caps = json!({ "tools": {}, "resources": { "subscribe": true }, "logging": {} });
     if !door.prompts.is_empty() {
@@ -94,8 +97,8 @@ pub(crate) fn tools_list(door: &Door, params: &Value) -> Result<Value, Fault> {
                     "openWorldHint": t.hints.open_world,
                 },
             });
-            // Absent, not null. An optional field that arrives as `null` is a type error, and a strict
-            // client refuses the whole result over one.
+            // Omit these when absent; never send null. An optional field sent as null is a type error,
+            // and a strict client rejects the whole result over one.
             if let Some(title) = t.title {
                 entry["title"] = json!(title);
             }
@@ -108,11 +111,12 @@ pub(crate) fn tools_list(door: &Door, params: &Value) -> Result<Value, Fault> {
     Ok(listing(json!({ "tools": tools }), next))
 }
 
-/// Failure is data, not a fault. A failing tool comes back as a result whose `isError` is true, never
-/// as a JSON-RPC error, so the model can read why and pick a different move - a transport-level refusal
-/// would blind it. A *panicking* tool is treated the same way: `panic = "abort"` is deliberately not
-/// set and the call is caught here, so one bad tool degrades into a failed call instead of taking the
-/// connection - or the daemon - down with it.
+/// Run a tool and answer with its result.
+///
+/// A tool that returns `Err`, or panics, comes back as a normal result with `isError` set, never as a
+/// JSON-RPC error. The model reads the message and tries something else; a transport-level error would
+/// hide that from it. The call runs inside `catch_unwind`, and `panic = "abort"` is deliberately unset,
+/// so one panicking tool fails its own call rather than taking down the connection or the daemon.
 pub(crate) fn tools_call(door: &Door, params: &Value, wire: &Wire) -> Result<Value, Fault> {
     let name = params
         .get("name")
@@ -123,10 +127,10 @@ pub(crate) fn tools_call(door: &Door, params: &Value, wire: &Wire) -> Result<Val
     let tool = door.tools.iter().find(|t| t.name == name).ok_or_else(|| {
         Fault::new(
             INVALID_PARAMS,
-            // Deliberately the same answer whether the tool exists nowhere or merely lives on another
-            // door. Not for secrecy - the doors are not a boundary, and everything here is one user -
-            // but because "no such tool" is the honest truth from this connection's viewpoint, and
-            // hinting at a tool it cannot call serves nobody.
+            // The same answer whether the tool exists nowhere or lives on another door. A door is not a
+            // boundary and this is all one user, so the sameness is not for secrecy. From this
+            // connection, which sees only its own door's tools, "no such tool" is simply accurate, and
+            // naming a tool it cannot call would help nobody.
             format!("no such tool: {name}"),
         )
     })?;
@@ -145,11 +149,11 @@ pub(crate) fn tools_call(door: &Door, params: &Value, wire: &Wire) -> Result<Val
     })
 }
 
-/// One tool answer on the wire.
+/// Turn a tool's [`Out`] into the wire result, with `isError` set when the tool failed.
 ///
-/// Structured data is sent twice on purpose: once as `structuredContent`, and once serialised into a
-/// text block, because the specification says a tool that returns structured output should do both and
-/// a client that reads only `content` would otherwise see nothing.
+/// `Data` goes out twice: as `structuredContent`, and serialised into a text block. The protocol asks
+/// for both, and a client that reads only `content` would otherwise get nothing. `Link` becomes a
+/// `resource_link` the caller can follow to fetch the content itself.
 fn answered(out: Out, failed: bool) -> Value {
     let content = match &out {
         Out::Text(text) => json!([{ "type": "text", "text": text }]),
@@ -168,7 +172,7 @@ fn answered(out: Out, failed: bool) -> Value {
 // ---- resources and templates ----------------------------------------------------------------------
 
 pub(crate) fn resources_list(door: &Door, params: &Value) -> Result<Value, Fault> {
-    // The status resource is served on every door and listed first; a door's own resources follow.
+    // The status resource is served on every door, listed first, then the door's own resources.
     let status = Resourceish {
         uri: STATUS,
         name: STATUS_NAME,
@@ -235,8 +239,8 @@ pub(crate) fn resources_read<T: Mcp>(
         return Ok(contents(res.uri, res.mime, text));
     }
 
-    // A template is tried only after every exact URI, so a resource can never be shadowed by a shape
-    // that happens to match it.
+    // Templates are tried only after every exact URI. So a concrete resource is never shadowed by a
+    // template shape that happens to match its URI.
     for template in door.templates {
         if let Some(vars) = fill(template.uri, uri) {
             let text = guarded(uri, || (template.read)(&Ctx { args: &vars, wire }))?;
@@ -250,6 +254,8 @@ pub(crate) fn resources_read<T: Mcp>(
     ))
 }
 
+/// A resource flattened for listing. The status resource and a door's own resources share this shape,
+/// so `resources_list` can page them as one list.
 struct Resourceish {
     uri: &'static str,
     name: &'static str,
@@ -277,18 +283,21 @@ fn contents(uri: &str, mime: &str, text: String) -> Value {
     json!({ "contents": [{ "uri": uri, "mimeType": mime, "text": text }] })
 }
 
+/// Run a resource or template read, catching a panic. A failed read - `Err` or panic - is returned as
+/// a JSON-RPC fault, not as an `isError` result the way a tool failure is: a resource read has no model
+/// waiting to read the message and recover.
 fn guarded(uri: &str, read: impl FnOnce() -> Result<String, String>) -> Result<String, Fault> {
     panic::catch_unwind(AssertUnwindSafe(read))
         .unwrap_or_else(|_| Err(format!("reading `{uri}` panicked")))
         .map_err(|message| Fault::new(INVALID_PARAMS, message))
 }
 
-/// Match a concrete URI against a template such as `mcp://note/{id}` and pull the variables out.
+/// Match a concrete URI against a template such as `mcp://note/{id}`, and pull the variables out.
 ///
-/// This is the small part of RFC 6570 that a local daemon needs: a variable in braces stands for one
-/// run of characters, and everything else must match exactly. A variable never swallows a `/`, so
-/// `mcp://note/{id}` does not match `mcp://note/a/b`, and one template cannot quietly capture another
-/// one's namespace.
+/// This is the small part of RFC 6570 a local daemon needs: a `{name}` in braces stands for one run of
+/// characters, and everything else must match exactly. A variable never spans a `/`, so
+/// `mcp://note/{id}` matches `mcp://note/7` but not `mcp://note/a/b`, and one template cannot capture
+/// another's namespace.
 fn fill(template: &str, uri: &str) -> Option<Value> {
     let mut vars = serde_json::Map::new();
     let mut rest = uri;
@@ -301,7 +310,7 @@ fn fill(template: &str, uri: &str) -> Option<Value> {
         let name = &shape[open + 1..close];
         shape = &shape[close + 1..];
 
-        // The variable runs until whatever the template says comes next, or to the end.
+        // The variable runs up to whatever literal the template has next, or to the end.
         let end = match shape.find('{') {
             Some(next) => &shape[..next],
             None => shape,
@@ -364,8 +373,8 @@ pub(crate) fn prompts_get(door: &Door, params: &Value, wire: &Wire) -> Result<Va
         .find(|p| p.name == name)
         .ok_or_else(|| Fault::new(INVALID_PARAMS, format!("no such prompt: {name}")))?;
 
-    // A prompt is built for a person, not read by a model that can recover, so a missing argument is a
-    // fault rather than a result. The specification names the code.
+    // A required argument that is missing is a fault, not a result: a prompt is built for a person, and
+    // no model is waiting to read an error and recover. The protocol names the code.
     for arg in prompt.arguments.iter().filter(|a| a.required) {
         if args.get(arg.name).is_none() {
             return Err(Fault::new(
@@ -391,18 +400,18 @@ pub(crate) fn prompts_get(door: &Door, params: &Value, wire: &Wire) -> Result<Va
 
 // ---- completion --------------------------------------------------------------------------------------
 
-/// Suggestions for the argument somebody is part way through typing.
+/// Completions for the argument a person is part way through typing.
 ///
 /// The reference says what is being filled in: a prompt by name, or a resource template by its shape.
-/// Anything else, or a thing that offers no suggestions, answers with an empty list rather than an
-/// error - a client asks this on every keystroke, and a refusal it cannot act on would only be noise.
+/// Anything with no matching suggester answers with an empty list, not an error. A client asks this on
+/// every keystroke, so a refusal it cannot act on would only be noise.
 pub(crate) fn complete(door: &Door, params: &Value, wire: &Wire) -> Result<Value, Fault> {
     let reference = params.get("ref").unwrap_or(&Value::Null);
     let argument = params.get("argument").unwrap_or(&Value::Null);
     let typed = argument.get("value").and_then(Value::as_str).unwrap_or("");
 
-    // What the client has already filled in, plus the name of the argument being typed, so one
-    // function can answer for every argument a prompt takes.
+    // What the client has already filled in, plus the name of the argument being typed. So one suggest
+    // function can answer for every argument a prompt or template takes.
     let mut args = params
         .get("context")
         .and_then(|c| c.get("arguments"))
@@ -435,8 +444,8 @@ pub(crate) fn complete(door: &Door, params: &Value, wire: &Wire) -> Result<Value
         }
         None => Vec::new(),
     };
-    // The specification caps a response at a hundred, so the cap is applied here and no backend has to
-    // remember it.
+    // The protocol caps a completion response at 100. `total` reports the true count before the cap, so
+    // a client learns there was more even when it gets 100.
     let total = values.len();
     values.truncate(100);
 
@@ -451,8 +460,8 @@ pub(crate) fn complete(door: &Door, params: &Value, wire: &Wire) -> Result<Value
 
 // ---- status, and the parts every list shares ---------------------------------------------------------
 
-/// Adds what only the spine can compute to the backend's own status: name, version, and the number of
-/// open connections.
+/// Merge the three fields only the lib can know - name, version, and the number of open connections -
+/// into the backend's own `status()`.
 pub(crate) fn status_json<T: Mcp>() -> Value {
     let mut v = T::status();
     if let Some(obj) = v.as_object_mut() {
@@ -463,10 +472,11 @@ pub(crate) fn status_json<T: Mcp>() -> Value {
     v
 }
 
-/// Cut one page out of a list, and say where the next one starts.
+/// Cut one page out of a list, and say where the next page starts.
 ///
-/// A cursor is opaque to a client by contract, so it is simply where to resume. An unreadable one is a
-/// fault rather than a silent restart from the beginning, which would loop a paging client forever.
+/// The cursor is opaque to a client by contract, so here it is just the start index as a string. One
+/// that will not parse, or points past the end, is a fault - not a silent restart from the beginning,
+/// which would loop a paging client forever.
 fn paginate<'a, T>(items: &'a [T], params: &Value) -> Result<(&'a [T], Option<String>), Fault> {
     let from = match params.get("cursor").and_then(Value::as_str) {
         None => 0,
@@ -497,7 +507,8 @@ fn listing(mut result: Value, next: Option<String>) -> Value {
     result
 }
 
-/// The lowest level of log record a caller asked for, from wherever its protocol carries that.
+/// Parse the log level a caller asked for. `None` means it asked for nothing, and an unknown name is a
+/// fault. Both protocols carry the level, in different places, and both end up here.
 pub(crate) fn wanted_level(named: Option<&str>) -> Result<Option<Level>, Fault> {
     match named {
         None => Ok(None),
@@ -512,7 +523,7 @@ mod tests {
     use super::*;
 
     /// A template variable stands for one run of characters and never crosses a `/`, so one shape
-    /// cannot quietly capture another one's namespace.
+    /// cannot capture another one's namespace.
     #[test]
     fn a_template_matches_its_own_shape_and_nothing_else() {
         let vars = fill("mcp://note/{id}", "mcp://note/7").expect("matches");

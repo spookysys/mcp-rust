@@ -1,8 +1,7 @@
-//! What the demo exists to show: one minimal example of every MCP feature this workspace serves.
+//! Integration tests for the demo backend, each driving the real binary over a real socket.
 //!
-//! Every test drives the real binary over a real socket, and none of them names a protocol version.
-//! The suite runs twice - once for each build - and passing both ways is the evidence that a backend's
-//! source is the same whichever protocol carries it.
+//! No test names a protocol version. The suite runs once per build, and passing both ways is the proof
+//! that a backend's source is the same whichever protocol carries it.
 
 use mcp::json;
 use mcp::testing::Daemon;
@@ -13,7 +12,7 @@ fn daemon() -> Daemon {
     Daemon::start(env!("CARGO_BIN_EXE_demod"), "demo")
 }
 
-/// A connection that has opened and has one note in the notebook, which most tests want.
+/// A connected client with one note already written, which most tests want.
 fn with_a_note(d: &Daemon) -> mcp::testing::Conn {
     let mut c = d.connect();
     c.open();
@@ -21,19 +20,18 @@ fn with_a_note(d: &Daemon) -> mcp::testing::Conn {
     c
 }
 
+/// A new connection can open and call a tool. `open()` already checks the version on the wire, so this
+/// only checks that the daemon names itself and the write succeeds.
 #[test]
 fn a_fresh_connection_can_open_and_call_a_tool() {
     let d = daemon();
     let mut c = d.connect();
 
-    // `open()` speaks whichever protocol this build serves and checks the version on the wire, so the
-    // only thing left to assert here is that the daemon named itself.
     assert_eq!(c.open()["name"], "demo");
     assert!(c.text("write", json!({ "text": "buy milk" })).contains("0"));
 }
 
-/// One daemon per user is why this project exists: what one connection writes, another
-/// one can read, with no coordination between them.
+/// Two connections share one notebook. What the first writes, the second reads.
 #[test]
 fn the_notebook_is_shared_by_every_connection() {
     let d = daemon();
@@ -52,8 +50,8 @@ fn the_notebook_is_shared_by_every_connection() {
     );
 }
 
-/// A tool that declares an output schema must answer with data that fits it, and the lib sends that
-/// data twice: as `structuredContent`, and serialised into a text block for a client that reads only
+/// A tool that declares an output schema must answer with data that fits it, and the lib sends that data
+/// twice: as `structuredContent`, and serialised into a text block for a client that reads only
 /// `content`.
 #[test]
 fn a_tool_can_answer_with_structured_data_it_promised_the_shape_of() {
@@ -78,8 +76,8 @@ fn a_tool_can_answer_with_structured_data_it_promised_the_shape_of() {
     assert!(text.contains("buy milk"), "{text}");
 }
 
-/// A large thing travels by reference. The caller reads the uri when it wants the content, and nothing
-/// it may not need is copied into the answer.
+/// `latest` returns a link to the note, not its text. The test follows the link and reads the note it
+/// points to.
 #[test]
 fn a_tool_can_point_at_a_resource_instead_of_carrying_it() {
     let d = daemon();
@@ -90,10 +88,11 @@ fn a_tool_can_point_at_a_resource_instead_of_carrying_it() {
     assert_eq!(link["type"], "resource_link");
     assert_eq!(link["uri"], "mcp://note/0");
 
-    // The link is not decoration: the uri it names really is readable.
     assert_eq!(c.resource("mcp://note/0")["text"], "buy milk");
 }
 
+/// `fails` returns an error message. It comes back as a normal result with `isError` set, not a
+/// JSON-RPC error.
 #[test]
 fn a_failing_tool_answers_the_model_rather_than_breaking_the_call() {
     let d = daemon();
@@ -111,10 +110,10 @@ fn a_failing_tool_answers_the_model_rather_than_breaking_the_call() {
     );
 }
 
-/// A door is its tool list. Emptying the notebook is destructive, so it lives where a person reaches
-/// it and an agent does not.
+/// `clear` deletes every note, so it is only on the admin door. The bare door answers
+/// "no such tool: clear"; the admin door runs it.
 #[test]
-fn the_everyday_door_cannot_empty_the_notebook_and_the_admin_door_can() {
+fn the_bare_door_cannot_empty_the_notebook_and_the_admin_door_can() {
     let d = daemon();
     let mut agent = with_a_note(&d);
 
@@ -132,8 +131,8 @@ fn the_everyday_door_cannot_empty_the_notebook_and_the_admin_door_can() {
     );
 }
 
-/// One shape stands for many resources. The variables in the uri arrive as arguments, so a template
-/// read is written exactly like a tool.
+/// One template shape stands for many resources. The `{id}` arrives as an argument, and a URI the shape
+/// does not match is a fault.
 #[test]
 fn a_template_serves_one_resource_out_of_many() {
     let d = daemon();
@@ -148,6 +147,7 @@ fn a_template_serves_one_resource_out_of_many() {
     assert_eq!(missing["error"]["code"], -32602, "{missing}");
 }
 
+/// Completion works for both a template variable and a prompt argument, and it narrows as more is typed.
 #[test]
 fn a_template_and_a_prompt_both_suggest_while_you_type() {
     let d = daemon();
@@ -165,8 +165,8 @@ fn a_template_and_a_prompt_both_suggest_while_you_type() {
     assert_eq!(narrowed, vec!["1".to_owned()]);
 }
 
-/// A prompt is picked by a person, where a tool is called by the model. It answers with the messages
-/// to put into the conversation.
+/// A prompt is picked by a person and turns its arguments into the messages a client drops into the
+/// conversation.
 #[test]
 fn a_prompt_is_built_from_its_arguments() {
     let d = daemon();
@@ -189,8 +189,8 @@ fn a_prompt_is_built_from_its_arguments() {
     );
 }
 
-/// A prompt is built for a person, not read by a model that can recover, so a missing argument is a
-/// fault rather than a result.
+/// A missing required argument is a fault, not a result: a prompt is built for a person, with no model
+/// waiting to read an error and recover.
 #[test]
 fn a_prompt_refuses_to_build_without_the_argument_it_requires() {
     let d = daemon();
@@ -201,8 +201,8 @@ fn a_prompt_refuses_to_build_without_the_argument_it_requires() {
     assert!(reply["error"]["message"].as_str().unwrap().contains("`id`"));
 }
 
-/// Nothing is sent unless the caller asked for it. That is the same rule as a subscription, applied to
-/// one call: a tool may report freely, and a caller that said nothing hears nothing.
+/// A caller gets progress notes and log records only if it asked. The quiet caller gets neither; the
+/// asking caller gets both.
 #[test]
 fn a_long_call_reports_progress_and_talks_to_its_caller_only_when_asked() {
     let d = daemon();
@@ -229,8 +229,8 @@ fn a_long_call_reports_progress_and_talks_to_its_caller_only_when_asked() {
     assert_eq!(said[0]["params"]["level"], "info");
 }
 
-/// Once a caller has cancelled, the protocol forbids another word about that request. The reply the
-/// tool eventually produces is written to nobody.
+/// Once a caller cancels, the daemon sends nothing more about that request. The tool still finishes, but
+/// its reply is dropped instead of sent.
 #[test]
 fn a_cancelled_call_is_never_spoken_of_again() {
     let d = daemon();
@@ -250,8 +250,8 @@ fn a_cancelled_call_is_never_spoken_of_again() {
         "params": { "requestId": running },
     }));
 
-    // The connection is still good, and answering this proves the daemon read the cancellation: a
-    // notification is handled on the reader thread, before the next line is read.
+    // The connection is still good, and a ping answered here proves the daemon read the cancellation: it
+    // handles a notification on the reader thread, before it reads the next line.
     c.call("ping", json!({}));
     std::thread::sleep(std::time::Duration::from_millis(400));
     c.call("ping", json!({}));
@@ -264,8 +264,8 @@ fn a_cancelled_call_is_never_spoken_of_again() {
     assert_eq!(spoken, 0, "a cancelled call was answered anyway");
 }
 
-/// A subscription means somebody is watching. The daemon tells the watcher about a change somebody
-/// else made, and stops the moment the watching ends.
+/// A subscribed page is told about a change another connection made, and stops being told once it
+/// unsubscribes.
 #[test]
 fn a_page_hears_about_a_change_until_it_stops_watching() {
     let d = daemon();
@@ -286,6 +286,8 @@ fn a_page_hears_about_a_change_until_it_stops_watching() {
     page.expect_no_update(NOTES);
 }
 
+/// A change reaches only the connections that subscribed. A connection that watched nothing hears
+/// nothing.
 #[test]
 fn nobody_is_told_about_a_resource_they_did_not_subscribe_to() {
     let d = daemon();
@@ -300,6 +302,7 @@ fn nobody_is_told_about_a_resource_they_did_not_subscribe_to() {
     quiet.expect_no_update(NOTES);
 }
 
+/// The status card counts the connections that are open, and a closed one stops being counted.
 #[test]
 fn the_status_resource_counts_the_connections_that_are_really_open() {
     let d = daemon();
@@ -312,8 +315,8 @@ fn the_status_resource_counts_the_connections_that_are_really_open() {
         two.open();
         assert_eq!(two.resource(mcp::STATUS)["connections"], 2);
     }
-    // `two` is gone now; the registry must have noticed. A closed connection counted forever would be
-    // a ghost squatting in a slot.
+    // `two` has dropped now; the count must fall back to one. A closed connection counted forever would
+    // be a ghost squatting in a slot.
     for _ in 0..50 {
         if one.resource(mcp::STATUS)["connections"] == 1 {
             return;
@@ -323,12 +326,9 @@ fn the_status_resource_counts_the_connections_that_are_really_open() {
     panic!("a closed connection was still being counted");
 }
 
-/// End of input means "no more requests", never "I have gone". A one-shot pipe closes its write half
-/// the moment the input ends and then waits for the answer, which is how `echo ... | mcpcat demo` works
-/// and how the examples in the README are written.
-///
-/// This has been broken once, by treating end of input as a cancellation. Every reply was silently
-/// dropped and every one-shot command printed nothing.
+/// End of input means "no more requests", not "I have gone". A one-shot pipe closes its write half and
+/// then waits for the reply, so a half-closed connection is still owed its answer. This was broken once,
+/// by treating end of input as a cancellation, and every one-shot command printed nothing.
 #[test]
 fn a_client_that_has_finished_asking_still_gets_its_answer() {
     let d = daemon();
@@ -351,17 +351,15 @@ fn a_client_that_has_finished_asking_still_gets_its_answer() {
     }
 }
 
-/// A list too long for one page is answered in several, and a client follows the cursor to the end.
-///
-/// The page is deliberately small, so this is not a corner the daemon only reaches under test: every
-/// `tools/list` and `resources/list` the demo answers really is paginated.
+/// A list too long for one page is followed by its cursor to the end, each item exactly once. A cursor
+/// the daemon did not issue is refused rather than silently restarting, which would loop a client
+/// forever.
 #[test]
 fn a_list_that_does_not_fit_one_page_is_followed_by_its_cursor() {
     let d = daemon();
     let mut c = d.connect();
     c.open();
 
-    // The first page must offer a cursor, and it must not be the whole list.
     let first = c.call("resources/list", json!({}));
     let page = first["result"]["resources"].as_array().unwrap().len();
     let cursor = first["result"]["nextCursor"]
@@ -369,7 +367,6 @@ fn a_list_that_does_not_fit_one_page_is_followed_by_its_cursor() {
         .unwrap_or_else(|| panic!("the first page must offer a cursor: {first}"))
         .to_owned();
 
-    // Following it to the end must yield every resource exactly once, and no more pages.
     let uris: Vec<String> = c
         .list_all("resources/list", "resources")
         .iter()
@@ -384,21 +381,17 @@ fn a_list_that_does_not_fit_one_page_is_followed_by_its_cursor() {
         );
     }
 
-    // The last page must not invite another request.
     let last = c.call("resources/list", json!({ "cursor": cursor }));
     assert_eq!(last["result"].get("nextCursor"), None, "{last}");
 
-    // A cursor we did not issue is refused, rather than silently restarting from the beginning -
-    // which would loop a paging client forever.
     for bad in ["nonsense", "999"] {
         let reply = c.call("resources/list", json!({ "cursor": bad }));
         assert_eq!(reply["error"]["code"], -32602, "{bad}: {reply}");
     }
 }
 
-/// Real measurement where the plan only guessed: the full round trip - read, parse, dispatch, reply,
-/// write - over the genuine path, and a regression guard on top. Timings print with
-/// `cargo test -- --nocapture perf`.
+/// The full round trip - read, parse, dispatch, reply, write - over the real path, with a guard that
+/// fails if it regresses past a millisecond. Print the timing with `cargo test -- --nocapture perf`.
 #[test]
 fn a_tool_call_costs_well_under_a_millisecond() {
     let d = daemon();
@@ -424,8 +417,8 @@ fn a_tool_call_costs_well_under_a_millisecond() {
     );
 }
 
-/// One connection may hold several subscriptions, and every notification names the one that asked for
-/// it. The older protocol has a single implicit subscription, so this is the newer one's alone.
+/// One connection may hold several subscriptions, and every update names the one that asked for it. This
+/// is the newer protocol's alone; the older one has a single implicit subscription.
 #[test]
 #[cfg(feature = "modern")]
 fn two_subscriptions_on_one_connection_are_told_apart_by_their_id() {

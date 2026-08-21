@@ -1,14 +1,13 @@
 //! Who is connected, what each one is watching, and what each one has running.
 //!
-//! One entry per live connection, holding the sender its writer thread empties. On that entry sit the
-//! subscriptions it opened and the requests it still has in flight. That underlies the rule the whole
-//! design rests on: **a subscription is evidence someone is watching**. [`changed`] sends only to the
-//! subscriptions that asked, so when nobody is subscribed the daemon does no work for a page nobody
-//! has open.
+//! One [`Conn`] per live connection, holding the channel its writer thread drains. On it sit the
+//! subscriptions the connection opened and the requests it still has in flight. This is what
+//! [`changed`] rests on: it sends only to the subscriptions that asked for a URI, so with nobody
+//! subscribed the daemon does no work for a page nobody has open.
 //!
-//! A subscription carries the JSON-RPC id of the `subscriptions/listen` request that opened it. The
-//! `resources/subscribe` method of the older protocol has no such id, and its uris collect on the one
-//! entry whose id is `None`. One structure serves both dispatchers, so nothing here is built twice.
+//! One registry serves both protocols. A modern subscription carries the JSON-RPC id of the
+//! `subscriptions/listen` that opened it. The older `resources/subscribe` has no id, and its URIs
+//! collect on the one subscription whose id is `None`.
 
 use std::process;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -25,69 +24,68 @@ pub(crate) const SUBSCRIPTION_ID: &str = "io.modelcontextprotocol/subscriptionId
 
 /// One subscription on one connection.
 struct Listen {
-    /// The JSON-RPC id of the `subscriptions/listen` request that opened this subscription. A
-    /// JSON-RPC id is a string or a number, so it stays a [`Value`] and is never parsed into a
-    /// number. `None` marks the implicit subscription that `resources/subscribe` adds to, which has
-    /// no id and gets no `_meta`.
+    /// The JSON-RPC id of the `subscriptions/listen` that opened this, so each notification can name
+    /// it. `None` is the implicit subscription the older `resources/subscribe` adds to, which has no
+    /// id. It stays a [`Value`] because a JSON-RPC id may be a string or a number.
     id: Option<Value>,
     uris: Vec<String>,
 }
 
-/// One request this connection has running, and the flag that tells it to stop.
+/// One request in flight, and the flag that tells it to stop.
 struct Running {
     id: Value,
     cancelled: Arc<AtomicBool>,
 }
 
+/// One live connection.
 struct Conn {
     id: u64,
+    /// The channel this connection's writer thread drains. Every notification for the connection is
+    /// sent here.
     tx: Sender<Vec<u8>>,
     listens: Vec<Listen>,
     running: Vec<Running>,
-    /// The lowest level of log record this connection has asked for. Only the older protocol sets it,
-    /// with `logging/setLevel`; the newer one carries the level on each request instead, so this stays
-    /// empty there.
+    /// The lowest log level this connection asked for, set once by the older protocol's
+    /// `logging/setLevel`. The newer protocol carries the level on each request, so it stays `None`
+    /// there.
     #[cfg_attr(feature = "modern", allow(dead_code))]
     logging: Option<Level>,
 }
 
-/// A `Vec`, not a `HashMap`: `Vec::new` is `const`, so this `static` needs no `OnceLock`, no
-/// initialiser, and no dependency - and a per-user daemon never holds more than a handful of entries.
+/// A `Vec`, not a `HashMap`, so `Vec::new` can be `const`: the `static` needs no lazy init and no
+/// dependency, and a per-user daemon never holds more than a handful of connections.
 static CONNS: Mutex<Vec<Conn>> = Mutex::new(Vec::new());
 
-/// # Why a poisoned lock ends the process
+/// Take the registry lock. A poisoned lock aborts the process.
 ///
 /// A poisoned lock means a thread panicked while holding this registry, so what is behind it may be
-/// half-written. Rust gives that signal once and there is no way to earn the state back. Carrying on
-/// with data the language has just told us not to trust is how a small fault becomes a strange one an
-/// hour later.
+/// half-written. Rust signals that once, and there is no way to earn the state back, so the daemon
+/// stops rather than run on data it has just been told not to trust. Being strict is cheap here:
+/// systemd owns the sockets, they outlive the process, the service restarts, and every client
+/// reconnects.
 ///
-/// It is safe to be strict here, and it costs little: the sockets belong to systemd and outlive the
-/// process, the service restarts, and every client reconnects. Losing what was in memory is what a
-/// restart is *for*.
-///
-/// This is a different case from a tool that panics. That is one caller's logic error, on a thread
-/// that touched no shared state, and it comes back as a failed call - the daemon is shared by every
-/// agent session and the page, so one bad argument may not take everyone down. The line is drawn where
-/// the evidence is: a panic in a leaf call is confined, a panic that may have left shared state
-/// inconsistent is not.
+/// This is the opposite of a panicking tool, which is caught and comes back as a failed call. That
+/// panic is one caller's mistake on a thread that touched no shared state. A panic that may have left
+/// this registry inconsistent is not something the daemon can step over.
 fn conns() -> std::sync::MutexGuard<'static, Vec<Conn>> {
     CONNS.lock().unwrap_or_else(|_| {
         eprintln!(
             "mcp: a thread panicked while holding the connection registry, so its contents can no \
              longer be trusted. Stopping; systemd owns the sockets and will start a fresh daemon."
         );
-        // `abort`, not `exit`: this is the one failure worth a core dump, and it cannot run any
-        // cleanup that depends on the state we have just declared untrustworthy.
+        // abort, not exit: this is the one failure worth a core dump, and no cleanup should run on
+        // state the language has just called untrustworthy.
         process::abort()
     })
 }
 
+/// A fresh id for the next connection. Monotonic, so two connections never collide in the registry.
 pub(crate) fn next_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Add a connection to the registry.
 pub(crate) fn register(id: u64, tx: Sender<Vec<u8>>) {
     conns().push(Conn {
         id,
@@ -100,19 +98,18 @@ pub(crate) fn register(id: u64, tx: Sender<Vec<u8>>) {
 
 /// Drop a connection and everything recorded against it.
 ///
-/// This does **not** cancel what the connection still has running, and that is deliberate. The reader
-/// reaching end of input means the peer will send nothing more; it does not mean the peer has gone. A
-/// one-shot pipe closes its write half the moment the input ends and then waits for the answer, so
-/// treating that as a cancellation would throw away the reply it is sitting there waiting for.
-///
-/// Only [`cancel`] cancels, and only a client saying so out loud triggers it.
+/// This does not cancel what the connection still has running, and that is deliberate. Reaching the
+/// end of input means the peer will send nothing more; it does not mean the peer has gone. A one-shot
+/// pipe closes its write half the moment its input ends and then waits for the reply, so cancelling
+/// here would throw away the answer it is sitting there waiting for. Only [`cancel`] cancels, and only
+/// a client saying so out loud triggers it.
 pub(crate) fn forget(id: u64) {
     conns().retain(|c| c.id != id);
 }
 
-// ---- requests in flight ------------------------------------------------------------------------------
+// ---- requests in flight ---------------------------------------------------------------------------
 
-/// Record a request as running, and hand back the flag that tells it to stop.
+/// Record a request as in flight, and hand back the flag that tells it to stop.
 pub(crate) fn begin(conn: u64, id: &Value) -> Arc<AtomicBool> {
     let cancelled = Arc::new(AtomicBool::new(false));
     if let Some(c) = conns().iter_mut().find(|c| c.id == conn) {
@@ -124,11 +121,11 @@ pub(crate) fn begin(conn: u64, id: &Value) -> Arc<AtomicBool> {
     cancelled
 }
 
-/// The request has answered; take it off the list.
+/// Take a finished request off the in-flight list.
 ///
-/// Whether the reply may still be sent is answered by the flag the request thread has held all along,
-/// not by anything here. The connection's entry may already be gone - the peer can close its write
-/// half while the work is still running - and a reply owed to a half-closed connection is still owed.
+/// Whether its reply may still be sent is decided by the flag the request has held all along, not
+/// here. The connection's entry may already be gone - the peer can close its write half while the work
+/// runs - and a reply owed to a half-closed connection is still owed.
 pub(crate) fn finish(conn: u64, id: &Value) {
     if let Some(c) = conns().iter_mut().find(|c| c.id == conn)
         && let Some(at) = c.running.iter().position(|r| &r.id == id)
@@ -137,8 +134,9 @@ pub(crate) fn finish(conn: u64, id: &Value) {
     }
 }
 
-/// The caller has given up on a request, or on a subscription - the same notification names both,
-/// because both are requests.
+/// The caller gave up on a request, or on a subscription. One notification names both, because a
+/// subscription is a request too: this drops the matching subscription and flags the matching in-flight
+/// request to stop.
 pub(crate) fn cancel(conn: u64, id: &Value) {
     let mut conns = conns();
     let Some(c) = conns.iter_mut().find(|c| c.id == conn) else {
@@ -151,9 +149,9 @@ pub(crate) fn cancel(conn: u64, id: &Value) {
     }
 }
 
-// ---- logging -----------------------------------------------------------------------------------------
+// ---- logging --------------------------------------------------------------------------------------
 
-/// Remember what this connection asked to hear about, for the protocol that asks once.
+/// Remember the level this connection asked to hear, for the protocol that asks once.
 #[cfg(not(feature = "modern"))]
 pub(crate) fn set_level(conn: u64, level: Level) {
     if let Some(c) = conns().iter_mut().find(|c| c.id == conn) {
@@ -161,6 +159,7 @@ pub(crate) fn set_level(conn: u64, level: Level) {
     }
 }
 
+/// The level this connection asked to hear, or `None`.
 #[cfg(not(feature = "modern"))]
 pub(crate) fn level(conn: u64) -> Option<Level> {
     conns()
@@ -169,14 +168,13 @@ pub(crate) fn level(conn: u64) -> Option<Level> {
         .and_then(|c| c.logging)
 }
 
-// ---- subscriptions -----------------------------------------------------------------------------------
+// ---- subscriptions --------------------------------------------------------------------------------
 
 /// Register a subscription and acknowledge it, both under the one lock.
 ///
 /// The acknowledgment must be the first message the client sees on this subscription. A [`changed`] on
-/// another thread would otherwise arrive first, which the protocol forbids. `Sender::send` on an
-/// unbounded channel never blocks, so holding the lock across it is safe, and [`changed`] already sends
-/// while holding it.
+/// another thread could otherwise arrive first, which the protocol forbids. Sending into an unbounded
+/// channel never blocks, so holding the lock across the send is safe.
 #[cfg(feature = "modern")]
 pub(crate) fn listen(conn: u64, id: &Value, uris: Vec<String>) {
     let mut conns = conns();
@@ -191,11 +189,11 @@ pub(crate) fn listen(conn: u64, id: &Value, uris: Vec<String>) {
     let _ = c.tx.send(ack);
 }
 
-/// One `notifications/subscriptions/acknowledged` line.
+/// The `notifications/subscriptions/acknowledged` line for one subscription.
 ///
-/// It names only the notification types this daemon honours. A door's tools, resources and prompts are
-/// `const` slices and can never change, so a claim to `toolsListChanged` or `promptsListChanged` would
-/// be a claim the daemon could never meet. A type it does not serve is left out, never set false.
+/// It names only the notification types this daemon honours. A door's lists are `const` and never
+/// change, so claiming `toolsListChanged` would promise a notification the daemon can never send. A type
+/// it does not serve is left out, never set to false.
 #[cfg(feature = "modern")]
 fn acknowledged(id: &Value, uris: &[String]) -> Vec<u8> {
     let mut notifications = json!({});
@@ -209,7 +207,7 @@ fn acknowledged(id: &Value, uris: &[String]) -> Vec<u8> {
     }))
 }
 
-/// Add a uri to the connection's implicit subscription, creating that subscription on first use.
+/// Add a URI to this connection's implicit subscription, creating that subscription on first use.
 #[cfg(not(feature = "modern"))]
 pub(crate) fn subscribe(id: u64, uri: &str) {
     let mut conns = conns();
@@ -231,7 +229,7 @@ pub(crate) fn subscribe(id: u64, uri: &str) {
     }
 }
 
-/// Remove a uri from the connection's implicit subscription.
+/// Remove a URI from this connection's implicit subscription.
 #[cfg(not(feature = "modern"))]
 pub(crate) fn unsubscribe(id: u64, uri: &str) {
     if let Some(c) = conns().iter_mut().find(|c| c.id == id)
@@ -241,23 +239,22 @@ pub(crate) fn unsubscribe(id: u64, uri: &str) {
     }
 }
 
-/// Number of open connections - what a status card reports.
+/// How many connections are open. This is the number the status card reports.
 ///
-/// This is not a count of sessions. The protocol is stateless: a connection carries no conversation
-/// and no identity, one client may open several, and unrelated work may share one. What the daemon can
-/// honestly report is how many are open, so that is what it is called.
+/// Not a count of sessions: the protocol is stateless, one client may open several connections, and
+/// unrelated work may share one. What the daemon can honestly report is how many are open.
 pub(crate) fn connections() -> usize {
     conns().len()
 }
 
-/// Notify the subscribers of a resource that it changed. Cheap and safe to call often - with no
-/// subscribers the fan-out loop never runs - so err on the side of calling it.
+/// Tell every subscriber of `uri` that it changed. With no subscribers the loop does nothing, so a tool
+/// can call it whenever it might have changed the resource.
 ///
-/// One connection may hold several subscriptions, and each one that asked for this uri gets its own
-/// notification carrying its own id. That is what lets a client tell them apart on a single channel.
+/// One connection may hold several subscriptions, and each one that watches this URI gets its own
+/// notification carrying its own id. That is what lets a client tell them apart on one channel.
 pub fn changed(uri: &str) {
-    // A send into a closed channel simply fails; that connection's writer is already gone and
-    // `forget` is about to drop the entry.
+    // A send into a closed channel just fails; that connection's writer is already gone and `forget`
+    // is about to drop the entry.
     for c in conns().iter() {
         for l in c.listens.iter().filter(|l| l.uris.iter().any(|u| u == uri)) {
             let _ = c.tx.send(updated(uri, l.id.as_ref()));
@@ -265,9 +262,8 @@ pub fn changed(uri: &str) {
     }
 }
 
-/// One `notifications/resources/updated` line. The `_meta` is absent, never null, when the
-/// subscription has no id: an optional field that a strict client reads as a type error is how a
-/// whole message gets refused.
+/// One `notifications/resources/updated` line. The `_meta` is absent, never null, when the subscription
+/// has no id - an optional field a strict client would reject as a type error.
 fn updated(uri: &str, id: Option<&Value>) -> Vec<u8> {
     let mut params = json!({ "uri": uri });
     if let Some(id) = id {

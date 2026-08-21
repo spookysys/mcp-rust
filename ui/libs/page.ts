@@ -1,6 +1,6 @@
-// The free page every backend gets: a status card plus one form per tool on the door it opened, each
-// form built from that tool's own JSON Schema. Even a backend that ships no UI code at all still ends
-// up with a page worth using.
+// The free page every backend gets: a status card, plus one form per tool on the door it opens, each
+// form built from that tool's JSON Schema. A backend that ships no UI code of its own still gets a
+// usable page from this.
 
 import { statusCard } from "./card.ts";
 import { el, shell } from "./dom.ts";
@@ -14,11 +14,9 @@ export interface Page {
 }
 
 /**
- * Connect to one of a backend's doors - `admin` unless told otherwise - and render the free part of
- * its page.
+ * Connect to one of a backend's doors - `admin` unless told otherwise - and build the page.
  *
- * Views a form cannot express go in `extra`, in the manner of botparty: whatever it returns is
- * appended after the status card.
+ * A view a form cannot express goes in `extra`: whatever it returns is placed after the status card.
  */
 export async function page(
     backend: string,
@@ -33,9 +31,8 @@ export async function page(
 
         if (extra) main.append(await extra({ mcp, main }));
 
-        // Every tool on this door becomes a form, with nothing to filter and no marker to read: the
-        // admin door serves the knobs and only the knobs, so being listed here is what qualifies a
-        // tool. Anything else an agent should be doing lives behind a different door entirely.
+        // Every tool on this door becomes a form. There is nothing to filter: the admin door serves the
+        // settings tools and only those, so being listed here is what makes a tool a setting.
         const tools = await mcp.tools();
         if (tools.length) {
             main.append(el("h2", {}, "Settings"));

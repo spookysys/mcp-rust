@@ -1,5 +1,5 @@
 [Unit]
-Description=demo MCP - the admin door, where a person turns the knobs
+Description=demo MCP - the admin door, for clearing the notebook
 
 [Socket]
 ListenStream=%t/mcp-demo-admin.sock

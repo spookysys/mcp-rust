@@ -1,9 +1,10 @@
-//! Everything a backend shouldn't have to write: the sockets, systemd's passed-in file descriptors,
-//! the handshake, version negotiation, per-request concurrency, and every MCP method.
+//! The library every backend links against. It turns a declaration into a running MCP daemon.
 //!
-//! A backend implements [`Mcp`], declares its [`Door`]s, and calls [`run`] - that is the whole deal.
-//! **If a backend ever needs more than a literal and a function, this crate is the wrong place for
-//! that need, and this crate is what gets fixed.**
+//! A backend describes what it serves - doors, and the tools, resources, templates, and prompts on
+//! each - as `const` data and a few functions. This crate does the rest: it binds the sockets, takes
+//! the file descriptors systemd passes in, answers the handshake, negotiates the version, runs each
+//! request, and implements every MCP method. A backend writes a literal and a function, never a line
+//! of protocol. If it ever needs more than that, the gap is here, and this is the crate we fix.
 //!
 //! ```ignore
 //! const TOOLS: &[Tool] = &[
@@ -24,14 +25,15 @@
 //!
 //! # Two protocols, one API
 //!
-//! The names here are the ones MCP `2026-07-28` uses, because that is where the protocol is going.
-//! The daemon builds two ways and serves one of them: `rpc.rs` speaks `2026-07-28`, `rpc_legacy.rs`
-//! speaks the older `initialize` era, and the `modern` feature chooses. **Nothing a backend writes
-//! differs between them**, and no backend may read that feature.
+//! The daemon is built for one of two MCP protocols and serves that one. The types and methods here
+//! use the names from the newer protocol, `2026-07-28`, because that is where MCP is going. `rpc.rs`
+//! speaks it; `rpc_legacy.rs` speaks the older `initialize` era; the `modern` feature picks the build.
+//! A backend reads none of this and writes the same source either way.
 
 mod feature;
-// One dispatcher is compiled, never both, and neither ever asks which protocol a request is using:
-// the build already decided. `rpc_legacy.rs` says why the older one is still here and when it goes.
+// Exactly one dispatcher is compiled. The `modern` feature picks it, and neither dispatcher ever
+// checks the protocol at runtime, because the build has already settled it. `rpc_legacy.rs` records
+// why the older one still exists and when it can be deleted.
 #[cfg(feature = "modern")]
 mod rpc;
 #[cfg(not(feature = "modern"))]
@@ -49,43 +51,51 @@ pub use serde_json;
 pub use serde_json::{Value, json};
 pub use subs::changed;
 
-/// The one resource every door has for free: [`Mcp::status`], rendered as a page would see it.
+/// The status resource, served on every door without the backend declaring it.
 ///
-/// Signal a change here with [`changed`] and every subscribed page re-reads on its own. Nobody polls.
+/// Reading it returns the backend's [`Mcp::status`] fields plus three the lib fills in: `name`,
+/// `version`, and the number of open connections. A page subscribes to this URI; when a tool changes
+/// something the status card shows, it calls [`changed`] with this URI and the page re-reads. Nothing
+/// is on a timer.
 pub const STATUS: &str = "mcp://status";
 
-/// The surface a backend declares; the spine supplies every default. The one thing with no default is
-/// [`Mcp::doors`].
+/// What a backend declares.
+///
+/// `NAME`, `VERSION`, and [`doors`](Mcp::doors) have no default and must be given. `status` and
+/// `instructions` do have defaults, so a backend that needs neither leaves them out.
 pub trait Mcp {
-    /// Names more than the daemon: it becomes `mcp-<NAME>.service` and the stem of every socket.
+    /// The daemon's name, and the stem of every socket and unit: `mcp-<NAME>.sock`,
+    /// `mcp-<NAME>-<door>.sock`, and `mcp-<NAME>.service`.
     const NAME: &'static str;
-    /// Convention is `env!("CARGO_PKG_VERSION")`.
+    /// Reported to clients as the server version. Use `env!("CARGO_PKG_VERSION")`.
     const VERSION: &'static str;
 
     /// Every socket this backend listens on, and what each one serves.
     fn doors() -> &'static [Door];
 
-    /// Fields for the status card. Every page refresh reads this, so keep it cheap.
+    /// Extra fields to merge into the [`STATUS`] resource. Every page refresh reads this, so keep it
+    /// cheap. The default is empty, which still yields the name, version, and connection count.
     fn status() -> Value {
         json!({})
     }
 
-    /// Advice for the model, delivered with the server's identity. `None` to stay silent.
+    /// A note handed to the model with the server's identity, if the backend wants to say how to be
+    /// used. The default, `None`, sends nothing, and the lib omits the field rather than sending null.
     fn instructions() -> Option<&'static str> {
         None
     }
 }
 
-/// One socket into the daemon, and everything served on it.
+/// One socket, and everything served on it. Each door is a separate MCP.
 ///
-/// The suffix names the socket: `None` is the bare `mcp-<name>.sock`, `Some("admin")` is
-/// `mcp-<name>-admin.sock`. A backend need not have a bare door at all.
+/// The suffix is the socket name: `None` is the bare `mcp-<name>.sock`, and `Some("admin")` is
+/// `mcp-<name>-admin.sock`. A backend can declare any set of doors, with or without a bare one.
 ///
-/// **Nothing in this crate knows what "admin" means.** A door named `admin` is a convention among the
-/// people who write backends and the page that opens it, not a mode the lib implements. Each door is
-/// simply its own MCP: `mcpcat` dials it by name and an agent registers against the one it should
-/// have. Which door a connection arrived on is decided by the kernel, recorded nowhere on the wire and
-/// never re-confirmed, so there is nothing for a caller to claim or spoof.
+/// A connection may call only what its door lists. Nothing filters by who is calling, because the door
+/// a connection arrived on already decides what it may call, and the kernel fixed the door when it
+/// accepted the socket. No door here is privileged over another. That a door named `admin` tends to
+/// hold the settings tools is a habit of the backends and the Cockpit page; this crate never reads the
+/// name.
 pub struct Door {
     pub suffix: Option<&'static str>,
     pub tools: &'static [Tool],
@@ -105,22 +115,22 @@ impl Door {
         }
     }
 
-    /// Resources this door serves. [`STATUS`] is there anyway - leave it out.
+    /// Add resources to this door. [`STATUS`] is served without adding it, so leave it out.
     pub const fn reading(self, resources: &'static [Resource]) -> Door {
         Door { resources, ..self }
     }
 
-    /// Resource templates this door serves: one URI shape standing for many resources.
+    /// Add resource templates: URI shapes such as `mcp://note/{id}` that stand for many resources.
     pub const fn matching(self, templates: &'static [Template]) -> Door {
         Door { templates, ..self }
     }
 
-    /// Prompts this door offers to the person at the keyboard.
+    /// Add prompts, the slash commands a person picks.
     pub const fn asking(self, prompts: &'static [Prompt]) -> Door {
         Door { prompts, ..self }
     }
 
-    /// `mcp-<name>` or `mcp-<name>-<suffix>`, the stem both the socket and the unit are named from.
+    /// The name the socket and the unit share: `mcp-<name>`, or `mcp-<name>-<suffix>` for a named door.
     pub(crate) fn stem(&self, name: &str) -> String {
         match self.suffix {
             Some(suffix) => format!("mcp-{name}-{suffix}"),
@@ -131,12 +141,13 @@ impl Door {
 
 // ---- what a tool answers with ---------------------------------------------------------------------
 
-/// What a tool hands back when it succeeds.
+/// What a tool returns when it succeeds.
 ///
-/// Most tools need only `Ok("done".into())`. The other two exist because MCP has a place
-/// for them and both clients read it: [`Out::Data`] fills `structuredContent` so a caller gets JSON
-/// rather than prose, and [`Out::Link`] points at a resource instead of inlining it - the wire form of
-/// the rule that a large blob travels by path, never as base64.
+/// `Text` is the common case: a line for the model to read. `Data` carries JSON that fits the tool's
+/// output schema, and the lib sends it twice - as `structuredContent` and as a text rendering - so a
+/// client that reads either one gets the answer. `Link` returns a reference to a resource instead of
+/// its bytes, which is how a large payload stays out of the reply: the caller reads the URI only when
+/// it wants the content.
 pub enum Out {
     Text(String),
     Data(Value),
@@ -148,7 +159,7 @@ pub enum Out {
 }
 
 impl Out {
-    /// Point at a resource rather than carry it.
+    /// Return a reference to a resource, rather than its content.
     pub fn link(uri: impl Into<String>, name: impl Into<String>, mime: &'static str) -> Out {
         Out::Link {
             uri: uri.into(),
@@ -176,33 +187,37 @@ impl From<Value> for Out {
     }
 }
 
-/// A tool's return type. The `Err` branch is not an error in the JSON-RPC sense: it is delivered as a
-/// normal result whose `isError` flag is true, so the model can read the message and choose another
-/// move. Turn it into a transport-level failure instead and that choice is taken from it.
+/// The function behind a tool: it reads arguments from [`Ctx`] and returns an answer or an error.
+///
+/// The `Err` string is not a JSON-RPC error. The lib delivers it as an ordinary result with `isError`
+/// set, so the model reads the message and tries another move. A panic inside the tool is caught and
+/// delivered the same way, so one broken tool fails its own call and the daemon keeps running.
 pub type Call = fn(&Ctx) -> Result<Out, String>;
 
-/// What a resource or a template read hands back: the text of it.
+/// The function behind a resource or a template read. It returns the text of the resource.
 pub type Read = fn(&Ctx) -> Result<String, String>;
 
-/// Suggestions for an argument somebody is part way through typing.
+/// The function behind completion. It is given the [`Ctx`] and the text typed so far, and returns the
+/// candidates that match.
 pub type Suggest = fn(&Ctx, &str) -> Vec<String>;
 
 // ---- the things a door serves ---------------------------------------------------------------------
 
-/// One thing an agent (or a page) can do. Which agents can do it is settled by the [`Door`] it is
-/// declared on, so there is no flag here to say so.
+/// One tool a door offers. What may call it is settled by which door lists it, not by any field here.
 pub struct Tool {
     pub name: &'static str,
-    /// A label for a person to read. Set it with [`Tool::titled`]. `name` stays the identifier.
+    /// A label a person reads in a tool picker. Set it with [`Tool::titled`]. `name` stays the
+    /// identifier a caller uses.
     pub title: Option<&'static str>,
     pub description: &'static str,
-    /// JSON Schema for the arguments, evaluated when the tool is listed. The UI's config form is
-    /// generated from it too, so a per-property `description` is written once and shown twice.
+    /// JSON Schema for the arguments, evaluated when the tool is listed. A client reads it to learn how
+    /// to call the tool, and the Cockpit page builds its form from the same schema, so each argument is
+    /// described once.
     pub schema: fn() -> Value,
-    /// JSON Schema for [`Out::Data`], when the tool returns structured output. Set it with
-    /// [`Tool::returning`]. A tool that declares one **must** answer with data that fits it.
+    /// JSON Schema for [`Out::Data`], set with [`Tool::returning`]. Declare it only when the tool
+    /// returns structured data, and then the data it returns must fit it.
     pub output: Option<fn() -> Value>,
-    /// What the tool does to the world, for a client deciding whether to ask a person first.
+    /// What the tool does to the world, as advice to a client. See [`Hints`].
     pub hints: Hints,
     pub call: Call,
 }
@@ -225,8 +240,8 @@ impl Tool {
         }
     }
 
-    /// A label for a person, shown by a client that lists tools for someone to pick from. It never
-    /// changes what the tool is called: a caller still says `greet`, not "Greet Somebody".
+    /// Set a human label. It changes nothing about how the tool is called: a caller still says
+    /// `greet`, not "Greet Somebody".
     pub const fn titled(self, title: &'static str) -> Tool {
         Tool {
             title: Some(title),
@@ -234,7 +249,7 @@ impl Tool {
         }
     }
 
-    /// The shape of this tool's [`Out::Data`].
+    /// Declare the shape of the [`Out::Data`] this tool returns.
     pub const fn returning(self, output: fn() -> Value) -> Tool {
         Tool {
             output: Some(output),
@@ -242,31 +257,31 @@ impl Tool {
         }
     }
 
-    /// What the tool does to the world. See [`Hints`].
+    /// Declare what the tool does to the world. See [`Hints`].
     pub const fn doing(self, hints: Hints) -> Tool {
         Tool { hints, ..self }
     }
 }
 
-/// What a tool does to the world, so a client can decide whether to ask a person first.
+/// What a tool does to the world, so a client can decide whether to confirm with a person first.
 ///
-/// These are hints and never a boundary: they travel in the tool list, which is the server's own word
-/// for itself. A client is told to treat them as untrusted. Sort tools by what they do to the world
-/// anyway - a door whose tools cannot reach a network is a stronger statement than any flag.
+/// These are advice, not a guard. They ride in the tool list, which is the server describing itself,
+/// and a client is told not to trust them. The real guard is the door: put the tools that reach a
+/// network behind their own door, and an agent on another door cannot call them, hint or no hint.
 pub struct Hints {
-    /// The tool only reads. Nothing it does changes anything.
+    /// The tool changes nothing.
     pub read_only: bool,
-    /// The tool may remove or overwrite something. Only meaningful when `read_only` is false.
+    /// The tool can delete or overwrite. Read only when `read_only` is false.
     pub destructive: bool,
-    /// Calling it twice with the same arguments does the same as calling it once.
+    /// Calling it again with the same arguments has the same effect as calling it once.
     pub idempotent: bool,
-    /// It touches something outside this machine.
+    /// The tool reaches something off this machine.
     pub open_world: bool,
 }
 
 impl Hints {
-    /// Says nothing. A client then assumes the careful defaults: not read-only, destructive, and open
-    /// to the world.
+    /// No hints. A client then assumes the cautious reading: the tool writes, can destroy, is not
+    /// idempotent, and reaches the network. Those are the MCP defaults for a tool with no annotations.
     pub const NONE: Hints = Hints {
         read_only: false,
         destructive: true,
@@ -274,7 +289,7 @@ impl Hints {
         open_world: true,
     };
 
-    /// Reads and changes nothing, and stays on this machine.
+    /// Reads only, and touches nothing off this machine.
     pub const READS: Hints = Hints {
         read_only: true,
         destructive: false,
@@ -282,7 +297,7 @@ impl Hints {
         open_world: false,
     };
 
-    /// Changes something here, but removes nothing and reaches no network.
+    /// Changes something here, deletes nothing, and reaches no network.
     pub const WRITES: Hints = Hints {
         read_only: false,
         destructive: false,
@@ -290,7 +305,7 @@ impl Hints {
         open_world: false,
     };
 
-    /// Removes or overwrites something here.
+    /// Deletes or overwrites something here.
     pub const DESTROYS: Hints = Hints {
         read_only: false,
         destructive: true,
@@ -298,7 +313,7 @@ impl Hints {
         open_world: false,
     };
 
-    /// The same as `self`, but it reaches off this machine.
+    /// The same hints, but the tool also reaches off this machine.
     pub const fn networked(self) -> Hints {
         Hints {
             open_world: true,
@@ -307,15 +322,17 @@ impl Hints {
     }
 }
 
-/// Something a page or an agent can read, and a page can subscribe to, on whichever [`Door`]s list it.
+/// Something a door serves for reading, which a page can also subscribe to. It appears on whichever
+/// [`Door`]s list it.
 pub struct Resource {
     /// Conventionally `mcp://<something>`.
     pub uri: &'static str,
     pub name: &'static str,
-    /// A label for a person to read. Set it with [`Resource::titled`].
+    /// A label a person reads. Set it with [`Resource::titled`]; the identifier stays `name`.
     pub title: Option<&'static str>,
     pub description: &'static str,
-    /// `application/json` from [`Resource::new`]; anything else is a struct literal away.
+    /// `application/json` from [`Resource::new`]. Set another type in a struct literal when a resource
+    /// is not JSON.
     pub mime: &'static str,
     pub read: Read,
 }
@@ -337,7 +354,7 @@ impl Resource {
         }
     }
 
-    /// A label for a person. `name` stays the identifier.
+    /// Set a human label. The identifier stays `name`.
     pub const fn titled(self, title: &'static str) -> Resource {
         Resource {
             title: Some(title),
@@ -346,10 +363,12 @@ impl Resource {
     }
 }
 
-/// One URI shape standing for many resources, such as `mcp://note/{id}`.
+/// One URI shape that stands for many resources, such as `mcp://note/{id}`.
 ///
-/// A client fills in the braces and reads the result. The variables arrive in [`Ctx::args`] as an
-/// object, so a template read uses `ctx.str("id")` exactly as a tool reads an argument.
+/// A client fills in the braces and reads the result. The lib matches the concrete URI, pulls the
+/// variables out, and hands them to `read` in [`Ctx::args`], so a template read uses `ctx.str("id")`
+/// exactly as a tool reads an argument. A variable spans one path segment and never a `/`, so
+/// `mcp://note/{id}` matches `mcp://note/7` but not `mcp://note/7/extra`.
 pub struct Template {
     /// The shape, with each variable in braces: `mcp://note/{id}`.
     pub uri: &'static str,
@@ -358,8 +377,8 @@ pub struct Template {
     pub description: &'static str,
     pub mime: &'static str,
     pub read: Read,
-    /// Suggestions while somebody types a variable. It is given the variable's name in
-    /// [`Ctx::args`] alongside anything already filled in, and the part typed so far.
+    /// Completions while a variable is typed, set with [`Template::suggesting`]. It gets the other
+    /// variables in [`Ctx::args`] and the text typed so far.
     pub suggest: Option<Suggest>,
 }
 
@@ -388,7 +407,7 @@ impl Template {
         }
     }
 
-    /// Offer suggestions while somebody types one of the variables.
+    /// Offer completions while one of the variables is typed.
     pub const fn suggesting(self, suggest: Suggest) -> Template {
         Template {
             suggest: Some(suggest),
@@ -397,14 +416,14 @@ impl Template {
     }
 }
 
-/// A message a prompt is made of.
+/// One message in a [`Prompt`].
 pub struct Msg {
     pub role: &'static str,
     pub text: String,
 }
 
 impl Msg {
-    /// Words put in the person's mouth. Nearly every prompt is one of these.
+    /// A message spoken as the person. Almost every prompt message is one of these.
     pub fn user(text: impl Into<String>) -> Msg {
         Msg {
             role: "user",
@@ -412,7 +431,7 @@ impl Msg {
         }
     }
 
-    /// Words put in the model's mouth, to set up an exchange.
+    /// A message spoken as the model, to seed the exchange.
     pub fn assistant(text: impl Into<String>) -> Msg {
         Msg {
             role: "assistant",
@@ -421,7 +440,7 @@ impl Msg {
     }
 }
 
-/// One argument a [`Prompt`] takes.
+/// One argument a [`Prompt`] accepts.
 pub struct Arg {
     pub name: &'static str,
     pub title: Option<&'static str>,
@@ -439,7 +458,7 @@ impl Arg {
         }
     }
 
-    /// The prompt cannot be built without it.
+    /// The prompt is refused if this argument is missing, before its render function runs.
     pub const fn required(self) -> Arg {
         Arg {
             required: true,
@@ -455,17 +474,19 @@ impl Arg {
     }
 }
 
-/// A message template **a person** picks, as against a [`Tool`], which the model calls.
+/// A message template a person picks, where a [`Tool`] is what the model calls. A client shows it as a
+/// slash command.
 ///
-/// A client shows it as a slash command. The arguments arrive in [`Ctx::args`], so a prompt reads them
-/// the way a tool reads its own.
+/// The arguments arrive in [`Ctx::args`], read the same way a tool reads its own. A required argument
+/// that is missing is refused before `render` runs: a prompt is built for a person, and there is no
+/// model waiting to read an error result and recover.
 pub struct Prompt {
     pub name: &'static str,
     pub title: Option<&'static str>,
     pub description: &'static str,
     pub arguments: &'static [Arg],
     pub render: fn(&Ctx) -> Result<Vec<Msg>, String>,
-    /// Suggestions while somebody types an argument.
+    /// Completions while an argument is typed.
     pub suggest: Option<Suggest>,
 }
 
@@ -493,7 +514,7 @@ impl Prompt {
         }
     }
 
-    /// Offer suggestions while somebody types one of the arguments.
+    /// Offer completions while one of the arguments is typed.
     pub const fn suggesting(self, suggest: Suggest) -> Prompt {
         Prompt {
             suggest: Some(suggest),
@@ -504,7 +525,7 @@ impl Prompt {
 
 // ---- what a call can do while it runs --------------------------------------------------------------
 
-/// How serious a log record is. The list and the order are syslog's, which MCP adopts.
+/// The severity of a log record. The names and their order are syslog's, which MCP reuses.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Level {
     Debug,
@@ -546,40 +567,41 @@ impl Level {
     }
 }
 
-/// The channel back to the caller while a request is still running.
+/// The backend's channel to the caller during a call: progress, log records, and the cancel flag.
 ///
-/// It is `pub(crate)` on purpose: a backend reaches it only through [`Ctx`], so the two protocols can
-/// fill it differently without any backend noticing.
+/// It is `pub(crate)`, reached only through [`Ctx`]. The two protocol builds fill it differently - the
+/// newer one reads the log level from each request, the older one from a level set once with
+/// `logging/setLevel` - and because a backend never touches `Wire`, that difference never reaches it.
 pub(crate) struct Wire {
     pub tx: Sender<Vec<u8>>,
-    /// Present when the caller asked to be told about progress, and equal to what it asked with.
+    /// The token the caller sent to ask for progress, echoed on each progress note. `None` if the
+    /// caller did not ask.
     pub progress: Option<Value>,
-    /// The lowest level the caller wants to hear about, if it wants to hear anything.
+    /// The least severe level the caller wants to hear, or `None` if it wants no log records.
     pub logging: Option<Level>,
-    /// Set the moment the caller gives up, or its connection goes.
+    /// Set when the caller cancels, or its connection drops. A running tool watches it and stops.
     pub cancelled: Arc<AtomicBool>,
 }
 
-/// Per-invocation state for a single call. Persistent data lives in `static`s; none of it is here.
+/// The per-call handle every tool, resource, template, and prompt is given. It holds the parsed
+/// arguments and the channel back to the caller. Lasting state lives in the backend's own `static`s,
+/// never here.
 ///
-/// The lifetime is there for one payoff: `args` points straight at the request's parsed JSON rather
-/// than owning a copy.
-///
-/// There is deliberately nothing here naming the door. A tool that would behave differently on two
-/// doors is two tools, declared on the door each belongs to - which is the whole point of declaring
-/// doors, and it beats a branch inside one tool that nothing can see from the outside.
+/// The lifetime lets `args` borrow the request's parsed JSON instead of copying it. There is
+/// deliberately no door here: a tool that would act differently on two doors is two tools, one on each
+/// door, which is clearer than a branch inside one tool that no caller can see.
 pub struct Ctx<'a> {
-    /// The arguments, verbatim. `Value::Null` when the request carried none.
+    /// The arguments, as parsed JSON. `Value::Null` when the request carried none.
     ///
     /// A tool gets `params.arguments`, a prompt gets its own arguments, and a template read gets the
-    /// variables pulled out of the URI. One field, because they are the same thing to the code that
-    /// reads them.
+    /// variables pulled from the URI. One field, because the code that reads them treats all three the
+    /// same.
     pub args: &'a Value,
     pub(crate) wire: &'a Wire,
 }
 
 impl Ctx<'_> {
-    /// Read a required string argument; the error message names the missing key. Most tools open with
+    /// Read a required string argument, or return an error naming the missing key. Most tools open with
     /// this.
     pub fn str(&self, key: &str) -> Result<&str, String> {
         self.args
@@ -588,12 +610,12 @@ impl Ctx<'_> {
             .ok_or_else(|| format!("`{key}` is required and must be a string"))
     }
 
-    /// A present-but-optional string argument.
+    /// Read an optional string argument.
     pub fn opt_str(&self, key: &str) -> Option<&str> {
         self.args.get(key).and_then(Value::as_str)
     }
 
-    /// Read a required integer argument, or fail with the key named.
+    /// Read a required integer argument, or return an error naming the missing key.
     pub fn i64(&self, key: &str) -> Result<i64, String> {
         self.args
             .get(key)
@@ -601,19 +623,18 @@ impl Ctx<'_> {
             .ok_or_else(|| format!("`{key}` is required and must be a whole number"))
     }
 
-    /// True once the caller has given up, or its connection has gone.
+    /// True once the caller has cancelled, or its connection has dropped.
     ///
-    /// A call that runs for a long time should check this between steps and return early. A cheap one
-    /// never needs to. Nothing interrupts a thread: the daemon can only tell you, and it is up to the
-    /// tool to stop.
+    /// A long-running tool should check this between steps and return early. Nothing forces a thread to
+    /// stop: the daemon only sets the flag, and the tool decides when to honour it. A cheap tool can
+    /// ignore it.
     pub fn cancelled(&self) -> bool {
         self.wire.cancelled.load(Ordering::Relaxed)
     }
 
-    /// Report how far along this call is.
-    ///
-    /// `done` must grow with each report. `total` is the end, when it is known. Nothing is sent unless
-    /// the caller asked to be told, so a tool may call this freely.
+    /// Report how far along this call is. `done` should climb with each report, and `total` is the end
+    /// when it is known. Nothing is sent unless the caller asked for progress, so a tool can call this
+    /// freely.
     pub fn progress(&self, done: f64, total: Option<f64>, message: &str) {
         let Some(token) = &self.wire.progress else {
             return;
@@ -625,11 +646,11 @@ impl Ctx<'_> {
         self.notify("notifications/progress", params);
     }
 
-    /// Tell the caller something while the call is still running.
+    /// Send a log record to the caller while the call is still running.
     ///
-    /// The daemon's own stderr goes to the journal, which the agent that called never sees, so this is
-    /// the only way to say something to the caller mid-call. Nothing is sent unless the caller asked
-    /// for records at this level or below.
+    /// It is sent only if the caller asked for records this severe or worse. The daemon's own stderr
+    /// goes to the journal, which the calling agent never sees, so this is the one way a running tool
+    /// can say something to the agent that called it.
     pub fn log(&self, level: Level, message: &str) {
         let wanted = self.wire.logging.is_some_and(|lowest| level >= lowest);
         if !wanted {
@@ -650,10 +671,11 @@ impl Ctx<'_> {
     }
 }
 
-/// Serve `T` on its doors until the process dies; the type is `!` because it never returns.
+/// Serve `T` on its doors until the process ends. The return type is `!` because it never returns.
 ///
-/// A startup failure prints to stderr and exits - it never falls back. A daemon that is alive but not
-/// listening where `mcpcat` goes looking is harder to diagnose than one that is plainly down.
+/// If startup fails - a door with no unit, a socket another daemon already holds - it prints the reason
+/// and exits. It never limps on half-listening, which is harder to notice than a daemon that is plainly
+/// down.
 pub fn run<T: Mcp>() -> ! {
     sock::serve::<T>()
 }

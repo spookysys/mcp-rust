@@ -1,11 +1,12 @@
-//! All the install/uninstall/status chores live here as `cargo xtask <task>`, because the places
-//! things go are not guessable and should not have to be remembered: the daemons sit in `libexec`,
-//! off `PATH`; only the `.socket` units get enabled, never the service; and the Cockpit pages land
-//! somewhere else entirely. `cargo xtask install` is the whole manual.
+//! The install, uninstall, status, and verify chores, as `cargo xtask <task>`.
 //!
-//! The one invariant that keeps uninstall safe: every file name it touches is derived from a backend
-//! **in this workspace**. It therefore can never hit `mcp-signal.service` or anything else that merely
-//! shares the `mcp-` prefix, because there is no wildcard anywhere - every path is spelled out.
+//! The places things go are not guessable, so they live here instead of in your memory: a daemon goes in
+//! `~/.local/libexec/mcp`, off `PATH`; only the `.socket` units are enabled, never the service; and the
+//! Cockpit pages go somewhere else again. `cargo xtask install` is the whole procedure.
+//!
+//! One rule keeps uninstall safe: every filename it touches comes from a backend in this workspace, and
+//! there is no wildcard anywhere. So it can never remove a unit belonging to some other `mcp-` daemon on
+//! the machine.
 
 use std::fs;
 use std::io::Write;
@@ -68,26 +69,20 @@ fn main() -> ExitCode {
     }
 }
 
-// ---- where things go -----------------------------------------------------------------------------
+// ---- where things go ------------------------------------------------------------------------------
 
 fn home() -> PathBuf {
     PathBuf::from(std::env::var("HOME").expect("HOME"))
 }
 
-/// Where the daemons land. Deliberately not a `bin` dir: nothing here is for typing at a prompt, and a
-/// daemon that sits on `PATH` is one tab-complete away from a second copy of itself.
+/// Where the daemons go: `~/.local/libexec/mcp`. Off `PATH` on purpose - nobody runs a daemon by hand,
+/// and a daemon on `PATH` is one tab-complete away from a second copy of itself.
 fn libexec() -> PathBuf {
     home().join(".local/libexec/mcp")
 }
 
-/// Where `mcpcat` lands, which *is* a `bin` dir.
-///
-/// It is the one thing here a person types: dialling a door by hand is how you examine a daemon, and
-/// `mcpcat demo` beats pasting an absolute path every time. The daemons stay out of `PATH`, because
-/// nobody starts one by hand.
-///
-/// An agent registration still names it in full. An agent started from a desktop session may have
-/// almost no `PATH`, so the absolute path is the one that always works.
+/// Where `mcpcat` goes, which is a `bin` dir. It is the one thing here a person types, so it belongs on
+/// `PATH`.
 fn bin() -> PathBuf {
     match std::env::var_os("XDG_BIN_HOME") {
         Some(dir) => PathBuf::from(dir),
@@ -95,10 +90,12 @@ fn bin() -> PathBuf {
     }
 }
 
+/// Where the systemd user units go.
 fn units() -> PathBuf {
     home().join(".config/systemd/user")
 }
 
+/// Where the Cockpit pages go.
 fn cockpit() -> PathBuf {
     match std::env::var_os("XDG_DATA_HOME") {
         Some(dir) => PathBuf::from(dir).join("cockpit"),
@@ -106,16 +103,16 @@ fn cockpit() -> PathBuf {
     }
 }
 
+/// The workspace root. This crate sits one level down, in `xtask/`, so the root is its parent.
 fn root() -> PathBuf {
-    // This crate is a subdirectory of the workspace, so the root sits one level up.
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("workspace root")
         .to_path_buf()
 }
 
-/// Discovers all backends: sorted names of the `mcps/` subdirectories that carry a `Cargo.toml`,
-/// minus the shared `libs` crate.
+/// The backend names: every subdirectory of `mcps/` that has a `Cargo.toml`, minus the shared `libs`
+/// crate, sorted.
 fn backends() -> Vec<String> {
     let mut found: Vec<String> = fs::read_dir(root().join("mcps"))
         .expect("mcps/")
@@ -128,6 +125,8 @@ fn backends() -> Vec<String> {
     found
 }
 
+/// The backends a task acts on: the ones named on the command line, or all of them when none is named.
+/// A name that is not a backend stops the task.
 fn pick(named: &[String]) -> Vec<String> {
     if named.is_empty() {
         return backends();
@@ -139,7 +138,7 @@ fn pick(named: &[String]) -> Vec<String> {
     named.to_vec()
 }
 
-/// Which protocol a build serves.
+/// Which protocol a build serves. `verify` installs each in turn.
 #[derive(Clone, Copy, PartialEq)]
 enum Era {
     Legacy,
@@ -159,7 +158,7 @@ impl Era {
     }
 }
 
-/// What one client made of one door on one build.
+/// One line of the verify report: what one client made of one door on one build.
 struct Check {
     era: &'static str,
     client: &'static str,
@@ -169,11 +168,12 @@ struct Check {
 }
 
 impl Check {
+    /// Whether the client did what this build should make it do. "refuses, naming our version" is met
+    /// only when the refusal names `2026-07-28`, because that message is what an older-protocol client
+    /// can show a person.
     fn ok(&self) -> bool {
         match self.wanted {
             "connects" => self.saw.starts_with("connected"),
-            // The refusal is the feature: a client that cannot move forward must be told which
-            // version this server does speak, because that message is all it can show a person.
             "refuses, naming our version" => {
                 self.saw.starts_with("refused") && self.saw.contains("2026-07-28")
             }
@@ -182,12 +182,11 @@ impl Check {
     }
 }
 
-// ---- tasks ---------------------------------------------------------------------------------------
+// ---- tasks ----------------------------------------------------------------------------------------
 
+/// Build the daemons, place the binaries and units, enable the sockets, restart anything already
+/// running onto the fresh build, build the Cockpit pages, and print the registration lines.
 fn install(chosen: &[String], ui: bool, modern: bool) -> Result<(), String> {
-    // Which protocol a daemon serves is decided here and cannot be changed afterwards, so the choice
-    // is named out loud. A daemon built for the wrong era looks exactly like a working one until an
-    // agent fails to connect, which is the kind of quiet fault this project refuses everywhere else.
     match modern {
         true => {
             run("cargo", &["build", "--release", "--features", "modern"])?;
@@ -206,15 +205,14 @@ fn install(chosen: &[String], ui: bool, modern: bool) -> Result<(), String> {
     fs::create_dir_all(libexec()).map_err(|e| format!("{}: {e}", libexec().display()))?;
     fs::create_dir_all(units()).map_err(|e| format!("{}: {e}", units().display()))?;
 
-    // One front binary for them all, and the only one a person types.
     fs::create_dir_all(bin()).map_err(|e| format!("{}: {e}", bin().display()))?;
     place(&target.join("mcpcat"), &bin().join("mcpcat"), 0o755)?;
-    // Older installs put it beside the daemons. Clear that copy so `mcpcat` cannot mean two files.
+    // An older install put mcpcat beside the daemons. Remove that copy, so `mcpcat` names one file.
     let _ = fs::remove_file(libexec().join("mcpcat"));
 
     for name in chosen {
-        // The daemon carries a `d`, so the directory says which files are daemons and which is the
-        // one you dial. The package keeps the plain name; only the executable is `<name>d`.
+        // The daemon binary carries a `d`, so the install dir shows which files are daemons and which is
+        // `mcpcat`. The package keeps the plain name.
         let daemon = format!("{name}d");
         place(&target.join(&daemon), &libexec().join(&daemon), 0o755)?;
         for unit in unit_files(name) {
@@ -228,8 +226,8 @@ fn install(chosen: &[String], ui: bool, modern: bool) -> Result<(), String> {
 
     run("systemctl", &["--user", "daemon-reload"])?;
     for name in chosen {
-        // Socket units get enabled, services do not: the daemon wakes on the first connection and may
-        // exit when idle without anything being lost.
+        // Enable the sockets, not the service: the first connection starts the daemon, and it may exit
+        // when idle with nothing lost.
         let mut args = vec!["--user".to_owned(), "enable".to_owned(), "--now".to_owned()];
         args.extend(socket_units(name));
         run(
@@ -238,10 +236,9 @@ fn install(chosen: &[String], ui: bool, modern: bool) -> Result<(), String> {
         )?;
     }
 
-    // Bring the running state in line with the install - but never switch anything on. `try-restart`
-    // only acts on units that are already active, so a daemon the user deliberately stopped stays
-    // stopped. It does discard a daemon's in-memory state; that is the right outcome for now, since
-    // nothing persists it yet.
+    // Bring the running daemons onto the fresh binaries, but start nothing that was not already running.
+    // `try-restart` only touches active units, so a daemon you stopped stays stopped. It does discard a
+    // daemon's in-memory state, which is fine for now, since nothing persists it yet.
     for name in chosen {
         let _ = Command::new("systemctl")
             .args(["--user", "try-restart", &format!("mcp-{name}.service")])
@@ -258,8 +255,8 @@ fn install(chosen: &[String], ui: bool, modern: bool) -> Result<(), String> {
     println!("\nRegister with an agent:\n");
     let mcpcat = bin().join("mcpcat");
     for name in chosen {
-        // One line per door, because each door is its own MCP: register against the one that agent
-        // should have, not against all of them.
+        // One line per door, because each door is its own MCP. Register against the door an agent should
+        // have, not all of them.
         for unit in socket_units(name) {
             let target = match door_of(name, &unit) {
                 Some(door) => format!("{name}-{door}"),
@@ -277,13 +274,11 @@ fn install(chosen: &[String], ui: bool, modern: bool) -> Result<(), String> {
 
 /// Install each build in turn and ask the real clients what they make of it.
 ///
-/// The test suite drives the daemon with a client of our own, which proves the two builds behave the
-/// same but says nothing about what a third-party client does with the bytes. That gap is where the
-/// real faults have been: a missing caching field that only Claude Code noticed, and a client release
-/// that stopped probing. This closes the cheap half of it.
-///
-/// Only the checks that need no model are here - connect, handshake, list. Calling a tool and reading
-/// a resource stay manual, because they cost tokens and are not deterministic.
+/// `cargo test` drives the daemon with a client of ours, which proves the two builds behave the same but
+/// says nothing about what a third-party client does with the bytes. That is where the real faults have
+/// been: a caching field only Claude Code noticed was missing, and a client release that stopped probing.
+/// This closes the cheap half - connect, handshake, list. Calling a tool stays manual, because it costs
+/// tokens and is not deterministic.
 fn verify(chosen: &[String]) -> Result<(), String> {
     let mut checks = Vec::new();
 
@@ -340,8 +335,8 @@ fn targets(chosen: &[String]) -> Vec<String> {
 /// Wait until every door answers a request.
 ///
 /// Liveness is a protocol round trip, never "the process is running". Any reply counts, including a
-/// refusal: the two builds disagree about what a bare `ping` means, and either answer proves there is
-/// a daemon on the other end of the socket that `mcpcat` really reaches.
+/// refusal: the two builds disagree about what a bare `ping` means, and either answer proves a daemon is
+/// on the other end of the socket.
 fn answering(chosen: &[String]) -> Result<(), String> {
     for target in targets(chosen) {
         let mut last = "never started".to_owned();
@@ -364,6 +359,8 @@ fn answering(chosen: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Send one `ping` through `mcpcat` and return the reply. Dropping the stdin handle closes the write
+/// half, which is how `mcpcat` learns there is no more input.
 fn round_trip(target: &str) -> Result<String, String> {
     let mut child = Command::new(bin().join("mcpcat"))
         .arg(target)
@@ -373,7 +370,6 @@ fn round_trip(target: &str) -> Result<String, String> {
         .spawn()
         .map_err(|e| format!("cannot run mcpcat: {e}"))?;
 
-    // Dropping the handle closes the write half, which is how `mcpcat` learns there is no more input.
     child
         .stdin
         .take()
@@ -389,7 +385,8 @@ fn round_trip(target: &str) -> Result<String, String> {
     }
 }
 
-/// Register every door with Claude Code in a scratch directory, ask it, then take them away again.
+/// Register every door with Claude Code in a scratch directory, ask it to list them, then remove them
+/// again.
 fn ask_claude(chosen: &[String], era: Era, checks: &mut Vec<Check>) {
     let Some(claude) = which("claude") else {
         println!("  claude: not installed, skipping");
@@ -413,9 +410,9 @@ fn ask_claude(chosen: &[String], era: Era, checks: &mut Vec<Check>) {
 
     let mut listing = Command::new(&claude);
     listing.current_dir(&dir).args(["mcp", "list"]);
-    // The newer protocol is behind this in Claude Code 2.1.238: without it the client sends
-    // `initialize` and never probes, so it cannot reach a modern build at all. Against the older build
-    // it is left unset on purpose, because that is what somebody gets without knowing about the flag.
+    // Claude Code 2.1.238 hides the newer protocol behind this: without it the client sends `initialize`
+    // and never probes, so it cannot reach a modern build. Left unset for the older build, which is what
+    // a person gets without knowing about the flag.
     if era.modern() {
         listing.env("MCP_PROTOCOL_NEGOTIATION", "auto");
     }
@@ -445,6 +442,7 @@ fn ask_claude(chosen: &[String], era: Era, checks: &mut Vec<Check>) {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Read one door's line out of `claude mcp list`: connected, refused with the reason, or not listed.
 fn read_claude(said: &str, door: &str) -> String {
     let Some(line) = said.lines().find(|l| l.starts_with(&format!("{door}: "))) else {
         return "not listed".to_owned();
@@ -455,8 +453,8 @@ fn read_claude(said: &str, door: &str) -> String {
     }
 }
 
-/// Ask OpenCode about what it already has registered. Its servers live in the user's own
-/// configuration, so this reads and never writes: a door nobody registered is reported as such.
+/// Ask OpenCode about the doors it already has registered. Its servers live in the user's own config, so
+/// this reads and never writes: a door nobody registered is reported as such and skipped.
 fn ask_opencode(chosen: &[String], era: Era, checks: &mut Vec<Check>) {
     let Some(opencode) = which("opencode") else {
         println!("  opencode: not installed, skipping");
@@ -477,8 +475,8 @@ fn ask_opencode(chosen: &[String], era: Era, checks: &mut Vec<Check>) {
             era: era.label(),
             client: "opencode",
             door,
-            // OpenCode speaks only the older protocol, so a modern build must turn it away - and the
-            // refusal has to name the version, or the person reading it learns nothing.
+            // OpenCode speaks only the older protocol, so a modern build must turn it away, and the
+            // refusal has to name the version or the person reading it learns nothing.
             wanted: match era {
                 Era::Legacy => "connects",
                 Era::Modern => "refuses, naming our version",
@@ -488,16 +486,16 @@ fn ask_opencode(chosen: &[String], era: Era, checks: &mut Vec<Check>) {
     }
 }
 
+/// Read one door's status out of `opencode mcp list`. The reason for a refusal sits on the next line,
+/// behind the box-drawing the listing is made of.
 fn read_opencode(said: &str, door: &str) -> String {
     let mut lines = said.lines().peekable();
     while let Some(line) = lines.next() {
         let word: Vec<&str> = line.split_whitespace().collect();
-        // `●  ✓ demo connected`, once the colour has been stripped out.
         if word.len() >= 3 && word[2] == door && (word[1] == "✓" || word[1] == "✗") {
             if word[1] == "✓" {
                 return "connected".to_owned();
             }
-            // The reason sits on the next line, behind the box drawing the listing is made of.
             let why = lines
                 .peek()
                 .map(|l| l.trim_matches(|c: char| c.is_whitespace() || c == '│'))
@@ -508,10 +506,8 @@ fn read_opencode(said: &str, door: &str) -> String {
     "not registered".to_owned()
 }
 
-/// The last readable part of a line, for a message that has a path or a marker in front of it.
-///
-/// The separator is an em dash because Claude Code writes one. It is the only em dash in this tree,
-/// and it is here as data rather than as prose: change it and the reason stops being read.
+/// The last readable part of a line, after a path or a marker in front of it. The separator is an em
+/// dash because Claude Code writes one. It is here as data, not prose, so do not change it.
 fn tail(line: &str) -> String {
     line.rsplit("\u{2014} ")
         .next()
@@ -520,7 +516,7 @@ fn tail(line: &str) -> String {
         .to_owned()
 }
 
-/// Drop the colour codes, so a status line can be read as words.
+/// Strip the ANSI colour codes, so a status line reads as words.
 fn plain(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars();
@@ -539,9 +535,11 @@ fn plain(text: &str) -> String {
     out
 }
 
+/// Reverse an install: disable and remove the sockets and units, remove the daemon and its page, and
+/// remove `mcpcat` once no backend still needs it. Every name comes from this workspace, so nothing here
+/// can touch another `mcp-` daemon.
 fn uninstall(chosen: &[String]) -> Result<(), String> {
     for name in chosen {
-        // Already-absent units and files are fine: note it, skip it, keep removing the rest.
         let mut args = vec![
             "--user".to_owned(),
             "disable".to_owned(),
@@ -557,7 +555,7 @@ fn uninstall(chosen: &[String]) -> Result<(), String> {
         remove(&cockpit().join(name));
     }
 
-    // `mcpcat` survives as long as any remaining backend still shuttles traffic through it.
+    // Keep `mcpcat` while any other installed backend still dials through it.
     let left: Vec<String> = backends()
         .into_iter()
         .filter(|b| !chosen.contains(b))
@@ -572,6 +570,7 @@ fn uninstall(chosen: &[String]) -> Result<(), String> {
     run("systemctl", &["--user", "daemon-reload"])
 }
 
+/// Print what is installed, enabled, and running, one row per backend.
 fn status(chosen: &[String]) -> Result<(), String> {
     let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_default();
     println!(
@@ -581,13 +580,13 @@ fn status(chosen: &[String]) -> Result<(), String> {
     for name in chosen {
         let installed = libexec().join(format!("{name}d")).exists();
         let units = socket_units(name);
-        // Every door must be up. One dead socket is the whole daemon refusing to start, so reporting
-        // a partial set as healthy would be the exact lie this column exists to prevent.
+        // Every door must be up. The daemon refuses to start unless it is handed all of them, so a
+        // partial set is not "half working" - report it as not up.
         let sockets = !units.is_empty() && units.iter().all(|u| is_active(u));
         let daemon = is_active(&format!("mcp-{name}.service"));
         let page = cockpit().join(name).join("index.html").exists();
 
-        // A door is listed by name, with a mark when its socket file is actually there.
+        // A door is listed by name, with `!` when its socket file is missing.
         let doors: Vec<String> = units
             .iter()
             .map(|unit| {
@@ -615,14 +614,13 @@ fn status(chosen: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-// ---- plumbing ------------------------------------------------------------------------------------
+// ---- plumbing -------------------------------------------------------------------------------------
 
 /// Every unit a backend ships, read from its own `deploy/` directory.
 ///
-/// Enumerated rather than spelled out because the number of doors is the backend's business, not
-/// ours. The invariant that keeps uninstall safe is untouched: these names come from a directory
-/// **in this workspace**, so nothing here can ever name a unit belonging to some other `mcp-` daemon
-/// on the machine, and there is still no wildcard pointed at `~/.config/systemd/user/`.
+/// Reading them from the workspace, rather than spelling them out, lets a backend grow doors without this
+/// code changing. It is also the invariant that keeps uninstall safe: these names come from a directory
+/// in this workspace, so nothing here can ever name a unit belonging to another `mcp-` daemon.
 fn unit_files(name: &str) -> Vec<String> {
     let dir = root().join(format!("mcps/{name}/deploy"));
     let mut found: Vec<String> = fs::read_dir(&dir)
@@ -635,7 +633,7 @@ fn unit_files(name: &str) -> Vec<String> {
     found
 }
 
-/// Just the socket units - the ones that get enabled, and the ones a door is reached through.
+/// Just the `.socket` units: the ones that get enabled, and the ones a door is reached through.
 fn socket_units(name: &str) -> Vec<String> {
     unit_files(name)
         .into_iter()
@@ -643,8 +641,8 @@ fn socket_units(name: &str) -> Vec<String> {
         .collect()
 }
 
-/// The door behind a socket unit: `mcp-botparty-admin.socket` is `Some("admin")`, and the bare
-/// `mcp-botparty.socket` is `None`.
+/// The door behind a socket unit: `mcp-demo-admin.socket` is `Some("admin")`, and the bare
+/// `mcp-demo.socket` is `None`.
 fn door_of(name: &str, unit: &str) -> Option<String> {
     unit.strip_suffix(".socket")?
         .strip_prefix(&format!("mcp-{name}"))?
@@ -652,13 +650,11 @@ fn door_of(name: &str, unit: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Install a file by copying it to a scratch name next to the target and renaming over the target -
-/// never by writing the destination directly.
+/// Install a file by copying it to a scratch name beside the target and renaming over the target.
 ///
-/// Direct overwrite is not merely riskier, it often cannot work at all: writing over a *running*
-/// binary fails with `ETXTBSY`. Rename sidesteps that, since it only unlinks a directory entry and
-/// leaves the process holding the inode alone. It is also atomic, so an interrupted install can never
-/// strand a half-written file in the target slot.
+/// Writing the destination directly can fail outright: overwriting a running binary gives `ETXTBSY`.
+/// Rename avoids that, since it only replaces a directory entry, and it is atomic, so an interrupted
+/// install never leaves a half-written file in the target slot.
 fn place(from: &Path, to: &Path, mode: u32) -> Result<(), String> {
     let staged = to.with_extension("xtask-new");
     fs::copy(from, &staged)
@@ -670,6 +666,7 @@ fn place(from: &Path, to: &Path, mode: u32) -> Result<(), String> {
     Ok(())
 }
 
+/// Remove a file or directory. Something already gone is not an error; it is skipped in silence.
 fn remove(path: &Path) {
     let outcome = if path.is_dir() {
         fs::remove_dir_all(path)
@@ -779,7 +776,7 @@ demo-admin: /home/you/.local/bin/mcpcat demo-admin - ✘ Failed to connect — -
         assert_eq!(plain("plain text"), "plain text");
     }
 
-    /// The expectations are what make this a check rather than a printout, so they are asserted too.
+    /// The expectations are what make this a check and not a printout, so they are checked too.
     #[test]
     fn an_expectation_is_only_met_by_the_right_answer() {
         let check = |wanted, saw: &str| Check {
@@ -793,8 +790,6 @@ demo-admin: /home/you/.local/bin/mcpcat demo-admin - ✘ Failed to connect — -
         assert!(!check("connects", "refused - anything").ok());
         assert!(!check("connects", "not listed").ok());
 
-        // A refusal only counts if it says which version the server does speak. That message is all a
-        // client of the older era can show a person, so an empty one is a failure.
         assert!(
             check(
                 "refuses, naming our version",

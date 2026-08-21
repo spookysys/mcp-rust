@@ -1,53 +1,37 @@
-//! `mcpcat` connects an MCP client to a daemon that listens on a Unix socket.
+//! Relay between a client's stdio and a daemon's Unix socket.
 //!
-//! It does the same work as `ncat -U <socket>`, but it is smaller. Use it when a client can start a
-//! program but cannot open a socket.
+//! An MCP client can start a program and talk to it over stdio. It cannot open a Unix socket. The
+//! daemons in this project listen on a Unix socket. This program connects the two: it reads stdin
+//! and writes it to the socket, and it reads the socket and writes it to stdout.
 //!
 //! # Why this program is necessary
 //!
-//! The MCP specification has two standard transports: stdio and Streamable HTTP. The specification
-//! also says that the stdio message format operates without changes over a Unix socket:
+//! MCP has two standard transports: stdio and Streamable HTTP. The specification also says the
+//! stdio wire format works without change over a Unix socket. A Unix socket is therefore a
+//! permitted transport, but a custom one. A client can support it, and no client this project uses
+//! does. This program supplies the missing part. When a client can open a Unix socket, you can
+//! delete this program.
 //!
-//! > The wire format (one newline-delimited JSON-RPC message per line over a reliable bidirectional
-//! > byte stream) works unchanged over Unix domain sockets, TCP connections, or any similar channel.
+//! # Why not ncat or socat
 //!
-//! A Unix socket is thus a permitted transport, but it is a custom transport. A client can support
-//! one, and no client that this project uses does. This program supplies the missing part. When a
-//! client can open a Unix socket, delete this program.
-//!
-//! # Why not `ncat` or `socat`
-//!
-//! Both programs do this work correctly. `ncat -U <socket>` needs no options. `socat` needs the
-//! `-t60` option, because `socat` closes the connection 0.5 seconds after the input ends. A tool
-//! that operates for more time than that loses its result. Do not use the `ncat --no-shutdown`
-//! option: `ncat` then does not close the write half, the daemon does not see the end of the input,
-//! and the client stops.
-//!
-//! This program is smaller than both. These are the measured values for one session:
-//!
-//! | program | PSS | libraries |
-//! |---|---|---|
-//! | `mcpcat` | 0.6 MB | 4 |
-//! | `socat -t60` | 1.3 MB | 8 |
-//! | `ncat -U` | 2.9 MB | 12 |
+//! `ncat -U <socket>` does the same work, and `socat -t60 STDIO UNIX-CONNECT:<socket>` does too.
+//! This program is smaller. One connection costs 0.6 MB PSS, against 1.3 MB for socat and 2.9 MB
+//! for ncat. That difference in size is why we keep our own program instead of ncat.
 //!
 //! # Rules
 //!
-//! Three properties are necessary. If you weaken one, the design fails:
+//! Three properties must hold. The design fails if you weaken one.
 //!
-//! * This program does not read the messages. Thus it cannot damage a message, change the sequence
-//!   of the messages, or discard one. The socket that accepts the connection selects which tools the
-//!   connection can use. Each door of a backend is a different socket with a different name, and
-//!   `mcpcat liebefechten-caption` is the full mechanism.
-//! * If the daemon stops during a call, this program does not conceal it. The socket closes, the
-//!   process exits, the output closes, and the calls of the client fail. The calls do not stop and
-//!   wait. A more agreeable result would be incorrect data.
-//! * The output carries the bytes of the daemon and no other bytes. One incorrect `println!` makes
-//!   the protocol data unusable. Send diagnostic messages to the error output, which the client
-//!   captures or ignores.
+//! - This program does not read the messages. It cannot damage a message, change the order, or
+//!   drop one. The socket that accepts the connection decides which tools the connection sees.
+//! - If the daemon stops during a call, this program does not hide it. The socket closes, the
+//!   process exits, stdout closes, and the client fails its pending calls. If this program invented
+//!   a nicer answer instead, the client would act on false data.
+//! - Only the daemon's bytes reach stdout. One wrong `println!` corrupts the stream. Diagnostic
+//!   messages go to stderr, which the client captures or ignores.
 //!
-//! The exit codes are the same as the `ncat` exit codes: 0 for no error, 1 for a connection error,
-//! and 2 for an incorrect command line.
+//! The exit codes are the ncat exit codes: 0 for no error, 1 for a connection error, 2 for a
+//! command line error.
 
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
@@ -76,7 +60,8 @@ line error.
   mcpcat -U /run/user/1000/mcp-botparty.sock
 ";
 
-/// A whole reply usually fits in one read, because this equals the kernel's default pipe capacity.
+/// The buffer size for one read. 64 KiB is the default Linux pipe capacity, so a whole reply
+/// usually arrives in one read.
 const CHUNK: usize = 64 * 1024;
 
 fn main() {
@@ -85,7 +70,7 @@ fn main() {
         Args::Help => return print!("{USAGE}"),
         Args::Usage => {
             eprint!("{USAGE}");
-            process::exit(2) // 2 is reserved for usage slips, kept apart from the 1 every later failure gets
+            process::exit(2)
         }
     };
 
@@ -102,9 +87,8 @@ enum Args {
     Usage,
 }
 
-/// Reads the command line. `-U` is accepted because `ncat` uses it, so that a command written for
-/// `ncat` also operates here. Any other option, or a second target, is an error: the caller is
-/// confused, and this program must not select one of the possible meanings for them.
+/// Reads the command line. `-U` is accepted because ncat uses it, so a command written for ncat
+/// also works here. Any other option, or a second target, is a usage error.
 fn parse(args: impl Iterator<Item = String>) -> Args {
     let mut target = None;
     let mut after_u = false;
@@ -122,25 +106,25 @@ fn parse(args: impl Iterator<Item = String>) -> Args {
         }
     }
     match target {
-        // `-U` with no path after it is as incomplete as no argument at all.
+        // `-U` with no path after it is incomplete, the same as no argument at all.
         Some(target) if !after_u => Args::Run { target },
         _ => Args::Usage,
     }
 }
 
+/// Connects to the socket, then copies bytes both ways until one side ends.
 fn splice(sock: &Path) -> Result<i32, String> {
     let daemon = UnixStream::connect(sock).map_err(|e| unreachable(sock, &e))?;
 
-    // One socket, two descriptors: `try_clone` points both threads at the same open connection, and
-    // that shared state is exactly what lets the half-close below reach the daemon's read side.
+    // Two handles onto the same connection, one per thread. The shared connection is what lets the
+    // write half close below reach the daemon's read side.
     let upstream = daemon
         .try_clone()
         .map_err(|e| format!("cannot split the socket: {e}"))?;
 
     thread::spawn(move || {
-        // Deliberately not `.lock()`: a `StdinLock` holds a `MutexGuard`, which is not `Send`, so it
-        // could not move into this thread. Taking the per-call lock via `io::stdin()` is free at this
-        // traffic level.
+        // Not io::stdin().lock(): a StdinLock is not Send and cannot move into this thread. The
+        // per-call lock inside io::stdin() costs nothing at this traffic level.
         match pump(io::stdin(), &upstream) {
             Ok(()) => {}
             Err((Half::Read, e)) => {
@@ -154,22 +138,17 @@ fn splice(sock: &Path) -> Result<i32, String> {
                 }
             }
         }
-        // Close only the write half: a reply already in flight must still get through. To the daemon,
-        // EOF on our read side is "finish what you owe, then close" - never "abort this instant".
+        // Close only the write half. A reply already on its way must still arrive. To the daemon,
+        // the end of our input means "finish the owed replies, then close", not "stop now".
         let _ = upstream.shutdown(Shutdown::Write);
     });
 
-    // This thread owns the daemon-to-stdout leg on purpose. The daemon closing ends the session, so
-    // this process should end with it. The stdin thread is simply left inside `read` and killed
-    // alongside - whatever chunk it had taken belonged to a request that is past answering.
-    // The exit codes are the `ncat` exit codes, so that this program is a replacement for `ncat -U`.
-    // 0 shows a correct end of the session, and 1 shows a connection error. The daemon that closes
-    // the socket correctly is a correct end, even if the client is still there: the client sends the
-    // end of its input, or the daemon exits when it has no work. Only a connection that the far end
-    // stops is an error, and the kernel identifies that as `ConnectionReset`.
+    // This thread owns the daemon-to-stdout copy. The daemon closing ends the connection, so the
+    // process ends with it. Exit 0 is a correct end, even while the client is still connected. Exit
+    // 1 is only a connection the far end reset: a Unix socket has no RST, so the kernel reports
+    // ConnectionReset when the daemon closes with unread data still in the queue.
     match pump(&daemon, io::stdout()) {
         Ok(()) => Ok(0),
-        // The output stopped, thus the client is gone. That is a correct end of the session.
         Err((Half::Write, _)) => Ok(0),
         Err((Half::Read, e)) if e.kind() == io::ErrorKind::ConnectionReset => Ok(1),
         Err((Half::Read, e)) if ended(&e) => Ok(0),
@@ -177,21 +156,18 @@ fn splice(sock: &Path) -> Result<i32, String> {
     }
 }
 
-/// Records whether `pump` died reading its source or writing its sink. Callers treat the two very
-/// differently - one means a peer vanished, the other a sink broke - and both the error text and the
-/// exit status depend on getting this half right.
+/// Which half of a `pump` failed: the read side or the write side. The two need different error
+/// text and different exit codes, so `pump` reports which one.
 enum Half {
     Read,
     Write,
 }
 
-/// Relay one stream to another: fill the buffer from `from`, hand it to `to`, repeat until EOF.
+/// Copies bytes from `from` to `to` in chunks, until `from` reaches its end.
 ///
-/// The per-chunk flush is a latency call, not tidiness. `Stdout` is a `LineWriter` that withholds
-/// data until it sees a newline, so leaning on its implicit flush would make forwarding latency a
-/// function of where a newline happened to land inside a chunk. Flushing here pins it to the instant
-/// the bytes were read. And the buffer is on the heap (`vec!`) so its size has nothing to do with
-/// whatever thread's stack happens to be running this.
+/// The flush after every chunk sets the latency. `stdout` is a `LineWriter` that holds data until a
+/// newline, so an implicit flush would tie forwarding latency to where a newline falls in a chunk.
+/// The buffer is on the heap, so its size does not depend on the thread's stack.
 fn pump(mut from: impl Read, mut to: impl Write) -> Result<(), (Half, io::Error)> {
     let mut buf = vec![0u8; CHUNK];
     loop {
@@ -207,7 +183,7 @@ fn pump(mut from: impl Read, mut to: impl Write) -> Result<(), (Half, io::Error)
     }
 }
 
-/// A peer closing the connection is the everyday way a session ends - not an error worth logging.
+/// True when an error is the normal end of a connection, not a fault worth reporting.
 fn ended(e: &io::Error) -> bool {
     matches!(
         e.kind(),
@@ -220,17 +196,15 @@ fn die(msg: &str) -> ! {
     process::exit(1)
 }
 
-/// A bare word names a backend (socket under `$XDG_RUNTIME_DIR`); a word containing `/` is taken as
-/// an explicit path. With only one argument there are no precedence rules to get wrong. The runtime
-/// dir is passed in rather than read here, keeping the function pure and unit tests free of env
-/// fiddling.
+/// Turns the target into a socket path. A target with a `/` is a path. Any other target names a
+/// backend door, whose socket is `$XDG_RUNTIME_DIR/mcp-<target>.sock`. The runtime directory is a
+/// parameter, so this function is pure and the tests need no environment.
 fn resolve(target: &str, runtime_dir: Option<OsString>) -> Result<PathBuf, String> {
     if target.contains('/') {
         return Ok(PathBuf::from(target));
     }
-    // Guessing /run/user/<uid> would be a lie three ways over: no XDG_RUNTIME_DIR means no login
-    // session, that directory may not be mounted at all, and a wrong guess dies as "No such file or
-    // directory", burying what actually went wrong. Better to refuse loudly.
+    // Do not guess /run/user/<uid>. A wrong guess fails as "No such file" and hides the real cause,
+    // which is usually that we are not in a login session. Refuse and explain instead.
     runtime_dir
         .map(|dir| PathBuf::from(dir).join(format!("mcp-{target}.sock")))
         .ok_or_else(|| {
@@ -242,8 +216,8 @@ fn resolve(target: &str, runtime_dir: Option<OsString>) -> Result<PathBuf, Strin
         })
 }
 
-/// Makes a failed `connect` readable at 2 a.m., appending the exact remedy for the two error kinds
-/// an operator will actually meet.
+/// Turns a failed `connect` into a message you can act on, with the fix for the two errors you will
+/// meet most.
 fn unreachable(sock: &Path, e: &io::Error) -> String {
     let head = format!("cannot reach the daemon at {}: {e}", sock.display());
     match e.kind() {
@@ -303,8 +277,8 @@ mod tests {
         );
     }
 
-    /// `mcpcat -U <path>` must give the same result as `mcpcat <path>`, or the statement that this
-    /// program is a replacement for `ncat -U` is not true.
+    /// `mcpcat -U <path>` must give the same result as `mcpcat <path>`, or the claim that this
+    /// program replaces `ncat -U` is false.
     #[test]
     fn the_ncat_option_gives_the_same_result_as_a_bare_path() {
         let bare = match args(&["/run/user/1000/mcp-botparty.sock"]) {
