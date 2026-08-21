@@ -767,8 +767,8 @@ pub(crate) fn poisoned(name: &str) -> ! {
         "mcp: a thread panicked while holding {name}, so its contents can no longer be trusted. \
          Stopping. The sockets belong to systemd, so they outlive this process and every client \
          reconnects. If this repeats five times in ten seconds systemd stops trying, which is what we \
-         want: a restart cannot fix a bug, and a loop would only hide it. Set RUST_BACKTRACE=1 in the \
-         unit to get the panic's backtrace in the journal."
+         want: a restart cannot fix a bug, and a loop would only hide it. The unit sets \
+         RUST_BACKTRACE=1, so the panic's backtrace is above this line in the journal."
     );
     // abort, not exit: this is the one failure worth a core dump, and no cleanup should run on state the
     // language has just called untrustworthy.
