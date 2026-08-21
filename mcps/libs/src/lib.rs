@@ -98,6 +98,10 @@ pub trait Mcp {
 /// name.
 pub struct Door {
     pub suffix: Option<&'static str>,
+    /// What this door is for, in one line a person reads. `cargo xtask install` writes it into the
+    /// door's `.socket` unit as `Description=`. The default says only which door it is, so set this
+    /// when the door has a purpose worth naming.
+    pub description: Option<&'static str>,
     pub tools: &'static [Tool],
     pub resources: &'static [Resource],
     pub templates: &'static [Template],
@@ -108,10 +112,19 @@ impl Door {
     pub const fn new(suffix: Option<&'static str>, tools: &'static [Tool]) -> Door {
         Door {
             suffix,
+            description: None,
             tools,
             resources: &[],
             templates: &[],
             prompts: &[],
+        }
+    }
+
+    /// Say what this door is for. The line reaches `systemctl` as the socket unit's `Description=`.
+    pub const fn described(self, description: &'static str) -> Door {
+        Door {
+            description: Some(description),
+            ..self
         }
     }
 
@@ -128,6 +141,14 @@ impl Door {
     /// Add prompts, the slash commands a person picks.
     pub const fn asking(self, prompts: &'static [Prompt]) -> Door {
         Door { prompts, ..self }
+    }
+
+    /// What `Description=` says for this door's unit: the backend's own line, or one naming the door.
+    pub(crate) fn describes(&self, name: &str) -> String {
+        match self.description {
+            Some(text) => text.to_owned(),
+            None => format!("{name} MCP - the {} door", self.suffix.unwrap_or("main")),
+        }
     }
 
     /// The name the socket and the unit share: `mcp-<name>`, or `mcp-<name>-<suffix>` for a named door.

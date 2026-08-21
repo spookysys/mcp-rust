@@ -1,9 +1,8 @@
 [Unit]
 Description=hello MCP daemon
 Documentation=https://github.com/spookysys/mcp-rust
-# The service requires both sockets, so whichever door takes the first connection, the daemon is
-# handed all of them. It refuses to start otherwise.
-Requires=mcp-hello.socket mcp-hello-admin.socket
+# `cargo xtask install` writes `Requires=` into this section from the doors the daemon declares, and
+# writes one .socket unit per door. A door is named once, in `const DOORS`, and nowhere else.
 
 [Service]
 ExecStart=%h/.local/libexec/mcp/hellod

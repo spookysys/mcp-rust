@@ -319,6 +319,7 @@ const DOORS: &[Door] = &[
         .matching(TEMPLATES)
         .asking(PROMPTS),
     Door::new(Some("admin"), ADMIN_TOOLS)
+        .described("demo MCP - the admin door, for clearing the notebook")
         .reading(RESOURCES)
         .matching(TEMPLATES),
 ];

@@ -49,6 +49,12 @@ Cockpit page ----------------------------> the same socket, directly (no mcpcat)
   superset of another: an agent registers against the door it should have, and one that needs two
   registers twice. The lib has no notion of "admin". That a door named `admin` is where a person
   configures a backend is a convention held by the backends and by `ui/libs/transport.ts`, nowhere else.
+- **A door is named once, in `const DOORS`.** The `.socket` units and the service's `Requires=` are
+  generated from it: `cargo xtask install` runs the daemon with `--doors`, and writes the units from the
+  answer. That is the one argument a daemon reads, and it starts no listener. Adding a door used to be
+  three edits in two languages, tied together only by a person remembering, and `cargo test` could not
+  see a missing unit because the tests bind by hand. **Never hand-write a `.socket` unit**, and never
+  recover a door name by parsing a filename.
 - **A door is not a boundary.** Everything in this uid is one user, so never design as if a door contains
   anything or protects the user from themselves. A door shapes what an agent is offered, which is about a
   short tool list, not defence.
@@ -272,7 +278,7 @@ may depend on it or need it to run.
 | binary | `<name>d` - so the install directory says which files are daemons and which is `mcpcat` |
 | installed to | `~/.local/libexec/mcp/` for a daemon, `~/.local/bin/` for `mcpcat` |
 | socket | `$XDG_RUNTIME_DIR/mcp-<name>-<door>.sock`, or `mcp-<name>.sock` for a null-suffix door |
-| units | one `.socket` per door, named after it, plus one `mcp-<name>.service` |
+| units | one `.socket` per door, generated from `const DOORS`, plus one `mcp-<name>.service` |
 | config | `~/.config/mcp-<name>/env` (0600), environment only - there is no config-file parser |
 
 **A daemon never goes on `PATH`; `mcpcat` does.** The two are different things. Nobody starts a daemon
@@ -295,6 +301,7 @@ the keyboard, never for a caller.
 - `mcps/hello/` - tools and doors, and nothing else: two tools on the bare door, one on `admin`,
   no resource, no template, no prompt, no `status` fields, no instructions. That is what almost every
   MCP server is, so it is the shorter thing to copy, and it is the proof that the rest is optional.
-- `mcps/<name>/` - `src/`, `deploy/` (units + `env.example`), `tests/`. Its views live in `ui/<name>/`.
+- `mcps/<name>/` - `src/`, `deploy/` (the `.service` + `env.example`), `tests/`. Its views live in
+  `ui/<name>/`.
 - `ui/` - one Bun source tree, built into one Cockpit package per MCP. All Cockpit contact lives in
   `ui/libs/transport.ts` and nowhere else, which is what keeps replacing Cockpit cheap.

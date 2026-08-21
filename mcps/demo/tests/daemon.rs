@@ -20,6 +20,34 @@ fn with_a_note(d: &Daemon) -> mcp::testing::Conn {
     c
 }
 
+/// `cargo xtask install` writes every unit from this list, so it is the one place a door is named.
+///
+/// The daemon prints its doors and exits, binding nothing. Each line is the descriptor name its unit
+/// must pin, the stem the socket and unit share, and the line the unit carries as `Description=`.
+#[test]
+fn the_daemon_reports_the_doors_it_declares_and_serves_none() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_demod"))
+        .arg("--doors")
+        .output()
+        .expect("the daemon runs");
+    assert!(out.status.success(), "{out:?}");
+
+    let said = String::from_utf8_lossy(&out.stdout);
+    let doors: Vec<Vec<&str>> = said.lines().map(|l| l.split('\t').collect()).collect();
+    assert_eq!(doors.len(), 2, "demo declares two doors: {said}");
+
+    // The bare door answers to `main`, because a socket with no suffix still needs a name to be passed
+    // under, and the daemon looks for that one.
+    assert_eq!(
+        doors[0],
+        ["main", "mcp-demo", "demo MCP - the main door"],
+        "{said}"
+    );
+    assert_eq!(doors[1][0], "admin", "{said}");
+    assert_eq!(doors[1][1], "mcp-demo-admin", "{said}");
+    assert!(doors[1][2].contains("notebook"), "{said}");
+}
+
 /// A new connection can open and call a tool. `open()` already checks the version on the wire, so this
 /// only checks that the daemon names itself and the write succeeds.
 #[test]

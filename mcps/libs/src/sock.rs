@@ -64,6 +64,28 @@ pub(crate) struct Session {
     pub tx: mpsc::Sender<Vec<u8>>,
 }
 
+/// The argument that makes a daemon print its doors instead of serving them.
+const DOORS_ARG: &str = "--doors";
+
+/// Print one line per declared door, then exit: the file descriptor name, the socket and unit stem, and
+/// the `Description=` for its unit, separated by tabs.
+///
+/// This is the contract `xtask` reads. Tabs, because a description holds spaces and `xtask` has no
+/// dependencies to parse anything richer with. The doors are validated first, so a backend that
+/// declares the same door twice reports that here rather than at the first connection.
+fn describe<T: Mcp>() -> ! {
+    let doors = declared::<T>().unwrap_or_else(|e| fatal::<T>(&e, MISCONFIGURED));
+    for door in doors {
+        println!(
+            "{}\t{}\t{}",
+            fd_name(door),
+            door.stem(T::NAME),
+            door.describes(T::NAME)
+        );
+    }
+    process::exit(0)
+}
+
 /// A listener and the door it serves.
 struct Bound {
     listener: UnixListener,
@@ -71,6 +93,13 @@ struct Bound {
 }
 
 pub(crate) fn serve<T: Mcp>() -> ! {
+    // The one argument a daemon reads, and it never starts one. `cargo xtask install` asks the binary
+    // what doors it declares, then writes the units from the answer, so the `const DOORS` in the
+    // backend is the only place a door is named. Nobody types this.
+    if env::args().skip(1).any(|arg| arg == DOORS_ARG) {
+        describe::<T>()
+    }
+
     let bound = listen::<T>().unwrap_or_else(|e| fatal::<T>(&e, MISCONFIGURED));
     eprintln!(
         "{} {} listening on {}",

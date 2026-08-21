@@ -99,7 +99,8 @@ const ADMIN_TOOLS: &[Tool] = &[Tool::new(
 // in its list and cannot call it. An agent that needs both registers against both.
 const DOORS: &[Door] = &[
     Door::new(None, MAIN_TOOLS),
-    Door::new(Some("admin"), ADMIN_TOOLS),
+    Door::new(Some("admin"), ADMIN_TOOLS)
+        .described("hello MCP - the admin door, where a person sets the greeting"),
 ];
 
 struct Hello;

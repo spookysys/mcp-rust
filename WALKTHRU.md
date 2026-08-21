@@ -81,7 +81,8 @@ outlive the process.
 
 One subtlety in the handover: the daemon gets one socket per door and must tell them apart. The order
 systemd passes descriptors in is not safe to assume, so each unit pins its own name with
-`FileDescriptorName=` (`admin`, `main` for a bare door), and the daemon reads `LISTEN_FDNAMES`. The match
+`FileDescriptorName=` (`admin`, `main` for a bare door), and the daemon reads `LISTEN_FDNAMES`. That
+pinning is generated, not typed, because systemd otherwise names the descriptor after the unit file. The match
 must be exact both ways. A name the daemon does not declare, or a declared door nothing was passed for,
 and it refuses to start with exit 2, rather than run with a door that silently serves nothing.
 
@@ -297,16 +298,19 @@ door gets it. Its tests assert exactly that: the lists a client asks for come ba
 
 ## 9. Deployment (`xtask`)
 
-Each backend ships one `.socket` unit per door in `deploy/`, each pinning its own `FileDescriptorName=`,
-plus one `.service`. The service requires every socket, so whichever door wakes the daemon, it receives
-the whole set. `RestartPreventExitStatus=2` stops a restart loop on a misconfiguration. There is no
-`[Install]` on the service: the sockets are enabled, not it.
+A backend ships one `.service` in `deploy/` and no `.socket` units. `cargo xtask install` runs the
+daemon with `--doors`, and writes one `.socket` unit per door plus the service's `Requires=` from the
+answer. So a door is named once, in `const DOORS`, and the units cannot fall behind the code. The service
+requires every socket, so whichever door wakes the daemon, it receives the whole set.
+`RestartPreventExitStatus=2` stops a restart loop on a misconfiguration. There is no `[Install]` on the
+service: the sockets are enabled, not it.
 
 `cargo xtask install` builds, places the binaries and units, enables the sockets, restarts anything
 already running onto the fresh binaries, builds the Cockpit pages if `bun` is present, and prints the
 registration lines. Two correctness details: it replaces a binary by renaming over it, because writing
-over a running one fails `ETXTBSY`, and uninstall names every file it removes from this workspace's
-`deploy/` directories, so it can never touch another `mcp-` daemon on the machine.
+over a running one fails `ETXTBSY`, and uninstall names every file it removes, matching
+`mcp-<name>` exactly, so it can never touch another `mcp-` daemon on the machine. An install also removes
+a unit left behind by a door that has since been deleted from the code.
 
 ---
 
@@ -400,6 +404,6 @@ the bytes. That is where the real faults have been, and `cargo xtask verify` is 
 | `mcps/hello/` | the tools-only backend, over a bare door and an admin door |
 | `xtask/src/main.rs` | install, uninstall, status, and verify |
 | `ui/libs/transport.ts` | the Cockpit boundary |
-| `mcps/<name>/deploy/` | the systemd `.service` and `.socket` units |
+| `mcps/<name>/deploy/` | the systemd `.service`; the `.socket` units are generated |
 
 The reasoning behind the conventions is in [AGENTS.md](AGENTS.md).
