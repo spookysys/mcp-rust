@@ -30,6 +30,16 @@ const OLDER = "2025-11-25";
 const SUBSCRIPTION_ID = "io.modelcontextprotocol/subscriptionId";
 
 /**
+ * How long a request may wait before the page gives up.
+ *
+ * A round trip costs microseconds, so this is only reached when the daemon has stopped answering
+ * altogether - a tool holding a lock, or a writer thread that is blocked. Without it the promise never
+ * settles, and the page sits empty with nothing to tell a fault from a slow load. A tool that can take
+ * longer than this should report progress and return, rather than hold the call open.
+ */
+const TIMEOUT = 30_000;
+
+/**
  * An error the daemon itself sent, as opposed to a connection that failed.
  *
  * `probe` needs the difference: a daemon that refuses a method is alive and older, while a wire that
@@ -147,7 +157,20 @@ export class Mcp {
               }
             : params;
         return new Promise((ok, fail) => {
-            this.pending.set(id, { ok, fail });
+            const timer = setTimeout(() => {
+                this.pending.delete(id);
+                fail(new Error(`${method} went unanswered for ${TIMEOUT} ms`));
+            }, TIMEOUT);
+            this.pending.set(id, {
+                ok: (v) => {
+                    clearTimeout(timer);
+                    ok(v);
+                },
+                fail: (e) => {
+                    clearTimeout(timer);
+                    fail(e);
+                },
+            });
             this.wire.send({ jsonrpc: "2.0", id, method, params: body });
         });
     }
