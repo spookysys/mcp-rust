@@ -145,10 +145,14 @@ impl Door {
 
     /// What `Description=` says for this door's unit: the backend's own line, or one naming the door.
     pub(crate) fn describes(&self, name: &str) -> String {
-        match self.description {
+        let text = match self.description {
             Some(text) => text.to_owned(),
             None => format!("{name} MCP - the {} door", self.suffix.unwrap_or("main")),
-        }
+        };
+        // One door is reported on one line, with tabs between the fields, and `Description=` is one line
+        // too. A tab or a newline in a backend's own text would break both, so they fold into spaces
+        // here rather than truncating the line or splicing a directive into the generated unit.
+        text.replace(['\t', '\n', '\r'], " ")
     }
 
     /// The name the socket and the unit share: `mcp-<name>`, or `mcp-<name>-<suffix>` for a named door.

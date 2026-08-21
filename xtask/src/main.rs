@@ -13,7 +13,7 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const USAGE: &str = "\
 usage: cargo xtask <task> [backend...]
@@ -206,6 +206,8 @@ fn install(chosen: &[String], ui: bool, modern: bool) -> Result<(), String> {
         }
     }
 
+    // What each backend serves, filled in as the units are written and reused below.
+    let mut serving: Vec<(String, Vec<String>)> = Vec::new();
     let target = root().join("target/release");
     fs::create_dir_all(libexec()).map_err(|e| format!("{}: {e}", libexec().display()))?;
     fs::create_dir_all(units()).map_err(|e| format!("{}: {e}", units().display()))?;
@@ -222,8 +224,14 @@ fn install(chosen: &[String], ui: bool, modern: bool) -> Result<(), String> {
         place(&target.join(&daemon), &libexec().join(&daemon), 0o755)?;
 
         // The binary is in place, so it can be asked what it serves, and every unit is written from the
-        // answer. Adding a door is one edit to `const DOORS` and nothing else.
+        // answer. Adding a door is one edit to `const DOORS` and nothing else. Asked once here, and the
+        // answer is carried to the enable list and the registration lines: it cannot change in between,
+        // and a second ask after `daemon-reload` could fail with the units already written.
         let declared = doors(name)?;
+        serving.push((
+            name.clone(),
+            declared.iter().map(Door::unit).collect::<Vec<_>>(),
+        ));
         for door in &declared {
             write_unit(&units().join(door.unit()), &socket_unit(name, door))?;
         }
@@ -242,7 +250,7 @@ fn install(chosen: &[String], ui: bool, modern: bool) -> Result<(), String> {
             .map(Door::unit)
             .chain(std::iter::once(service))
             .collect();
-        for unit in installed_units(name) {
+        for unit in installed_units(name)? {
             if !keep.contains(&unit) {
                 let _ = Command::new("systemctl")
                     .args(["--user", "disable", "--now", &unit])
@@ -257,7 +265,12 @@ fn install(chosen: &[String], ui: bool, modern: bool) -> Result<(), String> {
         // Enable the sockets, not the service: the first connection starts the daemon, and it may exit
         // when idle with nothing lost.
         let mut args = vec!["--user".to_owned(), "enable".to_owned(), "--now".to_owned()];
-        args.extend(doors(name)?.iter().map(Door::unit));
+        args.extend(
+            serving
+                .iter()
+                .filter(|(b, _)| b == name)
+                .flat_map(|(_, sockets)| sockets.iter().cloned()),
+        );
         run(
             "systemctl",
             &args.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -407,7 +420,7 @@ fn round_trip(target: &str) -> Result<String, String> {
 
 /// Register every door with Claude Code in a scratch directory, ask it to list them, then remove them
 /// again.
-fn ask_claude(doors: &[String], era: Era, checks: &mut Vec<Check>) {
+fn ask_claude(dialled: &[String], era: Era, checks: &mut Vec<Check>) {
     let Some(claude) = which("claude") else {
         println!("  claude: not installed, skipping");
         return;
@@ -416,7 +429,7 @@ fn ask_claude(doors: &[String], era: Era, checks: &mut Vec<Check>) {
     let _ = fs::create_dir_all(&dir);
     let mcpcat = mcpcat();
 
-    for door in doors {
+    for door in dialled {
         let _ = Command::new(&claude)
             .current_dir(&dir)
             .args(["mcp", "add", door, "--scope", "local", "--"])
@@ -440,7 +453,7 @@ fn ask_claude(doors: &[String], era: Era, checks: &mut Vec<Check>) {
         Err(e) => format!("cannot run claude: {e}"),
     };
 
-    for door in doors {
+    for door in dialled {
         let _ = Command::new(&claude)
             .current_dir(&dir)
             .args(["mcp", "remove", door, "-s", "local"])
@@ -472,7 +485,7 @@ fn read_claude(said: &str, door: &str) -> String {
 
 /// Ask OpenCode about the doors it already has registered. Its servers live in the user's own config, so
 /// this reads and never writes: a door nobody registered is reported as such and skipped.
-fn ask_opencode(doors: &[String], era: Era, checks: &mut Vec<Check>) {
+fn ask_opencode(dialled: &[String], era: Era, checks: &mut Vec<Check>) {
     let Some(opencode) = which("opencode") else {
         println!("  opencode: not installed, skipping");
         return;
@@ -482,7 +495,7 @@ fn ask_opencode(doors: &[String], era: Era, checks: &mut Vec<Check>) {
         Err(e) => format!("cannot run opencode: {e}"),
     };
 
-    for door in doors {
+    for door in dialled {
         let saw = read_opencode(&said, door);
         if saw == "not registered" {
             println!("  opencode: {door} is not in your configuration, skipping");
@@ -553,8 +566,8 @@ fn plain(text: &str) -> String {
 }
 
 /// Reverse an install: disable and remove the sockets and units, remove the daemon and its page, and
-/// remove `mcpcat` once no backend still needs it. Every name comes from this workspace, so nothing here
-/// can touch another `mcp-` daemon.
+/// remove `mcpcat` once no backend still needs it. Only a unit this tool wrote is removed, so nothing
+/// here can touch another `mcp-` daemon.
 fn uninstall(chosen: &[String]) -> Result<(), String> {
     for name in chosen {
         let mut args = vec![
@@ -562,9 +575,14 @@ fn uninstall(chosen: &[String]) -> Result<(), String> {
             "disable".to_owned(),
             "--now".to_owned(),
         ];
-        let installed = installed_units(name);
+        let installed = installed_units(name)?;
         args.extend(installed.iter().filter(|u| u.ends_with(".socket")).cloned());
         let _ = Command::new("systemctl").args(&args).status();
+        // Disabling a socket stops the listener, never the service behind it. Without this the daemon
+        // keeps running, holding the passed descriptors, after its units and its binary are gone.
+        let _ = Command::new("systemctl")
+            .args(["--user", "stop", &format!("mcp-{name}.service")])
+            .status();
 
         for unit in installed {
             remove(&units().join(unit));
@@ -599,7 +617,8 @@ fn status(chosen: &[String]) -> Result<(), String> {
         let installed = libexec().join(format!("{name}d")).exists();
         // What the daemon declares, not what is installed. A door whose unit never got written is then
         // visibly missing here, rather than absent from the report altogether.
-        let declared = doors(name).unwrap_or_default();
+        let asked = doors(name);
+        let declared = asked.as_deref().unwrap_or(&[]);
         // Every door must be up. The daemon refuses to start unless it is handed all of them, so a
         // partial set is not "half working" - report it as not up.
         let sockets = !declared.is_empty() && declared.iter().all(|d| is_active(&d.unit()));
@@ -607,7 +626,7 @@ fn status(chosen: &[String]) -> Result<(), String> {
         let page = cockpit().join(name).join("index.html").exists();
 
         // A door is listed by the name its unit pins, with `!` when its socket file is missing.
-        let doors: Vec<String> = declared
+        let shown: Vec<String> = declared
             .iter()
             .map(|d| {
                 let there = Path::new(&runtime)
@@ -623,10 +642,11 @@ fn status(chosen: &[String]) -> Result<(), String> {
             yes(sockets),
             yes(daemon),
             yes(page),
-            if doors.is_empty() {
-                "(none)".to_owned()
-            } else {
-                doors.join(", ")
+            match (&asked, shown.is_empty()) {
+                // Why the doors could not be read, rather than a row that looks like a backend with none.
+                (Err(why), _) => format!("? {why}"),
+                (Ok(_), true) => "(none)".to_owned(),
+                (Ok(_), false) => shown.join(", "),
             }
         );
     }
@@ -636,8 +656,6 @@ fn status(chosen: &[String]) -> Result<(), String> {
 
 // ---- plumbing -------------------------------------------------------------------------------------
 
-/// Every unit a backend ships, read from its own `deploy/` directory.
-///
 /// One door, as its own daemon reports it.
 ///
 /// `fd` is the name the unit must pin with `FileDescriptorName=`, `stem` is the name the socket file and
@@ -667,10 +685,35 @@ impl Door {
 /// list when it is passed `--doors`, and starts no listener.
 fn doors(name: &str) -> Result<Vec<Door>, String> {
     let bin = daemon_bin(name)?;
-    let out = Command::new(&bin)
+    // A build from before `--doors` existed ignores the flag and goes on to serve, which would bind the
+    // socket this daemon's unit owns and never return. So it is given a deadline and killed.
+    let mut child = Command::new(&bin)
         .arg("--doors")
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("cannot run {}: {e}", bin.display()))?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "{} did not answer --doors, so it is a build from before the daemon could be \
+                     asked. `cargo xtask install {name}` replaces it.",
+                    bin.display()
+                ));
+            }
+            Err(e) => return Err(format!("{}: {e}", bin.display())),
+        }
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("{}: {e}", bin.display()))?;
     if !out.status.success() {
         return Err(format!(
             "{} --doors failed: {}",
@@ -682,7 +725,8 @@ fn doors(name: &str) -> Result<Vec<Door>, String> {
     let said = String::from_utf8_lossy(&out.stdout);
     let mut found = Vec::new();
     for line in said.lines().filter(|l| !l.is_empty()) {
-        let mut field = line.split('\t');
+        // splitn, so a tab inside a description cannot silently cut the rest off.
+        let mut field = line.splitn(3, '\t');
         match (field.next(), field.next(), field.next()) {
             (Some(fd), Some(stem), Some(description)) => found.push(Door {
                 fd: fd.to_owned(),
@@ -721,7 +765,7 @@ fn daemon_bin(name: &str) -> Result<PathBuf, String> {
 /// looks for the door's own name, and it refuses to start when the two disagree.
 fn socket_unit(name: &str, door: &Door) -> String {
     format!(
-        "# Generated by `cargo xtask install` from the doors {name}d declares. Editing it here does\n\
+        "{GENERATED} from the doors {name}d declares. Editing it here does\n\
          # nothing: the next install overwrites it. Change `const DOORS` in mcps/{name}/src/main.rs.\n\
          [Unit]\n\
          Description={description}\n\
@@ -747,55 +791,106 @@ fn socket_unit(name: &str, door: &Door) -> String {
 /// it restarts - and stays in `deploy/`.
 fn service_unit(name: &str, doors: &[Door], template: &str) -> Result<String, String> {
     let sockets: Vec<String> = doors.iter().map(Door::unit).collect();
-    let generated = format!(
-        "\n# Generated from the doors {name}d declares. Whichever door takes the first connection, the\n\
-         # daemon is handed all of them.\nRequires={}",
-        sockets.join(" ")
-    );
-    match template.find("[Unit]") {
-        Some(at) => {
-            let cut = at + "[Unit]".len();
-            Ok(format!(
-                "{}{generated}{}",
-                &template[..cut],
-                &template[cut..]
-            ))
+    // The section header has to be a line of its own. Matching the substring anywhere would splice the
+    // block into a comment that happens to mention `[Unit]`, leaving the whole of it, `Requires=`
+    // included, inside that comment. systemd would then hand the daemon one socket and it would refuse
+    // to start, with nothing in the unit to show why.
+    let mut out = String::with_capacity(template.len() + 200);
+    let mut placed = false;
+    for line in template.lines() {
+        out.push_str(line);
+        out.push('\n');
+        if !placed && line.trim() == "[Unit]" {
+            out.push_str(&format!(
+                "# Generated from the doors {name}d declares. Whichever door takes the first \
+                 connection,\n# the daemon is handed all of them.\nRequires={}\n",
+                sockets.join(" ")
+            ));
+            placed = true;
         }
-        None => Err(format!(
-            "mcps/{name}/deploy/mcp-{name}.service has no [Unit] section to put Requires= in"
+    }
+    match placed {
+        true => Ok(out),
+        false => Err(format!(
+            "mcps/{name}/deploy/mcp-{name}.service has no [Unit] line to put Requires= under"
         )),
     }
 }
 
-/// Write a generated unit over whatever is there.
+/// The first line of every unit this tool writes. Nothing is ever removed from the unit directory
+/// unless it carries this, so a file we did not write is a file we do not touch.
+const GENERATED: &str = "# Generated by `cargo xtask install`";
+
+/// Write a generated unit, staging it beside the target and renaming over it.
+///
+/// Never `fs::write` here. That follows a symlink and overwrites whatever it points at, and this
+/// directory is full of symlinks into another repo. A rename replaces the directory entry instead, and
+/// it is atomic, so an interrupted install cannot leave a half-written unit that passes an existence
+/// check. A symlink in the way is refused outright: the name belongs to something else, and that is for
+/// a person to sort out, not for this to overwrite.
 fn write_unit(to: &Path, text: &str) -> Result<(), String> {
-    fs::write(to, text).map_err(|e| format!("{}: {e}", to.display()))?;
-    fs::set_permissions(to, fs::Permissions::from_mode(0o644))
-        .map_err(|e| format!("{}: {e}", to.display()))?;
+    if to.is_symlink() {
+        return Err(format!(
+            "{} is a symlink, so it belongs to something else - most likely another repo that keeps \
+             its units here. Rename this backend, or remove that link first.",
+            to.display()
+        ));
+    }
+    let staged = to.with_extension("xtask-new");
+    fs::write(&staged, text).map_err(|e| format!("{}: {e}", staged.display()))?;
+    fs::set_permissions(&staged, fs::Permissions::from_mode(0o644))
+        .map_err(|e| format!("{}: {e}", staged.display()))?;
+    fs::rename(&staged, to).map_err(|e| format!("{}: {e}", to.display()))?;
     println!("  {}", to.display());
     Ok(())
 }
 
-/// The unit files this backend has installed, by exact name.
+/// The units in the unit directory that this tool wrote for this backend.
 ///
-/// Read from the unit directory rather than derived, so a door deleted from the code still has its unit
-/// found and cleaned up. Other MCP daemons on this machine share the `mcp-` prefix there, several as
-/// symlinks into another repo, so every name is returned in full and the match is exact.
-fn installed_units(name: &str) -> Vec<String> {
-    let mut found: Vec<String> = fs::read_dir(units())
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|f| ours(f, name))
-        .collect();
+/// Read from the directory rather than derived, so a unit left behind by a door that has since been
+/// deleted from the code is still found. Two things must both hold before a file is in this list, and
+/// the second is what makes the first safe.
+///
+/// The name must be `mcp-<name>` followed by nothing, or by `-` and a door. That alone is not enough:
+/// other MCP daemons on this machine keep their units here, several as symlinks into another repo, and
+/// `mcp-bridge-health.service` matches a backend called `bridge` by that rule while belonging to
+/// something else entirely. So the file must also be a plain file we wrote, carrying [`GENERATED`].
+/// This is the directory AGENTS.md forbids wildcards against, and a symlink is never touched at all.
+fn installed_units(name: &str) -> Result<Vec<String>, String> {
+    let dir = units();
+    let listing = match fs::read_dir(&dir) {
+        Ok(listing) => listing,
+        // Nothing installed yet is not a failure. Anything else is, and must not read as "nothing to do".
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    };
+
+    let mut found = Vec::new();
+    for entry in listing {
+        let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
+        // Keep the OsString: a name that is not UTF-8 must not become a different name that `remove`
+        // then quietly fails to find.
+        let file = entry.file_name();
+        let Some(text) = file.to_str() else { continue };
+        if !named_for(text, name) {
+            continue;
+        }
+        let path = dir.join(&file);
+        if path.is_symlink() {
+            continue;
+        }
+        if fs::read_to_string(&path).is_ok_and(|t| t.starts_with(GENERATED)) {
+            found.push(text.to_owned());
+        }
+    }
     found.sort();
-    found
+    Ok(found)
 }
 
-/// Whether one unit file belongs to this backend. The name must be `mcp-<name>` followed by nothing, or
-/// by `-` and a door, so `mcp-hello2.socket` is never taken for a door of `hello`.
-fn ours(file: &str, name: &str) -> bool {
+/// Whether a unit file is named for this backend: `mcp-<name>`, then nothing or `-` and a door. So
+/// `mcp-hello2.socket` is never taken for a door of `hello`. This settles the name only - see
+/// [`installed_units`] for why the name on its own does not settle ownership.
+fn named_for(file: &str, name: &str) -> bool {
     let Some(stem) = file
         .strip_suffix(".socket")
         .or_else(|| file.strip_suffix(".service"))
@@ -966,15 +1061,43 @@ demo-admin: /home/you/.local/bin/mcpcat demo-admin - ✘ Failed to connect — -
     /// repo. Uninstall names what it removes, so the match has to be exact.
     #[test]
     fn a_unit_of_a_backend_whose_name_starts_the_same_is_never_ours() {
-        assert!(ours("mcp-hello.socket", "hello"));
-        assert!(ours("mcp-hello-admin.socket", "hello"));
-        assert!(ours("mcp-hello.service", "hello"));
+        assert!(named_for("mcp-hello.socket", "hello"));
+        assert!(named_for("mcp-hello-admin.socket", "hello"));
+        assert!(named_for("mcp-hello.service", "hello"));
 
-        assert!(!ours("mcp-hello2.socket", "hello"));
-        assert!(!ours("mcp-hello2-admin.socket", "hello"));
-        assert!(!ours("mcp-other.socket", "hello"));
-        assert!(!ours("mcp-hello.socket", "demo"));
-        assert!(!ours("mcp-hello.txt", "hello"));
+        assert!(!named_for("mcp-hello2.socket", "hello"));
+        assert!(!named_for("mcp-hello2-admin.socket", "hello"));
+        assert!(!named_for("mcp-other.socket", "hello"));
+        assert!(!named_for("mcp-hello.socket", "demo"));
+        assert!(!named_for("mcp-hello.txt", "hello"));
+    }
+
+    /// The name alone is not ownership. `mcp-bridge-health.service` is named for a backend called
+    /// `bridge` and belongs to another repo, which keeps it here as a symlink. Only the marker
+    /// `write_unit` puts on its first line settles it.
+    #[test]
+    fn a_unit_named_for_us_but_written_by_someone_else_is_not_ours() {
+        assert!(named_for("mcp-bridge-health.service", "bridge"));
+        assert!(named_for("mcp-signal.service", "signal"));
+
+        let generated = socket_unit("bridge", &door("main", "mcp-bridge"));
+        assert!(generated.starts_with(GENERATED), "{generated}");
+
+        let theirs = "[Unit]\nDescription=someone else's daemon\n";
+        assert!(!theirs.starts_with(GENERATED));
+    }
+
+    /// A comment naming the section is not the section. Splicing into one would leave the whole block,
+    /// Requires= included, commented out, and the daemon would start with one door short.
+    #[test]
+    fn requires_goes_under_the_unit_header_and_never_into_a_comment_naming_it() {
+        let doors = [door("main", "mcp-x"), door("admin", "mcp-x-admin")];
+        let template = "# the [Unit] section below is this backend's own\n[Unit]\nDescription=x\n";
+        let out = service_unit("x", &doors, template).expect("a [Unit] line");
+
+        let at = out.find("Requires=").expect("a Requires");
+        let header = out.find("\n[Unit]\n").expect("the real header");
+        assert!(at > header, "Requires= landed in the comment: {out}");
     }
 
     #[test]

@@ -449,6 +449,25 @@ mod tests {
         assert!(err.contains("main"), "{err}");
     }
 
+    /// `xtask` writes this into the unit as `Description=`, so a door that says nothing still gets a
+    /// line naming it, and one that says something keeps its own words.
+    #[test]
+    fn a_door_describes_itself_or_is_described_by_which_door_it_is() {
+        assert_eq!(DOORS[0].describes("hello"), "hello MCP - the main door");
+        assert_eq!(DOORS[2].describes("hello"), "hello MCP - the admin door");
+
+        const SPOKEN: &[Door] =
+            &[Door::new(Some("admin"), NONE).described("where a person sets it")];
+        assert_eq!(SPOKEN[0].describes("hello"), "where a person sets it");
+    }
+
+    /// One door is one line, and the fields are tab separated, so neither may appear in the text.
+    #[test]
+    fn a_description_never_carries_a_tab_or_a_newline_into_the_unit() {
+        const ODD: &[Door] = &[Door::new(None, NONE).described("first\tsecond\nthird")];
+        assert_eq!(ODD[0].describes("hello"), "first second third");
+    }
+
     #[test]
     fn a_bare_door_has_no_suffix_and_a_named_one_is_dash_joined() {
         assert_eq!(DOORS[0].stem("liebefechten"), "mcp-liebefechten");

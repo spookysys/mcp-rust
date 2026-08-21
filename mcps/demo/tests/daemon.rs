@@ -26,11 +26,27 @@ fn with_a_note(d: &Daemon) -> mcp::testing::Conn {
 /// must pin, the stem the socket and unit share, and the line the unit carries as `Description=`.
 #[test]
 fn the_daemon_reports_the_doors_it_declares_and_serves_none() {
+    // Its own runtime directory, so if it ever did bind, it binds here and not over the socket of a
+    // daemon the developer has running.
+    let dir = std::env::temp_dir().join(format!("mcp-doors-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a temp runtime dir");
+
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_demod"))
+        .env("XDG_RUNTIME_DIR", &dir)
+        .env_remove("LISTEN_FDS")
+        .env_remove("LISTEN_PID")
         .arg("--doors")
         .output()
         .expect("the daemon runs");
     assert!(out.status.success(), "{out:?}");
+
+    // It answered and left, rather than going on to serve. `output()` returning at all is most of the
+    // proof; that no socket appeared is the rest.
+    assert!(
+        !dir.join("mcp-demo.sock").exists(),
+        "--doors bound a socket instead of only reporting"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 
     let said = String::from_utf8_lossy(&out.stdout);
     let doors: Vec<Vec<&str>> = said.lines().map(|l| l.split('\t').collect()).collect();
