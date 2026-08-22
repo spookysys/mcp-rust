@@ -347,6 +347,7 @@ fn verify(chosen: &[String]) -> Result<(), String> {
     for era in [Era::Legacy, Era::Modern] {
         println!("\n----- building and installing for {} -----", era.label());
         install(chosen, false, era.modern())?;
+        stop_running(chosen);
         answering(chosen)?;
         let dialled = targets(chosen)?;
         ask_claude(&dialled, era, &mut checks);
@@ -355,6 +356,7 @@ fn verify(chosen: &[String]) -> Result<(), String> {
 
     println!("\n----- restoring the default build -----");
     install(chosen, false, false)?;
+    stop_running(chosen);
     answering(chosen)?;
 
     println!(
@@ -378,6 +380,26 @@ fn verify(chosen: &[String]) -> Result<(), String> {
             Ok(())
         }
         n => Err(format!("{n} of {} checks did not match", checks.len())),
+    }
+}
+
+/// Stop each chosen backend's service, so the next connection starts it on the binary just installed.
+///
+/// `install` uses `try-restart`, which turns a trivial daemon over at once. A daemon holding a live
+/// connection and its process-lifetime lock can outlive the restart by a moment, though, long enough
+/// for a check to reach the old build and read the wrong answer. That is exactly what made a `--modern`
+/// caldav and imap look like they still spoke the old handshake. `stop` waits for the process to exit,
+/// which releases the lock; the socket stays enabled, so the next `ping` in `answering` activates the
+/// fresh binary. `reset-failed` clears a unit that an earlier lock race had already left failed.
+fn stop_running(chosen: &[String]) {
+    for name in chosen {
+        let service = format!("mcp-{name}.service");
+        let _ = Command::new("systemctl")
+            .args(["--user", "stop", &service])
+            .status();
+        let _ = Command::new("systemctl")
+            .args(["--user", "reset-failed", &service])
+            .status();
     }
 }
 
