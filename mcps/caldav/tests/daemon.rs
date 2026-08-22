@@ -416,3 +416,133 @@ fn the_task_tools_can_be_switched_off_and_then_they_are_not_there() {
     assert_eq!(tool_names(&mut calendar).len(), 10);
     assert_eq!(calendar.seen("notifications/tools/list_changed").len(), 2);
 }
+
+/// The slash commands belong to the person whose calendar it is, so they are on the calendar door.
+/// A person at the admin door is setting up a server, not looking at their week.
+#[test]
+fn the_calendar_door_offers_the_slash_commands_and_the_admin_door_offers_none() {
+    let daemon = daemon();
+
+    let mut calendar = daemon.connect();
+    calendar.open();
+    let mut names: Vec<String> = calendar
+        .list_all("prompts/list", "prompts")
+        .iter()
+        .filter_map(|prompt| prompt["name"].as_str().map(str::to_owned))
+        .collect();
+    names.sort();
+    assert_eq!(names, ["agenda", "conflicts", "schedule"]);
+
+    let mut admin = daemon.door("admin");
+    admin.open();
+    assert!(
+        admin.list_all("prompts/list", "prompts").is_empty(),
+        "the admin door offers a slash command"
+    );
+}
+
+/// The order the prompt exists to impose: look, offer, wait, and only then write. A booking nobody
+/// picked is a change to the person's calendar they never agreed to.
+#[test]
+fn the_schedule_prompt_offers_a_slot_before_it_books_one() {
+    let daemon = daemon();
+    let mut calendar = daemon.connect();
+    calendar.open();
+
+    let reply = calendar.prompt(
+        "schedule",
+        json!({ "summary": "dentist", "length": "45 minutes" }),
+    );
+    let text = reply["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no prompt text: {reply}"));
+
+    assert!(
+        text.contains("dentist") && text.contains("45 minutes"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Book nothing until I have picked one"),
+        "{text}"
+    );
+    // Writing is named, and named last, after the waiting.
+    let offer = text.find("Offer me").expect("no offer step");
+    let write = text.find("`create_event`").expect("no create step");
+    assert!(offer < write, "the prompt books before it offers: {text}");
+}
+
+/// A required argument is refused before the render runs. A prompt is built for a person, and there
+/// is no model waiting to read an error and recover.
+#[test]
+fn the_schedule_prompt_refuses_without_something_to_schedule() {
+    let daemon = daemon();
+    let mut calendar = daemon.connect();
+    calendar.open();
+
+    let reply = calendar.prompt("schedule", json!({ "length": "1 hour" }));
+    assert!(
+        reply["error"].is_object() || reply["result"]["isError"].as_bool() == Some(true),
+        "a schedule with nothing to schedule was rendered anyway: {reply}"
+    );
+}
+
+/// The prompt carries this machine's clock, so "today" needs no arithmetic from the model, and it is
+/// the wall clock with an offset that every time here uses.
+#[test]
+fn a_prompt_carries_the_clock_and_the_range_it_was_given() {
+    let daemon = daemon();
+    let mut calendar = daemon.connect();
+    calendar.open();
+
+    let reply = calendar.prompt("agenda", json!({ "range": "next Tuesday" }));
+    let text = reply["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no prompt text: {reply}"));
+
+    assert!(text.contains("next Tuesday"), "{text}");
+    let clock = text
+        .split_once("It is ")
+        .and_then(|(_, rest)| rest.split_once(" here"))
+        .map(|(stamp, _)| stamp)
+        .unwrap_or_else(|| panic!("no clock in {text}"));
+    let offset = &clock[19..];
+    assert!(
+        (offset.starts_with('+') || offset.starts_with('-')) && offset.contains(':'),
+        "`{clock}` carries no offset, so it names no instant"
+    );
+}
+
+/// The agenda names `list_todos` only while that tool is on the door. Switched off it is not in the
+/// model's tool list at all, and telling it to call one it cannot see would waste a turn.
+///
+/// This test puts the switch back where it found it, because every test in this file shares one
+/// settings directory.
+#[test]
+fn the_agenda_asks_for_tasks_only_while_the_task_tools_are_offered() {
+    let daemon = daemon();
+    let mut calendar = daemon.connect();
+    calendar.open();
+    let mut admin = daemon.door("admin");
+    admin.open();
+
+    let agenda = |c: &mut Conn| {
+        let reply = c.prompt("agenda", json!({}));
+        reply["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no prompt text: {reply}"))
+            .to_owned()
+    };
+
+    assert!(agenda(&mut calendar).contains("`list_todos`"));
+
+    admin.text("offer_tasks", json!({ "on": false }));
+    let without = agenda(&mut calendar);
+
+    admin.text("offer_tasks", json!({ "on": true }));
+
+    assert!(
+        !without.contains("`list_todos`"),
+        "the agenda still asks for tasks that are not offered: {without}"
+    );
+    assert!(without.contains("`list_events`"), "{without}");
+}

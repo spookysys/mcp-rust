@@ -20,10 +20,11 @@
 mod config;
 mod dav;
 mod ical;
+mod prompts;
 mod tools;
 mod xml;
 
-use mcp::{Door, Hints, Mcp, Tool, Value, json};
+use mcp::{Arg, Door, Hints, Mcp, Prompt, Tool, Value, json};
 
 /// The `calendar` argument every calendar tool takes: which collection to work in.
 fn calendar_arg() -> Value {
@@ -411,6 +412,74 @@ const ADMIN_TOOLS: &[Tool] = &[
     .doing(Hints::DESTROYS),
 ];
 
+// ---- the slash commands a person picks -------------------------------------------------------------
+
+const AGENDA_ARGS: &[Arg] = &[
+    Arg::new(
+        "range",
+        "Which day or days, such as today, tomorrow, or this week. Defaults to today.",
+    ),
+    Arg::new(
+        "calendar",
+        "Which calendar, by the name `list_calendars` gives it. Without it, all of them.",
+    ),
+];
+
+const SCHEDULE_ARGS: &[Arg] = &[
+    Arg::new("summary", "What the appointment is called.").required(),
+    Arg::new(
+        "length",
+        "How long it needs, such as 30 minutes or 2 hours.",
+    )
+    .required(),
+    Arg::new(
+        "window",
+        "Where to look for the slot, such as this week. Defaults to the next two weeks.",
+    ),
+    Arg::new(
+        "calendar",
+        "Which calendar to book it in, by the name `list_calendars` gives it.",
+    ),
+];
+
+const CONFLICTS_ARGS: &[Arg] = &[
+    Arg::new(
+        "range",
+        "Which day or days to check. Defaults to this week.",
+    ),
+    Arg::new(
+        "calendar",
+        "Which calendar, by the name `list_calendars` gives it. Without it, all of them.",
+    ),
+];
+
+/// Three commands, each for a job where the instruction is long and the order of the calls matters.
+/// None offers completion: every argument is a calendar name, a date, or free text, and a calendar
+/// name lives only on the server.
+const PROMPTS: &[Prompt] = &[
+    Prompt::new(
+        "agenda",
+        "What you have on, appointments and what is due, in one list in time order.",
+        AGENDA_ARGS,
+        prompts::agenda,
+    )
+    .titled("What I have on"),
+    Prompt::new(
+        "schedule",
+        "Find a free slot for something, offer it, and book only the one you pick.",
+        SCHEDULE_ARGS,
+        prompts::schedule,
+    )
+    .titled("Find me a slot"),
+    Prompt::new(
+        "conflicts",
+        "What overlaps, what leaves no time to travel, and what will not hold.",
+        CONFLICTS_ARGS,
+        prompts::conflicts,
+    )
+    .titled("What clashes"),
+];
+
 // `described` is the line systemd shows; `instructing` is what the model is told on connecting. They
 // are different audiences, and each door says its own, because a client that arrived at the admin door
 // should not be told to start by listing calendars it cannot reach from there.
@@ -428,7 +497,8 @@ const DOORS: &[Door] = &[
              write, and wait. One yes is enough here, because nothing on this door reaches another \
              person. There is no invitation and no attendee; a change lands on the person's own \
              server and nobody else is told.",
-        ),
+        )
+        .prompts(PROMPTS),
     Door::new(Some("admin"), ADMIN_TOOLS)
         .described("caldav MCP - the admin door, where a person sets the server and the password")
         .instructing(
