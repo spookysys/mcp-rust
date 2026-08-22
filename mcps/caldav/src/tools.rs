@@ -645,7 +645,7 @@ pub fn set_server(ctx: &Ctx) -> Result<Out, String> {
         "the calendar account is now {} at {}. {}",
         account.user,
         account.url.text(),
-        match net::secret::present(config::SERVICE, &account.user) {
+        match mcp::secret::present(config::SERVICE, &account.user) {
             Ok(true) => "A password for it is already in the keyring.",
             Ok(false) => "Set a password with `set_password` before using it.",
             // Telling somebody to set a password we could not check for would have them replace a

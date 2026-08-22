@@ -16,9 +16,13 @@
 //! usually unset: a person who has moved theirs is obeyed, and everybody else gets `~/.config` and its
 //! siblings. That fallback is also what lets a test point a daemon at a directory of its own.
 //!
-//! Two things are deliberately not here. `$XDG_RUNTIME_DIR`, where the sockets and locks live, belongs
-//! to `mcps/libs`, because binding sockets is that crate's job and this one does not depend on it. A
-//! password is in the login keyring and in no directory at all; see [`crate::secret`].
+//! [`runtime`] is the fifth, and the odd one: it is where the sockets and locks live, it is wiped at
+//! logout, and it hands back the directory itself rather than one named for a backend, because a
+//! socket is a file sitting directly in it. Every XDG variable this crate reads, it reads here.
+//! `mcpcat` and `xtask` read their own, because both depend on nothing and that is worth more than
+//! sharing six lines.
+//!
+//! A password is in none of them. It lives in the login keyring; see [`crate::secret`].
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -54,6 +58,22 @@ pub fn state(name: &str) -> Result<PathBuf, String> {
 /// directory at any moment, and nothing may break when they do.
 pub fn cache(name: &str) -> Result<PathBuf, String> {
     under("XDG_CACHE_HOME", ".cache", name)
+}
+
+/// Where the sockets and the locks go, wiped when the session ends. `$XDG_RUNTIME_DIR`.
+///
+/// The directory itself, not one named for a backend: a socket is `mcp-<name>-<door>.sock` sitting
+/// directly in it. This one has no fallback, because it has no sensible default. systemd sets it for
+/// every user session, and it is `0700`, which is what makes a socket in it private without a token.
+/// A daemon that cannot find it cannot listen at all, so the message says which variable is missing.
+pub fn runtime() -> Result<PathBuf, String> {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            "XDG_RUNTIME_DIR is not set, so there is no per-user runtime directory to listen in"
+                .to_owned()
+        })
 }
 
 /// One backend's directory under one of the base directories.

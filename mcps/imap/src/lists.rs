@@ -1,12 +1,10 @@
 //! The two domain lists a person keeps: always spam, and never spam.
 //!
-//! They are settings, so they live beside the accounts in the config directory rather than in the code.
-//! The
-//! built-in lists in [`crate::spam`] are the ones nobody should have to type; these are the ones about
-//! your own mail - the shop that will not stop sending, the newsletter you do want.
+//! They are settings, so they live beside the accounts in the config directory rather than in the
+//! code. The built-in lists in [`crate::spam`] are the ones nobody should have to type; these are the
+//! ones about your own mail - the shop that will not stop sending, the newsletter you do want.
 
-use mcp::{Value, json};
-use net::{store, xdg};
+use mcp::{Value, json, store, xdg};
 
 use crate::spam::Lists;
 

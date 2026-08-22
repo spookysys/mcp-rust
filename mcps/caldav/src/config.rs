@@ -4,9 +4,9 @@
 //! calendar server, and the calendars on it are what `list_calendars` returns. Mail is the other case,
 //! and `mcps/imap` holds several accounts for exactly that reason.
 //!
-//! The server and the user name are settings, so they live in the config directory; see [`net::xdg`].
+//! The server and the user name are settings, so they live in the config directory; see [`mcp::xdg`].
 //! The password is a secret and lives in the keyring, written by the admin door and never read back
-//! out; see [`net::secret`].
+//! out; see [`mcp::secret`].
 //!
 //! One connection is kept, behind one lock. Every calendar request therefore waits for the one before
 //! it. That is right rather than a compromise: HTTP/1.1 answers one request per connection at a time,
@@ -15,9 +15,8 @@
 
 use std::sync::Mutex;
 
-use mcp::{Value, json};
+use mcp::{Value, json, secret, store, xdg};
 use net::http::Url;
-use net::{secret, store, xdg};
 
 use crate::dav::Dav;
 

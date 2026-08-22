@@ -182,10 +182,12 @@ pub fn clear(service: &str, account: &str) -> Result<(), String> {
 /// because it is where its own sockets live.
 fn tool() -> Command {
     let mut command = Command::new("secret-tool");
+    // Not having the runtime directory is not an error here: without it there is simply no bus to
+    // point at, and `secret-tool` is left to work it out or fail with its own message.
     if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none()
-        && let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR")
+        && let Ok(runtime) = crate::xdg::runtime()
     {
-        let bus = std::path::Path::new(&runtime).join("bus");
+        let bus = runtime.join("bus");
         if bus.exists() {
             command.env(
                 "DBUS_SESSION_BUS_ADDRESS",

@@ -42,8 +42,9 @@ impl Zone {
 static ZONES: Mutex<Option<HashMap<String, Option<Zone>>>> = Mutex::new(None);
 
 fn zones() -> MutexGuard<'static, Option<HashMap<String, Option<Zone>>>> {
-    // A poisoned cache here costs one file read to rebuild, so it is cleared rather than fatal. See
-    // `net::secret` for the same reasoning; backend state that cannot be rebuilt is the other case.
+    // A poisoned cache here costs one file read to rebuild, so it is cleared rather than fatal.
+    // `mcp::lock` is the other case: backend state that a panic left half-written cannot be rebuilt,
+    // so that one stops the daemon.
     ZONES.lock().unwrap_or_else(|poisoned| {
         let mut guard = poisoned.into_inner();
         *guard = None;

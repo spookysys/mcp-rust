@@ -5,11 +5,10 @@
 //! an account to work in.
 //!
 //! What is a setting and what is a secret is decided here and nowhere else. The host, the port, the
-//! user name and the preferences are settings, so they live in the config directory; see [`net::xdg`].
+//! user name and the preferences are settings, so they live in the config directory; see [`mcp::xdg`].
 //! The password is a secret and lives in the keyring, written from the admin door and never read back;
-//! see [`net::secret`]. Nothing
-//! in this file returns a password to a caller, and [`Account::describe`] is what a tool is allowed to
-//! say about one.
+//! see [`mcp::secret`]. Nothing in this file returns a password to a caller, and
+//! [`Account::describe`] is what a tool is allowed to say about one.
 //!
 //! One connection per account, each behind its own lock. Two tools working on two accounts run at the
 //! same time; two tools on the same account queue, which they must, because one IMAP connection has
@@ -18,8 +17,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use mcp::{Value, json};
-use net::{secret, store, xdg};
+use mcp::{Value, json, secret, store, xdg};
 
 use crate::imap::Session;
 

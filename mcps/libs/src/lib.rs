@@ -23,6 +23,17 @@
 //! fn main() -> ! { mcp::run::<Demo>() }
 //! ```
 //!
+//! # What a daemon needs from this machine
+//!
+//! A backend is more than its protocol. It has to find the directory its settings belong in, write a
+//! file without leaving half of one behind, and read a password it must never hand back. Those are
+//! [`xdg`], [`store`] and [`secret`], and they are here because every daemon needs them, whether or
+//! not it ever opens a socket to somebody else's machine. `net` is the crate for that other case, and
+//! a backend that talks to nobody does not depend on it.
+//!
+//! None of the three costs a dependency. `store` uses the `serde_json` already here, and the other two
+//! use only `std` and the `secret-tool` command the desktop ships.
+//!
 //! # Two protocols, one API
 //!
 //! The daemon is built for one of two MCP protocols and serves that one. The types and methods here
@@ -39,9 +50,12 @@ mod rpc;
 #[cfg(not(feature = "modern"))]
 #[path = "rpc_legacy.rs"]
 mod rpc;
+pub mod secret;
 mod sock;
+pub mod store;
 mod subs;
 pub mod testing;
+pub mod xdg;
 
 use std::borrow::Cow;
 use std::process;

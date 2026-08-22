@@ -27,7 +27,7 @@ const NOTES_URI: &str = "mcp://notes";
 ///
 /// An `AtomicBool` rather than a `Mutex`, because there is no lock here to be poisoned and nothing to
 /// keep in step with anything else. A switch that has to outlive a restart goes to a file instead,
-/// through `net::xdg` and `net::store`; `mcps/caldav` does that with its task tools.
+/// through `mcp::xdg` and `mcp::store`; `mcps/caldav` does that with its task tools.
 static WRITABLE: AtomicBool = AtomicBool::new(true);
 
 fn writable() -> bool {

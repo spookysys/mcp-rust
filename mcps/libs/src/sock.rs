@@ -377,12 +377,7 @@ fn doors_for(names: &str, doors: &'static [Door]) -> Result<Vec<&'static Door>, 
 }
 
 fn socket_path(door: &Door, name: &str) -> Result<PathBuf, String> {
-    env::var_os("XDG_RUNTIME_DIR")
-        .map(|dir| PathBuf::from(dir).join(format!("{}.sock", door.stem(name))))
-        .ok_or_else(|| {
-            "XDG_RUNTIME_DIR is not set, so there is no per-user runtime directory to listen in"
-                .to_owned()
-        })
+    Ok(crate::xdg::runtime()?.join(format!("{}.sock", door.stem(name))))
 }
 
 fn fatal<T: Mcp>(msg: &str, code: i32) -> ! {
