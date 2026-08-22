@@ -472,3 +472,109 @@ fn the_first_call_reports_the_clock_and_the_zone() {
         "`{now}` carries no offset, so it names no instant"
     );
 }
+
+/// The slash commands belong to the person reading mail, so they are on the mail door and nowhere
+/// else. A person at the admin door is setting up an account, not triaging.
+#[test]
+fn the_mail_door_offers_the_slash_commands_and_the_admin_door_offers_none() {
+    let daemon = daemon();
+
+    let mut agent = daemon.connect();
+    agent.open();
+    let mut names: Vec<String> = agent
+        .list_all("prompts/list", "prompts")
+        .iter()
+        .filter_map(|prompt| prompt["name"].as_str().map(str::to_owned))
+        .collect();
+    names.sort();
+    assert_eq!(names, ["draft_reply", "triage", "waiting_on"]);
+
+    let mut admin = daemon.door("admin");
+    admin.open();
+    assert!(
+        admin.list_all("prompts/list", "prompts").is_empty(),
+        "the admin door offers a slash command"
+    );
+}
+
+/// The rule the whole prompt exists to carry: it tells the model to write the answer and to leave the
+/// sending to a person who has said so twice. A reply drafted from this prompt must never go out on
+/// its own.
+#[test]
+fn the_reply_prompt_tells_the_model_to_draft_and_never_to_send() {
+    let daemon = daemon();
+    let mut agent = daemon.connect();
+    agent.open();
+
+    let reply = agent.prompt("draft_reply", json!({ "message": "<a9@example.org>" }));
+    let text = reply["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no prompt text: {reply}"));
+
+    assert!(text.contains("Do not call `send`"), "{text}");
+    assert!(text.contains("two separate yeses"), "{text}");
+    // The safe alternative is named, so the model has somewhere to put the draft.
+    assert!(text.contains("`save_draft`"), "{text}");
+}
+
+/// A required argument is refused before the render function runs, because a prompt is built for a
+/// person and there is no model waiting to read an error and recover.
+#[test]
+fn the_reply_prompt_refuses_without_a_message_to_answer() {
+    let daemon = daemon();
+    let mut agent = daemon.connect();
+    agent.open();
+
+    let reply = agent.prompt("draft_reply", json!({}));
+    assert!(
+        reply["error"].is_object() || reply["result"]["isError"].as_bool() == Some(true),
+        "a prompt with no `message` was rendered anyway: {reply}"
+    );
+}
+
+/// The prompt carries the clock, so a model reading it never has to guess what "yesterday" means. A
+/// wall clock with its offset is the one time form every tool here uses.
+#[test]
+fn a_prompt_carries_this_machines_clock_and_the_folder_it_was_given() {
+    let daemon = daemon();
+    let mut agent = daemon.connect();
+    agent.open();
+
+    let reply = agent.prompt("triage", json!({ "folder": "Archive/2026" }));
+    let text = reply["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no prompt text: {reply}"));
+
+    assert!(text.contains("Archive/2026"), "{text}");
+    let clock = text
+        .split_once("It is ")
+        .and_then(|(_, rest)| rest.split_once(" here"))
+        .map(|(stamp, _)| stamp)
+        .unwrap_or_else(|| panic!("no clock in {text}"));
+    let offset = &clock[19..];
+    assert!(
+        (offset.starts_with('+') || offset.starts_with('-')) && offset.contains(':'),
+        "`{clock}` carries no offset, so it names no instant"
+    );
+}
+
+/// Completion answers from this machine and never from a mail server. An account name is in the
+/// settings file, so it costs a file read; a folder name is only on the server, and offering one
+/// would be a round trip on every keystroke.
+#[test]
+fn completing_an_argument_never_reaches_a_mail_server() {
+    let daemon = daemon();
+    let mut agent = daemon.connect();
+    agent.open();
+
+    let reference = json!({ "type": "ref/prompt", "name": "triage" });
+    assert!(
+        agent
+            .suggestions(reference.clone(), "folder", "In")
+            .is_empty(),
+        "a folder name was offered, which only the server knows"
+    );
+    // With no account set up there is nothing to offer, but the call still answers a list rather than
+    // failing, which is what a client expects.
+    agent.suggestions(reference, "account", "");
+}

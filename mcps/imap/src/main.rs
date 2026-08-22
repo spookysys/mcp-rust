@@ -26,11 +26,12 @@ mod lists;
 mod mail;
 mod markdown;
 mod mime;
+mod prompts;
 mod smtp;
 mod spam;
 mod tools;
 
-use mcp::{Door, Hints, Mcp, Tool, Value, json};
+use mcp::{Arg, Door, Hints, Mcp, Prompt, Tool, Value, json};
 
 /// The `account` argument nearly every tool takes.
 fn account_arg() -> Value {
@@ -708,6 +709,67 @@ const ADMIN_TOOLS: &[Tool] = &[
     .doing(Hints::DESTROYS.networked()),
 ];
 
+// ---- the slash commands a person picks -------------------------------------------------------------
+
+const TRIAGE_ARGS: &[Arg] = &[
+    Arg::new(
+        "account",
+        "Which account, by id or name. May be left out when only one is set up.",
+    ),
+    Arg::new("folder", "Which folder. Defaults to INBOX."),
+    Arg::new(
+        "since",
+        "Only mail from this date on, as 2026-08-21. Without it, whatever is unread.",
+    ),
+];
+
+const DRAFT_REPLY_ARGS: &[Arg] = &[
+    Arg::new(
+        "message",
+        "Which message to answer: a Message-ID, or enough of the sender and subject to find it.",
+    )
+    .required(),
+    Arg::new("point", "What you want the reply to get across."),
+];
+
+const WAITING_ON_ARGS: &[Arg] = &[
+    Arg::new(
+        "account",
+        "Which account, by id or name. May be left out when only one is set up.",
+    ),
+    Arg::new("days", "How far back to look. Defaults to 14 days."),
+];
+
+/// Three commands, each for a job where the instruction is long and the order of the calls matters.
+/// `draft_reply` is also where the rule against sending unapproved mail is repeated once more.
+const PROMPTS: &[Prompt] = &[
+    Prompt::new(
+        "triage",
+        "Sort the mail into what needs a reply, what needs an action, what can wait, and what is \
+         junk. Reports only, and changes nothing.",
+        TRIAGE_ARGS,
+        prompts::triage,
+    )
+    .titled("Triage the mail")
+    .suggesting(prompts::suggest),
+    Prompt::new(
+        "draft_reply",
+        "Read a message and its thread, then write a reply for you to approve. It sends nothing.",
+        DRAFT_REPLY_ARGS,
+        prompts::draft_reply,
+    )
+    .titled("Draft a reply")
+    .suggesting(prompts::suggest),
+    Prompt::new(
+        "waiting_on",
+        "The messages you sent that nobody has answered yet.",
+        WAITING_ON_ARGS,
+        prompts::waiting_on,
+    )
+    .titled("Waiting on an answer")
+    .suggesting(prompts::suggest),
+];
+
 // `described` is the line systemd shows; `instructing` is what the model is told on connecting. They
 // are different audiences, and each door says its own: a client that arrived at the admin door has no
 // `search` to be advised about, and one at the mail door cannot set a password.
@@ -726,7 +788,8 @@ const DOORS: &[Door] = &[
              wording, shown word for word, and a second, separate yes to sending it. Neither yes \
              implies the other, and neither carries over to the next message. `save_draft` sends \
              nothing, so use it while the wording is still being agreed.",
-        ),
+        )
+        .prompts(PROMPTS),
     Door::new(Some("admin"), ADMIN_TOOLS)
         .described("imap MCP - the admin door, where a person sets up accounts and sweeps mail")
         .instructing(
