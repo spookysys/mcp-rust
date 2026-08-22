@@ -68,6 +68,28 @@ fn repeats_arg() -> Value {
     })
 }
 
+/// The rule every tool that changes a calendar carries, after its own description.
+///
+/// It goes in the description because that is what a client puts in front of the model on every
+/// `tools/list`. The model meets the rule at each listing rather than once when it connected, so a
+/// long conversation cannot drift away from it. The calendar door says it again in `instructing`.
+///
+/// One yes, not the two that `mcps/imap` asks for before it sends. Nothing here reaches another
+/// person: this backend writes VEVENTs and VTODOs to the person's own server, it handles no
+/// ATTENDEE, and it speaks no scheduling, so no invitation is ever dispatched. Asking twice to put
+/// an entry in your own calendar is a rule people learn to click past, and that habit would be paid
+/// for where it matters, which is a mail that cannot be recalled.
+macro_rules! ask_first {
+    ($what:literal) => {
+        concat!(
+            $what,
+            "\n\nDo not call this until the person has said yes to this exact action. Tell them what \
+             it changes and how much of it, then wait for a clear yes. \"ok\" or no objection is not \
+             a yes."
+        )
+    };
+}
+
 /// The appointments half, which this backend always serves.
 const EVENT_TOOLS: &[Tool] = &[
     Tool::new(
@@ -102,8 +124,11 @@ const EVENT_TOOLS: &[Tool] = &[
     .doing(Hints::READS.networked()),
     Tool::new(
         "create_event",
-        "Add an appointment, and return the `uid` that addresses it afterwards. For an all-day event \
-         set `whole_day` and give `end` as the day after the last one, which is how iCalendar counts.",
+        ask_first!(
+            "Add an appointment, and return the `uid` that addresses it afterwards. For an all-day \
+             event set `whole_day` and give `end` as the day after the last one, which is how \
+             iCalendar counts."
+        ),
         || {
             json!({
                 "type": "object",
@@ -126,9 +151,11 @@ const EVENT_TOOLS: &[Tool] = &[
     .doing(Hints::WRITES.networked()),
     Tool::new(
         "update_event",
-        "Change an appointment. Only the fields given are changed and the rest are left as they are. \
-         Passing empty text for `description` or `location` clears it. Refused if somebody else \
-         changed the event since it was read.",
+        ask_first!(
+            "Change an appointment. Only the fields given are changed and the rest are left as they \
+             are. Passing empty text for `description` or `location` clears it. Refused if somebody \
+             else changed the event since it was read."
+        ),
         || {
             json!({
                 "type": "object",
@@ -152,7 +179,9 @@ const EVENT_TOOLS: &[Tool] = &[
     .doing(Hints::WRITES.networked()),
     Tool::new(
         "delete_event",
-        "Remove an appointment. It does not go to a bin; the server has it or it does not.",
+        ask_first!(
+            "Remove an appointment. It does not go to a bin; the server has it or it does not."
+        ),
         || {
             json!({
                 "type": "object",
@@ -196,8 +225,10 @@ const TASK_TOOLS: &[Tool] = &[
     .doing(Hints::READS.networked()),
     Tool::new(
         "create_todo",
-        "Add a task. Only `summary` is needed: a task may have no dates at all. `due` is the deadline \
-         and `start` is when work on it should begin.",
+        ask_first!(
+            "Add a task. Only `summary` is needed: a task may have no dates at all. `due` is the \
+             deadline and `start` is when work on it should begin."
+        ),
         || {
             json!({
                 "type": "object",
@@ -223,8 +254,10 @@ const TASK_TOOLS: &[Tool] = &[
     .doing(Hints::WRITES.networked()),
     Tool::new(
         "update_todo",
-        "Change a task. Only the fields given are changed. To mark one done, `complete_todo` is \
-         shorter and records the completion time for you.",
+        ask_first!(
+            "Change a task. Only the fields given are changed. To mark one done, `complete_todo` is \
+             shorter and records the completion time for you."
+        ),
         || {
             json!({
                 "type": "object",
@@ -250,8 +283,10 @@ const TASK_TOOLS: &[Tool] = &[
     .doing(Hints::WRITES.networked()),
     Tool::new(
         "complete_todo",
-        "Mark a task done, and record the moment. This is what to call when somebody says a task is \
-         finished.",
+        ask_first!(
+            "Mark a task done, and record the moment. This is what to call when somebody says a \
+             task is finished."
+        ),
         || {
             json!({
                 "type": "object",
@@ -265,7 +300,10 @@ const TASK_TOOLS: &[Tool] = &[
     .doing(Hints::WRITES.networked()),
     Tool::new(
         "delete_todo",
-        "Remove a task. To keep it but stop it showing as open, set its status to CANCELLED instead.",
+        ask_first!(
+            "Remove a task. To keep it but stop it showing as open, set its status to CANCELLED \
+             instead."
+        ),
         || {
             json!({
                 "type": "object",
@@ -385,7 +423,11 @@ const DOORS: &[Door] = &[
              reports this machine's clock and zone. Times come back as the local wall clock with its \
              offset, such as 2026-08-21T16:30:00+02:00. Write one the same way, or with a Z, or with \
              no zone at all, which is read as local. An all-day event ends on the day after the last \
-             one, which is how iCalendar counts.",
+             one, which is how iCalendar counts. Every tool that adds, changes or removes something \
+             needs the person to say yes to that exact action first: name what you are about to \
+             write, and wait. One yes is enough here, because nothing on this door reaches another \
+             person. There is no invitation and no attendee; a change lands on the person's own \
+             server and nobody else is told.",
         ),
     Door::new(Some("admin"), ADMIN_TOOLS)
         .described("caldav MCP - the admin door, where a person sets the server and the password")
