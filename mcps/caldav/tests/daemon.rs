@@ -5,7 +5,7 @@
 //! account is set up says so in a sentence a person can act on rather than hanging or panicking. The
 //! protocol work either side of that is tested in the unit tests, against captured server answers.
 //!
-//! The daemon keeps its settings under `$XDG_STATE_HOME`, so this binary points that at a directory of
+//! The daemon keeps its settings under `$XDG_CONFIG_HOME`, so this binary points that at a directory of
 //! its own before it starts anything. Otherwise a test run would rewrite the developer's real calendar
 //! account, which is the sort of thing you only notice afterwards.
 
@@ -17,12 +17,12 @@ use mcp::testing::{Conn, Daemon};
 /// A daemon, and the lock that makes this test the only one running.
 ///
 /// Every daemon here reads and writes the same account file, because the settings live under
-/// `$XDG_STATE_HOME` and that is one directory per process, not one per test. Two tests running at
+/// `$XDG_CONFIG_HOME` and that is one directory per process, not one per test. Two tests running at
 /// once would then see each other's account. Holding one lock for the whole of each test makes them
 /// run one at a time, and the test that sets an account up forgets it again at the end, so the order
 /// does not matter either.
 ///
-/// The same lock is what makes setting `XDG_STATE_HOME` safe. A child inherits this process's
+/// The same lock is what makes setting `XDG_CONFIG_HOME` safe. A child inherits this process's
 /// environment, so the variable has to be set here rather than passed in; `Command::spawn` reads that
 /// environment, so no spawn may run while it is being written.
 struct Alone {
@@ -44,11 +44,12 @@ fn daemon() -> Alone {
 
     let held = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     PREPARED.call_once(|| {
-        let state = std::env::temp_dir().join(format!("mcp-caldav-tests-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&state);
+        let settings =
+            std::env::temp_dir().join(format!("mcp-caldav-tests-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&settings);
         // SAFETY: the lock above means no other thread of this binary is running a test, so none is
         // spawning a process or reading the environment. `Once` means this runs exactly once.
-        unsafe { std::env::set_var("XDG_STATE_HOME", &state) };
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", &settings) };
     });
     Alone {
         daemon: Daemon::start(env!("CARGO_BIN_EXE_caldavd"), "caldav"),

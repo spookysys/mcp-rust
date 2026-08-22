@@ -5,8 +5,9 @@
 //! an account to work in.
 //!
 //! What is a setting and what is a secret is decided here and nowhere else. The host, the port, the
-//! user name and the preferences are settings and live in [`net::state`]. The password is a secret and
-//! lives in the keyring, written from the admin door and never read back; see [`net::secret`]. Nothing
+//! user name and the preferences are settings, so they live in the config directory; see [`net::xdg`].
+//! The password is a secret and lives in the keyring, written from the admin door and never read back;
+//! see [`net::secret`]. Nothing
 //! in this file returns a password to a caller, and [`Account::describe`] is what a tool is allowed to
 //! say about one.
 //!
@@ -18,7 +19,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use mcp::{Value, json};
-use net::{secret, state};
+use net::{secret, store, xdg};
 
 use crate::imap::Session;
 
@@ -162,7 +163,7 @@ pub fn all() -> Result<Vec<Account>, String> {
     if let Some(known) = cached.as_ref() {
         return Ok(known.clone());
     }
-    let loaded = match state::load("imap", FILE)? {
+    let loaded = match store::load(&xdg::config("imap")?, FILE)? {
         None => Vec::new(),
         Some(saved) => saved
             .get("accounts")
@@ -177,8 +178,8 @@ pub fn all() -> Result<Vec<Account>, String> {
 }
 
 fn write(accounts: &[Account]) -> Result<(), String> {
-    state::save(
-        "imap",
+    store::save(
+        &xdg::config("imap")?,
         FILE,
         &json!({ "accounts": accounts.iter().map(Account::to_json).collect::<Vec<_>>() }),
     )?;

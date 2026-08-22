@@ -4,8 +4,9 @@
 //! calendar server, and the calendars on it are what `list_calendars` returns. Mail is the other case,
 //! and `mcps/imap` holds several accounts for exactly that reason.
 //!
-//! The server and the user name are settings and live in [`net::state`]. The password is a secret and
-//! lives in the keyring, written by the admin door and never read back out; see [`net::secret`].
+//! The server and the user name are settings, so they live in the config directory; see [`net::xdg`].
+//! The password is a secret and lives in the keyring, written by the admin door and never read back
+//! out; see [`net::secret`].
 //!
 //! One connection is kept, behind one lock. Every calendar request therefore waits for the one before
 //! it. That is right rather than a compromise: HTTP/1.1 answers one request per connection at a time,
@@ -16,13 +17,13 @@ use std::sync::Mutex;
 
 use mcp::{Value, json};
 use net::http::Url;
-use net::{secret, state};
+use net::{secret, store, xdg};
 
 use crate::dav::Dav;
 
 /// The keyring service every password of this backend is filed under.
 pub const SERVICE: &str = "mcp-caldav";
-/// The name of the state file, under `$XDG_STATE_HOME/mcp-caldav/`.
+/// The settings file, under `$XDG_CONFIG_HOME/mcp-caldav/`.
 const FILE: &str = "account.json";
 /// Which groups of tools this backend offers. Kept apart from the account on purpose: it is a
 /// preference about this daemon, not about the server, so forgetting the server must not reset it.
@@ -52,7 +53,7 @@ pub fn account() -> Result<Option<Account>, String> {
         return Ok(known.clone());
     }
 
-    let loaded = match state::load("caldav", FILE)? {
+    let loaded = match store::load(&xdg::config("caldav")?, FILE)? {
         None => None,
         Some(saved) => {
             let url = saved
@@ -81,7 +82,11 @@ pub fn set_account(url: &str, user: &str) -> Result<Account, String> {
         return Err("the user name cannot be empty".to_owned());
     }
 
-    state::save("caldav", FILE, &json!({ "url": url.text(), "user": user }))?;
+    store::save(
+        &xdg::config("caldav")?,
+        FILE,
+        &json!({ "url": url.text(), "user": user }),
+    )?;
     let account = Account {
         url,
         user: user.to_owned(),
@@ -98,7 +103,7 @@ pub fn forget() -> Result<(), String> {
     if let Some(account) = account()? {
         secret::clear(SERVICE, &account.user)?;
     }
-    state::forget("caldav", FILE)?;
+    store::forget(&xdg::config("caldav")?, FILE)?;
     *mcp::lock(&ACCOUNT, "the calendar account") = Some(None);
     *mcp::lock(&SESSION, "the calendar connection") = None;
     Ok(())
@@ -159,7 +164,8 @@ pub fn tasks_offered() -> bool {
     if let Some(known) = *cached {
         return known;
     }
-    let offered = state::load("caldav", TOOLS_FILE)
+    let offered = xdg::config("caldav")
+        .and_then(|dir| store::load(&dir, TOOLS_FILE))
         .ok()
         .flatten()
         .and_then(|saved| saved.get("tasks").and_then(Value::as_bool))
@@ -170,7 +176,11 @@ pub fn tasks_offered() -> bool {
 
 /// Offer the task tools, or stop offering them.
 pub fn set_tasks(offered: bool) -> Result<(), String> {
-    state::save("caldav", TOOLS_FILE, &json!({ "tasks": offered }))?;
+    store::save(
+        &xdg::config("caldav")?,
+        TOOLS_FILE,
+        &json!({ "tasks": offered }),
+    )?;
     *mcp::lock(&TASKS, "the tool settings") = Some(offered);
     Ok(())
 }

@@ -1,11 +1,12 @@
 //! The two domain lists a person keeps: always spam, and never spam.
 //!
-//! They are settings, so they live beside the accounts in [`net::state`] rather than in the code. The
+//! They are settings, so they live beside the accounts in the config directory rather than in the code.
+//! The
 //! built-in lists in [`crate::spam`] are the ones nobody should have to type; these are the ones about
 //! your own mail - the shop that will not stop sending, the newsletter you do want.
 
 use mcp::{Value, json};
-use net::state;
+use net::{store, xdg};
 
 use crate::spam::Lists;
 
@@ -13,7 +14,7 @@ const FILE: &str = "domains.json";
 
 /// Read both lists.
 pub fn load() -> Result<Lists, String> {
-    let Some(saved) = state::load("imap", FILE)? else {
+    let Some(saved) = store::load(&xdg::config("imap")?, FILE)? else {
         return Ok(Lists::default());
     };
     let read = |key: &str| {
@@ -37,8 +38,8 @@ pub fn load() -> Result<Lists, String> {
 
 /// Write both lists.
 pub fn save(lists: &Lists) -> Result<(), String> {
-    state::save(
-        "imap",
+    store::save(
+        &xdg::config("imap")?,
         FILE,
         &json!({
             "spam": lists.spam.iter().collect::<Vec<_>>(),

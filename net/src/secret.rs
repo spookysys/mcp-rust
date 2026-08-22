@@ -45,7 +45,7 @@ fn key(service: &str, account: &str) -> (String, String) {
 
 /// Save a password into the keyring, replacing any password held under the same two attributes.
 ///
-/// `save`, matching [`crate::state::save`], because persisting a thing is one act whichever place it
+/// `save`, matching [`crate::store::save`], because persisting a thing is one act whichever place it
 /// goes. The command underneath is `secret-tool store`; the doc says so and the name does not have to.
 ///
 /// `service` is `mcp-<backend>` and `account` names which account within it, so two mail accounts at
