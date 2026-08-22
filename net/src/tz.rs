@@ -174,7 +174,9 @@ fn names_a_zone(text: &str) -> bool {
     let Some((_, time)) = text.split_once(['T', 't', ' ']) else {
         return false;
     };
-    time.ends_with(['Z', 'z']) || time.contains('+') || time[1..].contains('-')
+    // A time carries no `-` of its own, so any `-` after the `T` is a negative offset. Looking at the
+    // whole of `time` rather than `time[1..]` never panics on an empty time part such as `2026-08-21T`.
+    time.ends_with(['Z', 'z']) || time.contains('+') || time.contains('-')
 }
 
 /// Read one zone file. Only the 64-bit block of a version 2 or 3 file is used; a version 1 file has
@@ -457,6 +459,9 @@ mod tests {
                 "{floating} was read as naming a zone"
             );
         }
+        // A separator with an empty time part named no zone, and must not panic looking: this once
+        // sliced the time at byte one.
+        assert!(!names_a_zone("2026-08-21T"));
     }
 
     /// A tool argument becomes an instant here, and this is the rule: say the zone and it is taken at

@@ -177,9 +177,11 @@ pub fn parse_iso(text: &str) -> Result<Stamp, String> {
     // The offset is whatever follows the time, so find where the time ends.
     let (time, offset) = match rest.find(['Z', 'z', '+']) {
         Some(at) => rest.split_at(at),
-        // A minus inside the time is impossible, so the first one after position zero starts the offset.
-        None => match rest[1..].find('-') {
-            Some(at) => rest.split_at(at + 1),
+        // A time carries no `-` of its own, so the first one begins a negative offset. `rest` can be
+        // empty here, from a value like `2026-08-21T`, so this looks at the whole of it and slices
+        // nothing: `find` on an empty string is `None`, and the time then parses as absent and fails.
+        None => match rest.find('-') {
+            Some(at) => rest.split_at(at),
             None => (rest, ""),
         },
     };
@@ -498,6 +500,16 @@ mod tests {
                 .iso(),
             "2026-08-21T14:30:00Z"
         );
+    }
+
+    /// A date-time with a separator and no time is malformed, but it must fail with a message rather
+    /// than panic: the time part is then empty, and the offset search once sliced it at byte one.
+    #[test]
+    fn a_separator_with_no_time_after_it_is_an_error_not_a_panic() {
+        assert!(parse_iso("2026-08-21T").is_err());
+        assert!(parse_iso("2026-08-21T ").is_err());
+        // A multi-byte first character would also have panicked on a byte-one slice.
+        assert!(parse_iso("2026-08-21Té").is_err());
     }
 
     #[test]
