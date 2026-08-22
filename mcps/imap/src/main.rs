@@ -71,6 +71,45 @@ fn compose_args() -> Value {
     })
 }
 
+/// The rule every tool that sends mail carries, after its own description.
+///
+/// It goes in the description because that is what a client puts in front of the model on every
+/// `tools/list`. The model meets the rule at each listing rather than once when it connected, so a
+/// long conversation cannot drift away from it. The door says it again in `instructing`.
+///
+/// Two separate approvals, because they are two separate decisions. A person who approves the wording
+/// has not yet said to send it, and a person who says "send it" about a text they have not read has
+/// approved nothing. Asking once collapses the two and is how mail goes out that nobody agreed to.
+macro_rules! ask_twice {
+    ($what:literal) => {
+        concat!(
+            $what,
+            "\n\nSTOP. This leaves the machine and cannot be recalled. Do not call it until the \
+             person has said yes twice, separately: once to the exact wording, which you show them \
+             word for word, and once to sending it. A request to write a draft, or to change one, is \
+             never a yes to send. \"ok\", a thumbs up, or no objection is not a yes. If you are not \
+             certain you hold both, ask again. While the wording is still being agreed, use \
+             `save_draft`, which sends nothing."
+        )
+    };
+}
+
+/// The rule every tool that deletes or files mail carries. One yes, to this exact action.
+///
+/// Weaker than [`ask_twice`] because nothing leaves the machine and the trash usually holds what went.
+/// It is still a yes the person has to give, and it is about this call, not about a plan they agreed
+/// to earlier.
+macro_rules! ask_first {
+    ($what:literal) => {
+        concat!(
+            $what,
+            "\n\nDo not call this until the person has said yes to this exact action. Tell them what \
+             it changes and how much of it, then wait for a clear yes. \"ok\" or no objection is not \
+             a yes."
+        )
+    };
+}
+
 const MAIL_TOOLS: &[Tool] = &[
     Tool::new(
         "list_accounts",
@@ -245,7 +284,7 @@ const MAIL_TOOLS: &[Tool] = &[
     .doing(Hints::WRITES.networked()),
     Tool::new(
         "move",
-        "File one or many messages into another folder.",
+        ask_first!("File one or many messages into another folder."),
         || {
             json!({
                 "type": "object",
@@ -265,9 +304,11 @@ const MAIL_TOOLS: &[Tool] = &[
     .doing(Hints::WRITES.networked()),
     Tool::new(
         "delete",
-        "Delete one or many messages you have identified. They go to the trash where the server has \
-         one, so this can usually be undone. To remove mail in bulk by a rule, the sweeps on the \
-         admin door preview first.",
+        ask_first!(
+            "Delete one or many messages you have identified. They go to the trash where the server \
+             has one, so this can usually be undone. To remove mail in bulk by a rule, the sweeps on \
+             the admin door preview first."
+        ),
         || {
             json!({
                 "type": "object",
@@ -303,8 +344,10 @@ const MAIL_TOOLS: &[Tool] = &[
     .doing(Hints::WRITES.networked()),
     Tool::new(
         "send",
-        "Send a new message. A copy is filed in the Sent folder unless the account says otherwise. To \
-         answer an existing message use `reply`, which keeps the thread together.",
+        ask_twice!(
+            "Send a new message. A copy is filed in the Sent folder unless the account says \
+             otherwise. To answer an existing message use `reply`, which keeps the thread together."
+        ),
         || {
             let mut schema = json!({ "type": "object", "required": ["subject"] });
             schema["properties"] = compose_args();
@@ -317,8 +360,10 @@ const MAIL_TOOLS: &[Tool] = &[
     .doing(Hints::WRITES.networked()),
     Tool::new(
         "reply",
-        "Reply to a message. The recipient, the subject, and the threading headers are taken from the \
-         original, so a mail client shows your answer under it.",
+        ask_twice!(
+            "Reply to a message. The recipient, the subject, and the threading headers are taken \
+             from the original, so a mail client shows your answer under it."
+        ),
         || {
             let mut schema = json!({ "type": "object", "required": ["uid"] });
             schema["properties"] = compose_args();
@@ -334,7 +379,7 @@ const MAIL_TOOLS: &[Tool] = &[
     .doing(Hints::WRITES.networked()),
     Tool::new(
         "forward",
-        "Pass a message on to somebody else, quoted below whatever you add.",
+        ask_twice!("Pass a message on to somebody else, quoted below whatever you add."),
         || {
             let mut schema = json!({ "type": "object", "required": ["uid", "to"] });
             schema["properties"] = compose_args();
@@ -349,7 +394,8 @@ const MAIL_TOOLS: &[Tool] = &[
     .doing(Hints::WRITES.networked()),
     Tool::new(
         "save_draft",
-        "Write a message and keep it in the Drafts folder without sending it.",
+        "Write a message and keep it in the Drafts folder without sending it. This sends nothing, so \
+         it is how you put a draft in front of a person while the wording is still being agreed.",
         || {
             let mut schema = json!({ "type": "object" });
             schema["properties"] = compose_args();
@@ -507,8 +553,10 @@ const ADMIN_TOOLS: &[Tool] = &[
     .doing(Hints::WRITES),
     Tool::new(
         "remove_account",
-        "Forget an account and delete its password from the keyring. The mail on the server is \
-         untouched.",
+        ask_first!(
+            "Forget an account and delete its password from the keyring. The mail on the server is \
+             untouched."
+        ),
         || {
             json!({
                 "type": "object",
@@ -587,8 +635,11 @@ const ADMIN_TOOLS: &[Tool] = &[
     .doing(Hints::WRITES),
     Tool::new(
         "delete_spam",
-        "Delete everything the spam checks flag at or above a confidence. Shows what it would delete \
-         and deletes nothing until called again with `preview: false`.",
+        ask_first!(
+            "Delete everything the spam checks flag at or above a confidence. Shows what it would \
+             delete and deletes nothing until called again with `preview: false`. Never pass \
+             `preview: false` until the person has read the preview and said yes to it."
+        ),
         || {
             json!({
                 "type": "object",
@@ -607,8 +658,11 @@ const ADMIN_TOOLS: &[Tool] = &[
     .doing(Hints::DESTROYS.networked()),
     Tool::new(
         "delete_by_domain",
-        "Delete every message in a folder from one domain. Shows what it would delete and deletes \
-         nothing until called again with `preview: false`.",
+        ask_first!(
+            "Delete every message in a folder from one domain. Shows what it would delete and \
+             deletes nothing until called again with `preview: false`. Never pass `preview: false` \
+             until the person has read the preview and said yes to it."
+        ),
         || {
             json!({
                 "type": "object",
@@ -627,9 +681,12 @@ const ADMIN_TOOLS: &[Tool] = &[
     .doing(Hints::DESTROYS.networked()),
     Tool::new(
         "delete_by_search",
-        "Delete every message matching a rule. At least one of the rules is required: with none of \
-         them this would match the whole folder. Shows what it would delete and deletes nothing until \
-         called again with `preview: false`.",
+        ask_first!(
+            "Delete every message matching a rule. At least one of the rules is required: with none \
+             of them this would match the whole folder. Shows what it would delete and deletes \
+             nothing until called again with `preview: false`. Never pass `preview: false` until the \
+             person has read the preview and said yes to it."
+        ),
         || {
             json!({
                 "type": "object",
@@ -664,7 +721,11 @@ const DOORS: &[Door] = &[
              this machine's clock and zone. Reading a message does not mark it read. `read` returns \
              the body as Markdown by default. `delete` moves messages to the trash where the server \
              has one. Times come back as the local wall clock with its offset; write one the same \
-             way, or with a Z, or with no zone at all, which is read as local.",
+             way, or with a Z, or with no zone at all, which is read as local. Nothing goes out \
+             without the person saying so: `send`, `reply` and `forward` need a yes to the exact \
+             wording, shown word for word, and a second, separate yes to sending it. Neither yes \
+             implies the other, and neither carries over to the next message. `save_draft` sends \
+             nothing, so use it while the wording is still being agreed.",
         ),
     Door::new(Some("admin"), ADMIN_TOOLS)
         .described("imap MCP - the admin door, where a person sets up accounts and sweeps mail")
@@ -673,7 +734,8 @@ const DOORS: &[Door] = &[
              `add_account`, then `set_password`, then `test_account`, which is the one call that \
              proves the host, the user name and the password work together. No tool here returns a \
              password. The three delete tools show what they would remove and delete nothing until \
-             called again with `preview: false`.",
+             called again with `preview: false`. Show the person the preview and get a clear yes \
+             before you pass `preview: false`; a plan they agreed to earlier is not that yes.",
         ),
 ];
 
