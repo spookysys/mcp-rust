@@ -130,8 +130,8 @@ fn build_body(draft: &Draft) -> Result<Vec<u8>, String> {
                  Content-Disposition: attachment; filename=\"{}\"\r\n\
                  Content-Transfer-Encoding: base64\r\n\r\n",
                 attachment.mime,
-                encode_header(&attachment.filename),
-                encode_header(&attachment.filename),
+                quote_param(&encode_header(&attachment.filename)),
+                quote_param(&encode_header(&attachment.filename)),
             )
             .as_bytes(),
         );
@@ -193,6 +193,16 @@ fn encode_address(address: &str) -> String {
         }
         _ => address.to_owned(),
     }
+}
+
+/// Escape a value for an RFC 2045 quoted-string parameter, such as a `filename="..."`.
+///
+/// A `"` in a filename would otherwise end the string early and a receiver would read a truncated
+/// name; a `\` would be read as an escape. Both are backslash-escaped, the backslash first so the ones
+/// added for a quote are not escaped again. An RFC 2047 encoded word carries neither character, so this
+/// is a no-op on the encoded form and matters only for a plain-ASCII name.
+fn quote_param(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 /// Write a header value, as an RFC 2047 encoded word when it is not plain ASCII.
@@ -694,5 +704,16 @@ mod tests {
             "Ann <ann@example.org>"
         );
         assert_eq!(encode_address("bare@example.org"), "bare@example.org");
+    }
+
+    /// A quote or a backslash in a filename must be escaped, or it would end the `filename="..."`
+    /// parameter early and a receiver would read a truncated name.
+    #[test]
+    fn a_quote_in_a_filename_is_escaped_and_cannot_end_the_parameter() {
+        assert_eq!(quote_param("invoice.pdf"), "invoice.pdf");
+        assert_eq!(quote_param("in\"voice.pdf"), "in\\\"voice.pdf");
+        assert_eq!(quote_param("a\\b.pdf"), "a\\\\b.pdf");
+        // An encoded word carries neither character, so it is passed through untouched.
+        assert_eq!(quote_param("=?utf-8?B?w6k=?="), "=?utf-8?B?w6k=?=");
     }
 }
