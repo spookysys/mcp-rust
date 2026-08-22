@@ -4,7 +4,7 @@
 //! calendar server, and the calendars on it are what `list_calendars` returns. Mail is the other case,
 //! and `mcps/imap` holds several accounts for exactly that reason.
 //!
-//! The server and the user name are settings and live in [`net::store`]. The password is a secret and
+//! The server and the user name are settings and live in [`net::state`]. The password is a secret and
 //! lives in the keyring, written by the admin door and never read back out; see [`net::secret`].
 //!
 //! One connection is kept, behind one lock. Every calendar request therefore waits for the one before
@@ -16,7 +16,7 @@ use std::sync::Mutex;
 
 use mcp::{Value, json};
 use net::http::Url;
-use net::{secret, store};
+use net::{secret, state};
 
 use crate::dav::Dav;
 
@@ -42,12 +42,12 @@ static SESSION: Mutex<Option<Dav>> = Mutex::new(None);
 /// A settings file that exists but does not parse is an error, never an empty default. Losing the
 /// server address silently and reporting "not configured" would send somebody to set it up again.
 pub fn account() -> Result<Option<Account>, String> {
-    let mut cached = mcp::state(&ACCOUNT, "the calendar account");
+    let mut cached = mcp::lock(&ACCOUNT, "the calendar account");
     if let Some(known) = cached.as_ref() {
         return Ok(known.clone());
     }
 
-    let loaded = match store::load("caldav", FILE)? {
+    let loaded = match state::load("caldav", FILE)? {
         None => None,
         Some(saved) => {
             let url = saved
@@ -76,15 +76,15 @@ pub fn set_account(url: &str, user: &str) -> Result<Account, String> {
         return Err("the user name cannot be empty".to_owned());
     }
 
-    store::save("caldav", FILE, &json!({ "url": url.text(), "user": user }))?;
+    state::save("caldav", FILE, &json!({ "url": url.text(), "user": user }))?;
     let account = Account {
         url,
         user: user.to_owned(),
     };
-    *mcp::state(&ACCOUNT, "the calendar account") = Some(Some(account.clone()));
+    *mcp::lock(&ACCOUNT, "the calendar account") = Some(Some(account.clone()));
     // The settings the open connection was built from have changed, so it is no longer the right
     // connection. Dropping it makes the next call build a new one.
-    *mcp::state(&SESSION, "the calendar connection") = None;
+    *mcp::lock(&SESSION, "the calendar connection") = None;
     Ok(account)
 }
 
@@ -93,16 +93,16 @@ pub fn forget() -> Result<(), String> {
     if let Some(account) = account()? {
         secret::clear(SERVICE, &account.user)?;
     }
-    store::forget("caldav", FILE)?;
-    *mcp::state(&ACCOUNT, "the calendar account") = Some(None);
-    *mcp::state(&SESSION, "the calendar connection") = None;
+    state::forget("caldav", FILE)?;
+    *mcp::lock(&ACCOUNT, "the calendar account") = Some(None);
+    *mcp::lock(&SESSION, "the calendar connection") = None;
     Ok(())
 }
 
 /// Store the password for the configured account.
 pub fn set_password(password: &str) -> Result<(), String> {
     let account = account()?.ok_or("set the server and the user first")?;
-    secret::store(
+    secret::save(
         SERVICE,
         &account.user,
         &format!(
@@ -112,7 +112,7 @@ pub fn set_password(password: &str) -> Result<(), String> {
         password,
     )?;
     // The next call must use the new password, not the one the open connection was built with.
-    *mcp::state(&SESSION, "the calendar connection") = None;
+    *mcp::lock(&SESSION, "the calendar connection") = None;
     Ok(())
 }
 
@@ -122,7 +122,7 @@ pub fn set_password(password: &str) -> Result<(), String> {
 /// dropped when `work` fails, because a failure part way through a request leaves the connection at an
 /// unknown point in a response and the next request would read the wrong bytes.
 pub fn with_server<T>(work: impl FnOnce(&mut Dav) -> Result<T, String>) -> Result<T, String> {
-    let mut session = mcp::state(&SESSION, "the calendar connection");
+    let mut session = mcp::lock(&SESSION, "the calendar connection");
     if session.is_none() {
         let account = account()?.ok_or(
             "no calendar server is set up yet. Open the CalDAV page in Cockpit and give it the \

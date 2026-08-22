@@ -462,11 +462,11 @@ pub fn delete_by_search(ctx: &Ctx) -> Result<Out, String> {
         subject: ctx.opt_str("subject").map(str::to_owned),
         since: match ctx.opt_str("since") {
             None => None,
-            Some(text) => Some(net::tz::read(text).map_err(|e| format!("`since`: {e}"))?),
+            Some(text) => Some(net::tz::parse(text).map_err(|e| format!("`since`: {e}"))?),
         },
         before: match ctx.opt_str("before") {
             None => None,
-            Some(text) => Some(net::tz::read(text).map_err(|e| format!("`before`: {e}"))?),
+            Some(text) => Some(net::tz::parse(text).map_err(|e| format!("`before`: {e}"))?),
         },
         ..Criteria::default()
     };
@@ -495,7 +495,7 @@ pub fn delete_by_search(ctx: &Ctx) -> Result<Out, String> {
                     "uid": summary.uid,
                     "from": summary.from,
                     "subject": summary.subject,
-                    "date": summary.date.map(net::tz::show),
+                    "date": summary.date.map(net::tz::format),
                 }),
             )
         })

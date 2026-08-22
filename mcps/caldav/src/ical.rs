@@ -461,9 +461,9 @@ fn fold(lines: &[String]) -> String {
 /// Read a time a tool was given: ISO 8601, which is what every argument in this workspace uses.
 ///
 /// A time that names its zone is taken at its word; one that does not is read as this machine's wall
-/// clock, which is what somebody writing `2026-08-21T16:30` means. See [`net::tz::read`].
+/// clock, which is what somebody writing `2026-08-21T16:30` means. See [`net::tz::parse`].
 pub fn read_time(value: &str) -> Result<Stamp, String> {
-    tz::read(value)
+    tz::parse(value)
 }
 
 #[cfg(test)]

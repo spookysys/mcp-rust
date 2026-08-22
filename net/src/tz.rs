@@ -143,7 +143,12 @@ pub fn here(instant: Stamp) -> (String, i32) {
 /// as this machine's, because that is what a person writing it meant. A bare date is midnight here.
 ///
 /// This is the one place a tool argument becomes an instant, so it is the one place that rule lives.
-pub fn read(text: &str) -> Result<Stamp, String> {
+///
+/// It shares its name with [`crate::date::parse_iso`] and the other parsers next door, and the
+/// difference between them is the whole reason this one exists: `date::parse_iso` leaves a time that
+/// names no zone exactly where it is, and this reads that same time as the clock on this machine's
+/// wall. Reach for the wrong one and every zoneless timestamp is silently out by an offset.
+pub fn parse(text: &str) -> Result<Stamp, String> {
     let wall = crate::date::parse_iso(text)?;
     if names_a_zone(text) {
         return Ok(wall);
@@ -153,8 +158,10 @@ pub fn read(text: &str) -> Result<Stamp, String> {
         .unwrap_or(wall))
 }
 
-/// Show an instant as the clock on this machine's wall, with the offset that says which wall.
-pub fn show(instant: Stamp) -> String {
+/// Write an instant as the clock on this machine's wall, with the offset that says which wall.
+///
+/// The inverse of [`parse`], and the form every tool in this workspace reports a time in.
+pub fn format(instant: Stamp) -> String {
     instant.iso_at(here(instant).1)
 }
 
@@ -456,14 +463,14 @@ mod tests {
     /// its word; say nothing and it is this machine's wall clock.
     #[test]
     fn a_tool_argument_with_no_zone_is_read_as_the_local_wall_clock() {
-        let zoned = read("2026-08-21T14:30:00Z").expect("a zoned time");
+        let zoned = parse("2026-08-21T14:30:00Z").expect("a zoned time");
         assert_eq!(
             zoned.iso(),
             "2026-08-21T14:30:00Z",
             "a stated zone is left alone"
         );
         assert_eq!(
-            read("2026-08-21T16:30:00+02:00").expect("an offset").iso(),
+            parse("2026-08-21T16:30:00+02:00").expect("an offset").iso(),
             "2026-08-21T14:30:00Z"
         );
 
@@ -472,7 +479,7 @@ mod tests {
         }
         // On a machine set to Berlin, a bare 16:30 in August is 14:30 UTC.
         assert_eq!(
-            read("2026-08-21T16:30:00").expect("a wall clock").iso(),
+            parse("2026-08-21T16:30:00").expect("a wall clock").iso(),
             "2026-08-21T14:30:00Z"
         );
     }
@@ -481,13 +488,13 @@ mod tests {
     #[test]
     fn an_instant_shows_as_a_wall_clock_that_reads_back_the_same() {
         let instant = crate::date::parse_iso("2026-08-21T14:30:00Z").expect("an instant");
-        let shown = show(instant);
+        let shown = format(instant);
         assert!(
             shown.contains('+') || shown.contains('-'),
             "{shown} carries no offset"
         );
         assert_eq!(
-            read(&shown).expect(&shown),
+            parse(&shown).expect(&shown),
             instant,
             "{shown} did not read back"
         );

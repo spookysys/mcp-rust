@@ -224,7 +224,7 @@ subscribers, the daemon does no work, so no timer runs for a page nobody has ope
 
 A poisoned lock aborts the daemon, here and in a backend alike. A poison means a panic left state
 half-written, and the daemon stops rather than serve from it. A backend gets the same answer from
-`mcp::state`, so there is one policy and not one per lock. Stopping is the loud outcome, which is the one
+`mcp::lock`, so there is one policy and not one per lock. Stopping is the loud outcome, which is the one
 we want: a bug found is a bug fixed, and a daemon still answering from data it distrusts hides it.
 
 A tool that panics touching nothing shared is still caught and confined, and costs one call. That is most

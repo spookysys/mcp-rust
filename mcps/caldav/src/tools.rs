@@ -172,7 +172,7 @@ pub fn list_calendars(_: &Ctx) -> Result<Out, String> {
     let now = Stamp::now();
     let (zone, _) = tz::here(now);
     Ok(json!({
-        "now": tz::show(now),
+        "now": tz::format(now),
         "timezone": zone,
         "calendars": calendars.iter().map(|calendar| json!({
             "calendar": calendar.url.text(),
@@ -215,8 +215,8 @@ fn event_json(event: &Event) -> Value {
     let mut out = json!({
         "uid": event.uid,
         "summary": event.summary,
-        "start": tz::show(event.start),
-        "end": tz::show(event.end),
+        "start": tz::format(event.start),
+        "end": tz::format(event.end),
         "whole_day": event.whole_day,
     });
     for (key, value) in [
@@ -380,9 +380,9 @@ pub fn delete_event(ctx: &Ctx) -> Result<Out, String> {
 fn todo_json(todo: &Todo) -> Value {
     let mut out = json!({ "uid": todo.uid, "summary": todo.summary, "status": todo.status });
     for (key, value) in [
-        ("due", todo.due.map(tz::show)),
-        ("start", todo.start.map(tz::show)),
-        ("completed", todo.completed.map(tz::show)),
+        ("due", todo.due.map(tz::format)),
+        ("start", todo.start.map(tz::format)),
+        ("completed", todo.completed.map(tz::format)),
         ("description", todo.description.clone()),
         ("location", todo.location.clone()),
     ] {

@@ -3,7 +3,7 @@
 //! `mcps/imap` and `mcps/caldav` both reach an account over the network, and neither keeps a copy of
 //! the data. Everything here follows from that: a connection to the far end ([`tls`]), the request
 //! format on it ([`http`]), the encodings ([`b64`]) and the date spellings ([`date`]) the protocols
-//! carry, the password ([`secret`]), and the settings that say which account to reach ([`store`]).
+//! carry, the password ([`secret`]), and the settings that say which account to reach ([`state`]).
 //! [`tz`] is here because a time on the wire is a wall clock, and somebody has to know whose.
 //!
 //! Nothing here knows about MCP, and this crate does not depend on `mcp`. Nothing here holds mail or
@@ -13,7 +13,7 @@ pub mod b64;
 pub mod date;
 pub mod http;
 pub mod secret;
-pub mod store;
+pub mod state;
 pub mod tls;
 pub mod tz;
 

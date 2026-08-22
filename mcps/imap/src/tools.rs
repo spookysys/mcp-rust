@@ -100,7 +100,7 @@ fn strings(ctx: &Ctx, key: &str) -> Vec<String> {
 fn date(ctx: &Ctx, key: &str) -> Result<Option<Stamp>, String> {
     match ctx.opt_str(key) {
         None => Ok(None),
-        Some(text) => tz::read(text)
+        Some(text) => tz::parse(text)
             .map(Some)
             .map_err(|e| format!("`{key}`: {e}. Write it as 2026-08-21.")),
     }
@@ -131,7 +131,7 @@ fn summary_json(summary: &Summary, folder: Option<&str>) -> Value {
         "uid": summary.uid,
         "from": summary.from,
         "subject": summary.subject,
-        "date": summary.date.map(tz::show),
+        "date": summary.date.map(tz::format),
         "read": summary.seen(),
         "size": summary.size,
     });
@@ -219,7 +219,7 @@ pub fn list_accounts(_: &Ctx) -> Result<Out, String> {
     let now = Stamp::now();
     Ok(json!({
         // The clock, so a caller asked for "since yesterday" need not guess today's date or the zone.
-        "now": tz::show(now),
+        "now": tz::format(now),
         "timezone": tz::here(now).0,
         "accounts": accounts.iter().map(|account| json!({
             "account": account.id,
@@ -240,7 +240,7 @@ pub fn list_folders(ctx: &Ctx) -> Result<Out, String> {
 
     let now = Stamp::now();
     Ok(json!({
-        "now": tz::show(now),
+        "now": tz::format(now),
         "timezone": tz::here(now).0,
         "folders": folders.iter().map(|folder| json!({
             "folder": folder.name,
@@ -478,7 +478,7 @@ pub fn read(ctx: &Ctx) -> Result<Out, String> {
         "to": mail::addresses(headers.get("to")),
         "cc": mail::addresses(headers.get("cc")),
         "subject": headers.text("subject").unwrap_or_default(),
-        "date": headers.get("date").and_then(|d| net::date::parse_rfc5322(d).ok()).map(tz::show),
+        "date": headers.get("date").and_then(|d| net::date::parse_rfc5322(d).ok()).map(tz::format),
         "message_id": headers.get("message-id").map(mail::bare_id),
         "attachments": attachments_json(&message),
     });

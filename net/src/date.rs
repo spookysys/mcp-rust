@@ -144,7 +144,7 @@ impl Stamp {
 /// Read ISO 8601: `2026-08-21T14:30:00Z`, `...+02:00`, `...-0700`, or a bare `2026-08-21`.
 ///
 /// A bare date means midnight, and a time with neither `Z` nor an offset is left where it is: both are
-/// wall clocks with no zone, and this file does not know which zone to read them in. [`crate::tz::read`]
+/// wall clocks with no zone, and this file does not know which zone to read them in. [`crate::tz::parse`]
 /// is the one that does. Fractional seconds are read and dropped, because nothing here has a use for
 /// them and rejecting a timestamp over them would only be rude.
 pub fn parse_iso(text: &str) -> Result<Stamp, String> {

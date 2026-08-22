@@ -5,7 +5,7 @@
 //! an account to work in.
 //!
 //! What is a setting and what is a secret is decided here and nowhere else. The host, the port, the
-//! user name and the preferences are settings and live in [`net::store`]. The password is a secret and
+//! user name and the preferences are settings and live in [`net::state`]. The password is a secret and
 //! lives in the keyring, written from the admin door and never read back; see [`net::secret`]. Nothing
 //! in this file returns a password to a caller, and [`Account::describe`] is what a tool is allowed to
 //! say about one.
@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use mcp::{Value, json};
-use net::{secret, store};
+use net::{secret, state};
 
 use crate::imap::Session;
 
@@ -152,11 +152,11 @@ static ACCOUNTS: Mutex<Option<Vec<Account>>> = Mutex::new(None);
 
 /// Every account, in the order they were added.
 pub fn all() -> Result<Vec<Account>, String> {
-    let mut cached = mcp::state(&ACCOUNTS, "the mail accounts");
+    let mut cached = mcp::lock(&ACCOUNTS, "the mail accounts");
     if let Some(known) = cached.as_ref() {
         return Ok(known.clone());
     }
-    let loaded = match store::load("imap", FILE)? {
+    let loaded = match state::load("imap", FILE)? {
         None => Vec::new(),
         Some(saved) => saved
             .get("accounts")
@@ -171,12 +171,12 @@ pub fn all() -> Result<Vec<Account>, String> {
 }
 
 fn write(accounts: &[Account]) -> Result<(), String> {
-    store::save(
+    state::save(
         "imap",
         FILE,
         &json!({ "accounts": accounts.iter().map(Account::to_json).collect::<Vec<_>>() }),
     )?;
-    *mcp::state(&ACCOUNTS, "the mail accounts") = Some(accounts.to_vec());
+    *mcp::lock(&ACCOUNTS, "the mail accounts") = Some(accounts.to_vec());
     Ok(())
 }
 
@@ -290,7 +290,7 @@ pub fn set_password(id: &str, password: &str, for_smtp: bool) -> Result<(), Stri
     } else {
         (account.id.clone(), "mail")
     };
-    secret::store(
+    secret::save(
         SERVICE,
         &key,
         &format!(
@@ -330,7 +330,7 @@ static POOL: Mutex<Option<HashMap<String, Slot>>> = Mutex::new(None);
 /// The map's own lock is held only long enough to hand back the account's slot, so a long call on one
 /// account never blocks a call on another.
 fn slot(id: &str) -> Slot {
-    let mut pool = mcp::state(&POOL, "the mail connections");
+    let mut pool = mcp::lock(&POOL, "the mail connections");
     pool.get_or_insert_with(HashMap::new)
         .entry(id.to_owned())
         .or_default()

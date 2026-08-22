@@ -22,7 +22,7 @@ static NOTES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 const NOTES_URI: &str = "mcp://notes";
 
 fn notes() -> std::sync::MutexGuard<'static, Vec<String>> {
-    mcp::state(&NOTES, "the notebook")
+    mcp::lock(&NOTES, "the notebook")
 }
 
 // ---- tools ----------------------------------------------------------------------------------------

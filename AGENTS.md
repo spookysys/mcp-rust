@@ -72,7 +72,7 @@ Cockpit page ----------------------------> the same socket, directly (no mcpcat)
   that kind - a bad index, an `unwrap` on a parse - and they touch nothing another caller can see.
 - **A poisoned lock stops the daemon, wherever that lock is.** A poison flag means a panic left state
   half-written, and Rust says so once. There is no earning that trust back, and serving from it anyway is
-  how a small fault becomes a strange one an hour later. So a backend calls `mcp::state`, never
+  how a small fault becomes a strange one an hour later. So a backend calls `mcp::lock`, never
   `lock().unwrap()` of its own, and it aborts exactly as the connection registry does. Stopping is loud,
   and loud is what we want: every session here is the same person, so a bug found early is worth more
   than a daemon that keeps answering from data it has been told to distrust.
@@ -140,8 +140,8 @@ know the zone, know today's date, and convert; reading the answer back it would 
 to say anything to a person. Both directions fail silently by exactly one hour, twice a year. An offset
 names the same single instant a `Z` does and removes the arithmetic from both ends.
 
-`net::tz` owns the whole of it. `tz::read` turns a tool argument into an instant - a time that names its
-zone is taken at its word, one that does not is this machine's wall clock - and `tz::show` writes an
+`net::tz` owns the whole of it. `tz::parse` turns a tool argument into an instant - a time that names its
+zone is taken at its word, one that does not is this machine's wall clock - and `tz::format` writes an
 instant back out. `tz::here` gives the zone name and the current offset, which the tool a caller must
 invoke first anyway (`list_calendars`, `list_folders`, `list_accounts`) reports as `now` and `timezone`,
 so a relative time needs no guessing. Zones come from `/usr/share/zoneinfo`, so a phone's
@@ -179,7 +179,7 @@ when a tool runs fails that tool with a message telling the person to unlock it.
 waited five minutes instead, which turns a fixable state into a hung agent.
 
 **Settings are not secrets, and they go somewhere else.** Which server, which user name, which folder:
-those are `net::store`, under `$XDG_STATE_HOME/mcp-<name>/`, written atomically and validated on read.
+those are `net::state`, under `$XDG_STATE_HOME/mcp-<name>/`, written atomically and validated on read.
 That is separate from `~/.config/mcp-<name>/env`, which a person edits and systemd reads at start.
 State is what the daemon changes while it runs, which is everything the Cockpit page sets.
 
@@ -358,7 +358,7 @@ may depend on it or need it to run.
 | lock | `$XDG_RUNTIME_DIR/mcp-<name>[-<door>].lock`, held for the process's life so a second daemon cannot take a live door |
 | units | one `.socket` per door, generated from `const DOORS`, plus one `mcp-<name>.service` |
 | config | `~/.config/mcp-<name>/env` (0600), environment only - there is no config-file parser |
-| state | `$XDG_STATE_HOME/mcp-<name>/` (0700), written by the daemon through `net::store` |
+| state | `$XDG_STATE_HOME/mcp-<name>/` (0700), written by the daemon through `net::state` |
 | secrets | the login keyring, `service=mcp-<name>` and `account=<id>`. See *Secrets* |
 
 **A daemon never goes on `PATH`; `mcpcat` does.** The two are different things. Nobody starts a daemon

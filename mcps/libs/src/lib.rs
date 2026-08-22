@@ -739,7 +739,7 @@ impl Ctx<'_> {
 /// static NOTES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 ///
 /// fn notes() -> MutexGuard<'static, Vec<String>> {
-///     mcp::state(&NOTES, "the notebook")
+///     mcp::lock(&NOTES, "the notebook")
 /// }
 /// ```
 ///
@@ -757,8 +757,8 @@ impl Ctx<'_> {
 /// The abort happens at the next lock rather than at the panic, because only a backend knows its own
 /// locks. So the caller whose tool panicked gets an ordinary failed call, and the caller after it brings
 /// the daemon down. One call late, still loud.
-pub fn state<T>(lock: &'static Mutex<T>, name: &str) -> MutexGuard<'static, T> {
-    lock.lock().unwrap_or_else(|_| poisoned(name))
+pub fn lock<T>(mutex: &'static Mutex<T>, name: &str) -> MutexGuard<'static, T> {
+    mutex.lock().unwrap_or_else(|_| poisoned(name))
 }
 
 /// What a poisoned lock does, wherever it is found. It never returns.
@@ -799,7 +799,7 @@ mod tests {
     #[test]
     fn an_untouched_lock_hands_over_its_guard() {
         static FINE: Mutex<u8> = Mutex::new(7);
-        assert_eq!(*state(&FINE, "the test lock"), 7);
+        assert_eq!(*lock(&FINE, "the test lock"), 7);
     }
 
     /// A poisoned lock stops the daemon, which is the requirement this whole policy rests on.
@@ -813,12 +813,12 @@ mod tests {
             // A tool panicking while it holds backend state, caught by the lib exactly as `tools_call`
             // catches it. The failed call goes back to its caller and the daemon is still up.
             let _ = std::panic::catch_unwind(|| {
-                let _held = state(&GUARDED, "the test lock");
+                let _held = lock(&GUARDED, "the test lock");
                 panic!("a bug inside a tool, while the lock is held");
             });
             // The next caller is the one that finds the poison. This must not return.
-            let _found = state(&GUARDED, "the test lock");
-            unreachable!("`state` returned a guard for a poisoned lock");
+            let _found = lock(&GUARDED, "the test lock");
+            unreachable!("`lock` returned a guard for a poisoned lock");
         }
 
         let child = Command::new(std::env::current_exe().expect("the path to this test binary"))

@@ -1,6 +1,9 @@
 //! Where a backend keeps the settings it was given, and how it writes them without ever leaving half a
 //! file behind.
 //!
+//! `state` and not `config`, because these are the settings the daemon changes while it runs - the
+//! accounts somebody added on the Cockpit page. `$XDG_STATE_HOME` is the directory for exactly that.
+//!
 //! This is not the `env` file. That one a person edits, systemd reads at start, and nothing writes.
 //! This is the daemon's own: the mail accounts and the calendar server that were added through the
 //! Cockpit page, which the daemon must be able to change while it runs. So it lives under

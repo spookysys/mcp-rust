@@ -1,7 +1,7 @@
 //! The one way a backend here gets a password: the login keyring, through `secret-tool`.
 //!
 //! A password is written once, from the Cockpit page, and after that it only ever moves in one
-//! direction. [`store`] puts one in the keyring, [`lookup`] hands it to the code that opens a
+//! direction. [`save`] puts one in the keyring, [`lookup`] hands it to the code that opens a
 //! connection, and nothing returns one to a caller. A tool may report [`present`] - whether there is a
 //! password at all - and that is the whole of what a caller can learn.
 //!
@@ -10,7 +10,7 @@
 //! this workspace does not build.
 //!
 //! A password never appears in a command line, because `/proc` makes an argument list readable to
-//! every process of this user. `secret-tool store` reads it from standard input, which is why [`store`]
+//! every process of this user. `secret-tool store` reads it from standard input, which is why [`save`]
 //! writes to a pipe instead of passing a flag.
 
 use std::collections::HashMap;
@@ -43,12 +43,15 @@ fn key(service: &str, account: &str) -> (String, String) {
     (service.to_owned(), account.to_owned())
 }
 
-/// Write a password into the keyring, replacing any password stored under the same two attributes.
+/// Save a password into the keyring, replacing any password held under the same two attributes.
+///
+/// `save`, matching [`crate::state::save`], because persisting a thing is one act whichever place it
+/// goes. The command underneath is `secret-tool store`; the doc says so and the name does not have to.
 ///
 /// `service` is `mcp-<backend>` and `account` names which account within it, so two mail accounts at
 /// the same provider never overwrite each other. `label` is what the keyring shows a person in
 /// Seahorse, so write it as a sentence: "IMAP password for work@example.org".
-pub fn store(service: &str, account: &str, label: &str, password: &str) -> Result<(), String> {
+pub fn save(service: &str, account: &str, label: &str, password: &str) -> Result<(), String> {
     if password.is_empty() {
         return Err("an empty password is not a password; use `forget` to remove one".to_owned());
     }
@@ -218,6 +221,6 @@ mod tests {
 
     #[test]
     fn an_empty_password_is_refused_rather_than_stored() {
-        assert!(store("mcp-test", "nobody", "test", "").is_err());
+        assert!(save("mcp-test", "nobody", "test", "").is_err());
     }
 }
