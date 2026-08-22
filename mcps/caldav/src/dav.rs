@@ -274,6 +274,32 @@ impl Dav {
         Ok(objects_in(&answer).into_iter().next())
     }
 
+    /// One object, found by the UID it carries rather than by where it is filed.
+    ///
+    /// `<calendar>/<uid>.ics` is a guess, and a server is free to file an object anywhere in the
+    /// collection. Asking the server which href holds a UID is the only way to be sure, and it is the
+    /// standard `calendar-query` filter, so every CalDAV server answers it.
+    pub fn by_uid(
+        &mut self,
+        calendar: &Url,
+        component: &str,
+        uid: &str,
+    ) -> Result<Option<Object>, String> {
+        let body = format!(
+            "<c:calendar-query xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\">\
+             <d:prop><d:getetag/><c:calendar-data/></d:prop>\
+             <c:filter><c:comp-filter name=\"VCALENDAR\">\
+             <c:comp-filter name=\"{component}\">\
+             <c:prop-filter name=\"UID\">\
+             <c:text-match collation=\"i;octet\">{}</c:text-match>\
+             </c:prop-filter></c:comp-filter></c:comp-filter></c:filter>\
+             </c:calendar-query>",
+            xml::escape(uid)
+        );
+        let answer = self.report(calendar, &body)?;
+        Ok(objects_in(&answer).into_iter().next())
+    }
+
     /// Create or replace one object, and return the ETag the server gave it.
     pub fn put(&mut self, href: &Url, ics: &str, only: Only) -> Result<Option<String>, String> {
         let condition = match &only {
@@ -438,7 +464,11 @@ pub fn safe_uid(uid: &str) -> Result<&str, String> {
     }
 }
 
-/// The address of one object: `<calendar>/<uid>.ics`, which is where every CalDAV server stores it.
+/// Where an object is most likely filed: `<calendar>/<uid>.ics`.
+///
+/// It is a guess, not a rule. Almost every server files an object there, and it is the href to use when
+/// creating one, but a server may keep an object anywhere in the collection. [`Dav::by_uid`] is what
+/// finds one that is somewhere else.
 pub fn object_url(calendar: &Url, uid: &str) -> Result<Url, String> {
     let uid = safe_uid(uid)?;
     let path = calendar.path.trim_end_matches('/');

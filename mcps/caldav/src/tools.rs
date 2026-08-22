@@ -12,7 +12,7 @@ use net::http::Url;
 use net::tz;
 
 use crate::config;
-use crate::dav::{self, Dav, Only};
+use crate::dav::{self, Dav, Object, Only};
 use crate::ical::{self, Event, NEEDS_ACTION, TODO_STATUSES, Todo};
 
 // ---- reading arguments ----------------------------------------------------------------------------
@@ -160,6 +160,42 @@ fn where_it_is(calendar: &Url, href: &str, guessed: &Url) -> Result<Url, String>
         return Ok(guessed.clone());
     }
     calendar.join(href)
+}
+
+/// The object carrying `uid`, wherever the server keeps it.
+///
+/// The guessed `<calendar>/<uid>.ics` is where almost every server files an object, and asking for that
+/// href directly costs one request, so it is tried first. A server that files it elsewhere answers
+/// nothing there, and then the server is asked which href holds the uid. Without that second step an
+/// event `list_events` had just returned could not be changed or removed at all.
+///
+/// The guessed href is trusted only when the object at it really carries the uid. A different object
+/// filed under that name would otherwise be the one updated, or deleted, which nothing undoes.
+fn locate(
+    dav: &mut Dav,
+    calendar: &Url,
+    component: &str,
+    uid: &str,
+    guessed: &Url,
+) -> Result<Option<Object>, String> {
+    if let Some(object) = dav.object(calendar, &guessed.path)?
+        && carries(&object, component, uid)
+    {
+        return Ok(Some(object));
+    }
+    dav.by_uid(calendar, component, uid)
+}
+
+/// Whether an object holds the component with this uid. An object that will not parse holds nothing we
+/// can act on, so it answers false and the search goes on.
+fn carries(object: &Object, component: &str, uid: &str) -> bool {
+    let Ok(parsed) = ical::parse(&object.data) else {
+        return false;
+    };
+    match component {
+        "VTODO" => ical::todos(&parsed).iter().any(|todo| todo.uid == uid),
+        _ => ical::events(&parsed).iter().any(|event| event.uid == uid),
+    }
 }
 
 // ---- calendars ------------------------------------------------------------------------------------
@@ -325,8 +361,7 @@ pub fn update_event(ctx: &Ctx) -> Result<Out, String> {
         // Read, change, write back with the ETag. Sending only the changed fields is not an option:
         // CalDAV has no partial update, so the whole object goes back and the rest of it has to be
         // the rest of what was there.
-        let object = dav
-            .object(&calendar, &url.path)?
+        let object = locate(dav, &calendar, "VEVENT", &uid, &url)?
             .ok_or_else(|| format!("there is no event `{uid}` in this calendar"))?;
         let parsed = ical::parse(&object.data)?;
         let mut event = ical::events(&parsed)
@@ -372,7 +407,13 @@ pub fn delete_event(ctx: &Ctx) -> Result<Out, String> {
     let calendar = calendar(ctx)?;
     let uid = dav::safe_uid(ctx.str("uid")?)?.to_owned();
     let url = dav::object_url(&calendar, &uid)?;
-    config::with_server(|dav| dav.delete(&url, None))?;
+    config::with_server(|dav| {
+        // Find it before removing it. Deleting the guessed href would miss an event the server filed
+        // somewhere else, and would remove whatever else happened to be under that name.
+        let object = locate(dav, &calendar, "VEVENT", &uid, &url)?
+            .ok_or_else(|| format!("there is no event `{uid}` in this calendar"))?;
+        dav.delete(&where_it_is(&calendar, &object.href, &url)?, None)
+    })?;
     Ok(format!("event `{uid}` is gone").into())
 }
 
@@ -539,8 +580,7 @@ fn change_todo(ctx: &Ctx, status: Option<String>) -> Result<Out, String> {
     let start = opt_time(ctx, "start")?;
 
     config::with_server(|dav| {
-        let object = dav
-            .object(&calendar, &url.path)?
+        let object = locate(dav, &calendar, "VTODO", &uid, &url)?
             .ok_or_else(|| format!("there is no task `{uid}` in this calendar"))?;
         let parsed = ical::parse(&object.data)?;
         let mut todo = ical::todos(&parsed)
@@ -586,7 +626,12 @@ pub fn delete_todo(ctx: &Ctx) -> Result<Out, String> {
     let calendar = calendar(ctx)?;
     let uid = dav::safe_uid(ctx.str("uid")?)?.to_owned();
     let url = dav::object_url(&calendar, &uid)?;
-    config::with_server(|dav| dav.delete(&url, None))?;
+    config::with_server(|dav| {
+        // Find it before removing it, for the reason `delete_event` gives.
+        let object = locate(dav, &calendar, "VTODO", &uid, &url)?
+            .ok_or_else(|| format!("there is no task `{uid}` in this calendar"))?;
+        dav.delete(&where_it_is(&calendar, &object.href, &url)?, None)
+    })?;
     Ok(format!("task `{uid}` is gone").into())
 }
 
@@ -600,10 +645,14 @@ pub fn set_server(ctx: &Ctx) -> Result<Out, String> {
         "the calendar account is now {} at {}. {}",
         account.user,
         account.url.text(),
-        if net::secret::present(config::SERVICE, &account.user) {
-            "A password for it is already in the keyring."
-        } else {
-            "Set a password with `set_password` before using it."
+        match net::secret::present(config::SERVICE, &account.user) {
+            Ok(true) => "A password for it is already in the keyring.",
+            Ok(false) => "Set a password with `set_password` before using it.",
+            // Telling somebody to set a password we could not check for would have them replace a
+            // working one with whatever they remember.
+            Err(_) =>
+                "The keyring could not be read, so unlock it to find out whether it holds a \
+                       password for this account.",
         }
     )
     .into())
@@ -656,6 +705,41 @@ pub fn forget(_: &Ctx) -> Result<Out, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn object(component: &str, uid: &str) -> Object {
+        Object {
+            href: format!("/cal/{uid}.ics"),
+            etag: None,
+            data: format!(
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:{component}\r\nUID:{uid}\r\n\
+                 SUMMARY:whatever\r\nDTSTART:20260821T120000Z\r\nDTEND:20260821T130000Z\r\n\
+                 END:{component}\r\nEND:VCALENDAR\r\n"
+            ),
+        }
+    }
+
+    /// The guessed href is only trusted when what is at it really carries the uid. A different object
+    /// filed under that name would otherwise be the one updated, or deleted, and nothing undoes that.
+    #[test]
+    fn an_object_is_recognised_only_by_the_uid_it_actually_carries() {
+        assert!(carries(&object("VEVENT", "abc"), "VEVENT", "abc"));
+        assert!(!carries(&object("VEVENT", "abc"), "VEVENT", "def"));
+        // A task is not an event, whatever it is filed as.
+        assert!(!carries(&object("VTODO", "abc"), "VEVENT", "abc"));
+        assert!(carries(&object("VTODO", "abc"), "VTODO", "abc"));
+    }
+
+    /// Something that will not parse carries nothing we can act on, so the search moves on to ask the
+    /// server rather than treating the guess as a hit.
+    #[test]
+    fn an_object_that_will_not_parse_carries_nothing() {
+        let rubbish = Object {
+            href: "/cal/abc.ics".to_owned(),
+            etag: None,
+            data: "not iCalendar at all".to_owned(),
+        };
+        assert!(!carries(&rubbish, "VEVENT", "abc"));
+    }
 
     #[test]
     fn a_fresh_identifier_looks_like_a_uuid_and_is_not_the_last_one() {
