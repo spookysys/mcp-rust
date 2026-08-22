@@ -242,20 +242,22 @@ pub fn list_events(ctx: &Ctx) -> Result<Out, String> {
     }
 
     let objects = config::with_server(|dav| dav.objects(&calendar, "VEVENT", Some((from, to))))?;
+    // A single object that will not parse is skipped rather than losing the listing, and counted, so a
+    // calendar that has one is not silently short an event. The count is taken in this one pass: parsing
+    // every object twice doubled the iCalendar work of a listing.
+    let mut unreadable = 0usize;
     let mut events: Vec<Event> = objects
         .iter()
-        // A single object that will not parse is skipped rather than losing the listing. It is
-        // reported below as a count, so a calendar that has one is not silently short an event.
-        .filter_map(|object| ical::parse(&object.data).ok())
-        .flat_map(|calendar| ical::events(&calendar))
+        .filter_map(|object| match ical::parse(&object.data) {
+            Ok(calendar) => Some(ical::events(&calendar)),
+            Err(_) => {
+                unreadable += 1;
+                None
+            }
+        })
+        .flatten()
         .collect();
     events.sort_by_key(|event| event.start);
-
-    let unreadable = objects.len()
-        - objects
-            .iter()
-            .filter(|o| ical::parse(&o.data).is_ok())
-            .count();
     let mut out = json!({
         "events": events.iter().map(event_json).collect::<Vec<_>>(),
         "count": events.len(),
