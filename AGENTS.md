@@ -67,6 +67,10 @@ Cockpit page ----------------------------> the same socket, directly (no mcpcat)
   not even in `private/`: no passwords, phone numbers, or API hashes in committed files. The one way is
   `net::secret`, which is the login keyring through `secret-tool`, and every backend uses it the same
   way. See *Secrets* below for the whole of it.
+- **A tool that sends or destroys asks the person first.** The rule rides in the tool's own
+  description, where the model meets it on every listing, and the wording is the backend's own because
+  only the backend knows what the action costs. A tool that reaches another person asks twice: the
+  exact wording, then the act of sending. See *Consent* below.
 - **`panic = "abort"` is never set, and every call is caught.** One bad request must not kill the daemon.
   A panic in a tool is that caller's logic error, so it comes back as a failed call. Most tool bugs are
   that kind - a bad index, an `unwrap` on a parse - and they touch nothing another caller can see.
@@ -182,6 +186,34 @@ waited five minutes instead, which turns a fixable state into a hung agent.
 those are `net::state`, under `$XDG_STATE_HOME/mcp-<name>/`, written atomically and validated on read.
 That is separate from `~/.config/mcp-<name>/env`, which a person edits and systemd reads at start.
 State is what the daemon changes while it runs, which is everything the Cockpit page sets.
+
+## Consent
+
+A tool that sends something or destroys something asks the person before it acts, and it says so in
+its own description. The description is where the rule has to be, because a client puts it in front of
+the model on every `tools/list`. The door's instructions say it too, but they arrive once, when the
+connection opens, and a long conversation drifts away from them. So the rule rides with the tool, and
+the model meets it again at each listing. The door text repeats it, it does not replace it.
+
+**The wording is the backend's own, because only the backend knows what the action costs.** A delete
+with a trash behind it can be undone; a delete straight to the server cannot. A calendar write reaches
+nobody; a sent mail cannot be recalled. There is no one sentence that fits all of them, so this rule
+is not in the lib. The lib is the protocol, and consent is a policy the lib has no notion of, the same
+way it has no notion of "admin". `mcps/imap` and `mcps/caldav` each write their own, in an `ask_first!`
+or `ask_twice!` macro at the top of the file, so one wording covers every tool of one kind in that
+backend and a reviewer reads it in one place.
+
+**A tool that reaches another person asks twice, and separately.** One yes to the exact wording, shown
+word for word, and a second yes to the act of sending. They are two decisions. Approving a text is not
+saying to send it, and saying "send it" about a text nobody read approves nothing. Neither yes implies
+the other, and neither carries to the next message. A tool that changes only the person's own data asks
+once, to that exact action. A backend unsure which it is asks twice.
+
+**What is not a yes**: "ok", a thumbs up, silence, or a plan the person agreed to earlier. The daemon
+enforces none of this, because a door is not a boundary and `Hints` is untrusted, so the description is
+the only place the rule lives. For a send a careless model cannot make on its own, the person releases
+it from a surface the agent does not reach, such as the Cockpit page; until a backend does that, the
+words are the guard.
 
 ## Comments and documentation
 
