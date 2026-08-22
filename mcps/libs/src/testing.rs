@@ -460,7 +460,7 @@ impl Conn {
     ///
     /// Every message is checked before it is returned, so a malformed reply fails the test that
     /// provoked it, not the next one to look closely. This harness once stayed green while the daemon
-    /// sent a result every strict client refused, which is what [`well_formed`] guards against now.
+    /// sent a result every strict client refused, which is what `well_formed` guards against now.
     pub fn recv(&mut self) -> Value {
         let mut line = String::new();
         let read = self.reader.read_line(&mut line).expect("read");

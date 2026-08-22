@@ -96,7 +96,7 @@ static CONNS: Mutex<Vec<Conn>> = Mutex::new(Vec::new());
 ///
 /// The registry is the strongest case for that policy: it holds the live channels to the writer
 /// threads and the subscriptions sitting on them, and none of that can be rebuilt by guessing. See
-/// [`crate::state`], which is the same answer for a backend's own state.
+/// [`crate::lock`], which is the same answer for a backend's own state.
 fn conns() -> std::sync::MutexGuard<'static, Vec<Conn>> {
     CONNS
         .lock()

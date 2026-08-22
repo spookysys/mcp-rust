@@ -1,7 +1,7 @@
 //! A TCP connection, with or without TLS, and the same type either way.
 //!
 //! Two shapes of TLS arrive here. A mail submission port and an IMAPS port hand you TLS from the first
-//! byte, which is [`connect_tls`]. SMTP on port 587 starts in the clear and upgrades once the server
+//! byte, which is [`Stream::connect_tls`]. SMTP on port 587 starts in the clear and upgrades once the server
 //! says it can, which is [`Stream::upgrade`]. Both end as a [`Stream`], so nothing above this file
 //! writes the word `rustls`.
 //!
