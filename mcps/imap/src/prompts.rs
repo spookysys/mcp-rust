@@ -9,7 +9,7 @@
 //! in the answer needs no guess. What the model needs from the server, the model fetches itself.
 
 use mcp::{Ctx, Msg};
-use net::date::Stamp;
+use net::Stamp;
 use net::tz;
 
 use crate::accounts;

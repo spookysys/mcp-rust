@@ -11,7 +11,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 
-use net::date::Stamp;
+use net::Stamp;
 use net::{Stream, b64};
 
 /// A file to send with a message.
