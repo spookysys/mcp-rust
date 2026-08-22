@@ -764,3 +764,30 @@ fn a_door_acknowledges_exactly_the_list_changes_it_can_send() {
     assert_eq!(main.seen("notifications/tools/list_changed").len(), 1);
     assert!(admin.seen("notifications/tools/list_changed").is_empty());
 }
+
+/// On the newer protocol there is no `initialize`, so a client that sends one is refused with an error
+/// that names the call to make instead, rather than being left to guess. This is what a `--modern`
+/// daemon tells an old client such as OpenCode, and it used to be checked only by `cargo xtask verify`
+/// through the real client, which is flaky about which doors it lists. The refusal is the lib's, so demo
+/// proves it for every backend.
+#[cfg(feature = "modern")]
+#[test]
+fn the_modern_build_refuses_the_initialize_handshake() {
+    let d = daemon();
+    let mut c = d.connect();
+    let reply = c.call(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": { "name": "an old client", "version": "0" }
+        }),
+    );
+    assert_eq!(reply["error"]["code"], -32601, "{reply}");
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("server/discover")),
+        "the refusal must name the call to make instead: {reply}"
+    );
+}
