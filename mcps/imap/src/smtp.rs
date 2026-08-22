@@ -126,12 +126,12 @@ fn build_body(draft: &Draft) -> Result<Vec<u8>, String> {
         out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
         out.extend_from_slice(
             format!(
-                "Content-Type: {}; name=\"{}\"\r\n\
-                 Content-Disposition: attachment; filename=\"{}\"\r\n\
+                "Content-Type: {}; {}\r\n\
+                 Content-Disposition: attachment; {}\r\n\
                  Content-Transfer-Encoding: base64\r\n\r\n",
                 attachment.mime,
-                quote_param(&encode_header(&attachment.filename)),
-                quote_param(&encode_header(&attachment.filename)),
+                filename_param("name", &attachment.filename),
+                filename_param("filename", &attachment.filename),
             )
             .as_bytes(),
         );
@@ -195,14 +195,27 @@ fn encode_address(address: &str) -> String {
     }
 }
 
-/// Escape a value for an RFC 2045 quoted-string parameter, such as a `filename="..."`.
+/// One MIME parameter carrying a filename, in the form that keeps the whole name.
 ///
-/// A `"` in a filename would otherwise end the string early and a receiver would read a truncated
-/// name; a `\` would be read as an escape. Both are backslash-escaped, the backslash first so the ones
-/// added for a quote are not escaped again. An RFC 2047 encoded word carries neither character, so this
-/// is a no-op on the encoded form and matters only for a plain-ASCII name.
-fn quote_param(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('"', "\\\"")
+/// A plain-ASCII name goes in a quoted-string, with `"` and `\` escaped so neither ends it early. A
+/// name with a non-ASCII or control byte cannot go in a quoted-string, and RFC 2047 forbids an encoded
+/// word in a parameter, so it takes the RFC 2231 extended form: `name*=UTF-8''` and then the bytes,
+/// with everything outside a small safe set percent-encoded. `mime::param` reads both forms back, so
+/// what this backend sends, it can also receive.
+fn filename_param(name: &str, value: &str) -> String {
+    if value.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+        let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+        return format!("{name}=\"{escaped}\"");
+    }
+    let mut encoded = String::new();
+    for &byte in value.as_bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.".contains(&byte) {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    format!("{name}*=UTF-8''{encoded}")
 }
 
 /// Write a header value, as an RFC 2047 encoded word when it is not plain ASCII.
@@ -706,14 +719,22 @@ mod tests {
         assert_eq!(encode_address("bare@example.org"), "bare@example.org");
     }
 
-    /// A quote or a backslash in a filename must be escaped, or it would end the `filename="..."`
-    /// parameter early and a receiver would read a truncated name.
+    /// A plain name is a quoted-string with a quote or backslash escaped, so neither ends it early. A
+    /// name with a non-ASCII byte takes the RFC 2231 extended form, which `mime::param` reads back.
     #[test]
-    fn a_quote_in_a_filename_is_escaped_and_cannot_end_the_parameter() {
-        assert_eq!(quote_param("invoice.pdf"), "invoice.pdf");
-        assert_eq!(quote_param("in\"voice.pdf"), "in\\\"voice.pdf");
-        assert_eq!(quote_param("a\\b.pdf"), "a\\\\b.pdf");
-        // An encoded word carries neither character, so it is passed through untouched.
-        assert_eq!(quote_param("=?utf-8?B?w6k=?="), "=?utf-8?B?w6k=?=");
+    fn a_filename_is_a_quoted_string_or_an_extended_parameter() {
+        assert_eq!(
+            filename_param("filename", "invoice.pdf"),
+            "filename=\"invoice.pdf\""
+        );
+        assert_eq!(
+            filename_param("filename", "in\"voice.pdf"),
+            "filename=\"in\\\"voice.pdf\""
+        );
+        assert_eq!(filename_param("name", "a\\b.pdf"), "name=\"a\\\\b.pdf\"");
+        assert_eq!(
+            filename_param("filename", "Grüße.pdf"),
+            "filename*=UTF-8''Gr%C3%BC%C3%9Fe.pdf"
+        );
     }
 }
