@@ -179,13 +179,22 @@ pub fn set_tasks(offered: bool) -> Result<(), String> {
 /// page refreshes it on every load and subscribes to it.
 pub fn status() -> Value {
     match account() {
-        Ok(Some(account)) => json!({
-            "configured": true,
-            "tasks": tasks_offered(),
-            "server": account.url.text(),
-            "user": account.user,
-            "password": secret::present(SERVICE, &account.user),
-        }),
+        Ok(Some(account)) => {
+            let mut out = json!({
+                "configured": true,
+                "tasks": tasks_offered(),
+                "server": account.url.text(),
+                "user": account.user,
+            });
+            // A locked keyring is not an account without a password. Saying `password: false` for one
+            // would tell a person to set a password they already have, and the one they set would
+            // replace a working password. So `password` is sent only when the keyring answered.
+            match secret::present(SERVICE, &account.user) {
+                Ok(stored) => out["password"] = json!(stored),
+                Err(e) => out["keyring"] = json!(e),
+            }
+            out
+        }
         // No server and no user, rather than two nulls: a field with no value is left out everywhere
         // on this wire, and `configured` is the one field a page has to read either way.
         Ok(None) => json!({ "configured": false, "password": false, "tasks": tasks_offered() }),

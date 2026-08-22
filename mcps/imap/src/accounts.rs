@@ -63,10 +63,16 @@ impl Account {
             "imap": format!("{}:{}", self.host, self.port),
             "smtp": format!("{}:{}", self.smtp_host, self.smtp_port),
             "user": self.user,
-            "password": secret::present(SERVICE, &self.id),
             "save_to_sent": self.save_to_sent,
             "bcc": self.bcc,
         });
+        // A locked keyring is not an account without a password. Saying `password: false` for one
+        // would tell a person to set a password they already have. So `password` is sent only when the
+        // keyring answered, and `keyring` carries the reason when it did not.
+        match secret::present(SERVICE, &self.id) {
+            Ok(stored) => out["password"] = json!(stored),
+            Err(e) => out["keyring"] = json!(e),
+        }
         // A field with no value is left out rather than sent as null, which is the rule everywhere on
         // this wire: a reader then has one thing to test for instead of two.
         for (key, value) in [

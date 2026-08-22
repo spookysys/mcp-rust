@@ -139,8 +139,13 @@ pub fn lookup(service: &str, account: &str) -> Result<Option<String>, String> {
 }
 
 /// Whether a password is stored, without producing it. This is what a status card and a tool may say.
-pub fn present(service: &str, account: &str) -> bool {
-    matches!(lookup(service, account), Ok(Some(_)))
+///
+/// `Err` means the keyring could not be asked at all, which is usually a locked one, and it is not the
+/// same answer as `Ok(false)`. Reporting a locked keyring as "no password" tells a person to set one
+/// they already have, and the one they set replaces a working password with whatever they remember. So
+/// the two stay apart here, and a caller says which it is.
+pub fn present(service: &str, account: &str) -> Result<bool, String> {
+    lookup(service, account).map(|found| found.is_some())
 }
 
 /// Remove a password from the keyring and from the cache.
@@ -217,6 +222,18 @@ mod tests {
     fn two_attributes_cannot_run_together_into_one_key() {
         assert_ne!(key("a", "b\u{0}c"), key("a\u{0}b", "c"));
         assert_ne!(key("ab", "c"), key("a", "bc"));
+    }
+
+    /// An account with no password and a keyring that cannot be asked are two different answers.
+    /// Folding the second into the first told a person to set a password they already had, and the one
+    /// they set would replace a working password with whatever they remembered.
+    #[test]
+    fn no_password_is_told_from_a_keyring_that_could_not_be_asked() {
+        match present("mcp-test", "nobody-has-an-account-by-this-name") {
+            Ok(stored) => assert!(!stored, "a password appeared for an account that has none"),
+            // No reachable keyring on this machine, which is the other answer, and it has to say why.
+            Err(said) => assert!(!said.is_empty(), "an error with nothing to tell the person"),
+        }
     }
 
     #[test]

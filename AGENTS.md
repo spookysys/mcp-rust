@@ -180,7 +180,11 @@ without ever having seen one.
 **A locked keyring is an error, not a wait.** The first lookup after login caches the password in
 memory for the life of the process, so a keyring that locks later costs nothing. One that is locked
 when a tool runs fails that tool with a message telling the person to unlock it. The sibling repo
-waited five minutes instead, which turns a fixable state into a hung agent.
+waited five minutes instead, which turns a fixable state into a hung agent. That covers the check too:
+`present` returns an error for a keyring it could not ask, never `false`. An account with no password
+and a keyring that will not answer are two different states, and reporting the second as the first
+tells a person to set a password they already have. So a status card sends `password` only when the
+keyring answered, and `keyring` with the reason when it did not.
 
 **Settings are not secrets, and they go somewhere else.** Which server, which user name, which folder:
 those are `net::state`, under `$XDG_STATE_HOME/mcp-<name>/`, written atomically and validated on read.
