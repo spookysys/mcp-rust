@@ -117,6 +117,8 @@ pub struct Conn {
     /// What the daemon said this door is for, kept from the handshake so a test can read it without
     /// naming a protocol. `None` when the door sent none.
     instructions: Option<String>,
+    /// What the door said it can do, kept from the handshake for the same reason.
+    capabilities: Value,
 }
 
 impl Conn {
@@ -131,6 +133,7 @@ impl Conn {
             progress: false,
             logging: None,
             instructions: None,
+            capabilities: Value::Null,
         }
     }
 
@@ -140,6 +143,14 @@ impl Conn {
     /// none. [`Conn::open`] must have been called.
     pub fn instructions(&self) -> Option<&str> {
         self.instructions.as_deref()
+    }
+
+    /// The capabilities this door reported when the connection opened.
+    ///
+    /// Each door reports its own, so this is what a client would install handlers from.
+    /// [`Conn::open`] must have been called.
+    pub fn capabilities(&self) -> &Value {
+        &self.capabilities
     }
 
     /// Ask to be told how far along each later call is.
@@ -178,6 +189,7 @@ impl Conn {
             crate::rpc::PROTOCOL
         );
         self.instructions = reply["result"]["instructions"].as_str().map(str::to_owned);
+        self.capabilities = reply["result"]["capabilities"].clone();
         reply["result"]["_meta"]["io.modelcontextprotocol/serverInfo"].clone()
     }
 
@@ -199,6 +211,7 @@ impl Conn {
         );
         self.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
         self.instructions = reply["result"]["instructions"].as_str().map(str::to_owned);
+        self.capabilities = reply["result"]["capabilities"].clone();
         reply["result"]["serverInfo"].clone()
     }
 
@@ -318,12 +331,32 @@ impl Conn {
     /// no acknowledgment, so its version returns `null`.
     #[cfg(feature = "modern")]
     pub fn watch(&mut self, uris: &[&str]) -> Value {
+        self.listen(json!({ "resourceSubscriptions": uris }))
+    }
+
+    /// Ask to be told when this door's tool, resource or prompt list changes.
+    ///
+    /// The two eras opt in differently: the newer one names the lists on `subscriptions/listen`, the
+    /// older one has the door's `listChanged` capability and no request to make. A test says this and
+    /// stays free of the difference, the way [`Conn::open`] and [`Conn::wants_logs`] work.
+    #[cfg(feature = "modern")]
+    pub fn wants_list_changes(&mut self) {
+        self.listen(json!({
+            "toolsListChanged": true,
+            "resourcesListChanged": true,
+            "promptsListChanged": true,
+        }));
+    }
+
+    /// Open one subscription and wait for the daemon to acknowledge it.
+    #[cfg(feature = "modern")]
+    fn listen(&mut self, notifications: Value) -> Value {
         self.next_id += 1;
         let id = self.next_id;
         self.request(
             id,
             "subscriptions/listen",
-            json!({ "notifications": { "resourceSubscriptions": uris } }),
+            json!({ "notifications": notifications }),
         );
 
         let id = json!(id);
@@ -348,6 +381,11 @@ impl Conn {
         }
         Value::Null
     }
+
+    /// The same, for the era with no such request: the door's `listChanged` capability is the opt-in,
+    /// so there is nothing to send.
+    #[cfg(not(feature = "modern"))]
+    pub fn wants_list_changes(&mut self) {}
 
     /// End a subscription by cancelling the request that opened it, then round-trip a `ping`.
     ///

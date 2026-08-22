@@ -31,8 +31,9 @@ const UNSUPPORTED_VERSION: i32 = -32022;
 /// Who may keep a cached result. Always `private`: every socket serves one person in their own runtime
 /// directory, so nothing the daemon says may be shared with another caller.
 const CACHE_SCOPE: &str = "private";
-/// How long a list stays fresh, in milliseconds. A door's lists are `const` and the version is fixed,
-/// so five minutes is safe; the value only has to be non-zero for a client to cache the result at all.
+/// How long a list stays fresh, in milliseconds. Five minutes is safe because a list that can move says
+/// so: a door whose list is asked for advertises `listChanged` and sends it, which is what tells a
+/// client to drop what it cached. The value only has to be non-zero for a client to cache at all.
 const LIST_TTL: u64 = 300_000;
 
 /// Turn one message into at most one response.
@@ -82,7 +83,8 @@ pub(crate) fn answer<T: Mcp>(req: &Value, session: &Session) -> Option<Value> {
     // stream, and the acknowledgment is sent from `subs::listen`. It never reaches `begin`/`finish`, so
     // it holds no in-flight slot for as long as a page is watching.
     if method == "subscriptions/listen" {
-        subs::listen(session.id, &id, watched(params));
+        let (uris, lists) = watched(params);
+        subs::listen(session.id, &id, uris, lists);
         return None;
     }
 
@@ -199,10 +201,26 @@ fn discover<T: Mcp>(door: &Door) -> Value {
     result
 }
 
-/// The resource URIs a `subscriptions/listen` asked to watch. Only `resourceSubscriptions` is read; the
-/// other notification filters name lists this daemon cannot change.
-fn watched(params: &Value) -> Vec<String> {
-    params
+/// What a `subscriptions/listen` asked to be told about: the resource URIs, and which of the three
+/// lists it wants to hear had changed.
+///
+/// A filter this daemon cannot serve is not merely ignored - `subs::listen` drops it from the
+/// acknowledgement too, so what the client is told it will get is what it gets.
+fn watched(params: &Value) -> (Vec<String>, subs::Lists) {
+    let asked = |key: &str| {
+        params
+            .get("notifications")
+            .and_then(|n| n.get(key))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    };
+    let lists = subs::Lists {
+        tools: asked("toolsListChanged"),
+        resources: asked("resourcesListChanged"),
+        prompts: asked("promptsListChanged"),
+    };
+
+    let uris = params
         .get("notifications")
         .and_then(|n| n.get("resourceSubscriptions"))
         .and_then(Value::as_array)
@@ -212,7 +230,9 @@ fn watched(params: &Value) -> Vec<String> {
                 .map(str::to_owned)
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+
+    (uris, lists)
 }
 
 /// How long a client may treat a result as fresh, for the methods the protocol makes cacheable. `None`

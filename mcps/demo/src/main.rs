@@ -8,6 +8,7 @@
 //! nothing about the storage distracts from the features this file exists to show.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use mcp::{
     Arg, Ctx, Door, Hints, Level, Mcp, Msg, Out, Prompt, Resource, Template, Tool, Value, changed,
@@ -20,6 +21,18 @@ static NOTES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// The resource a page watches. When it changes, the daemon says so and the page re-reads.
 const NOTES_URI: &str = "mcp://notes";
+
+/// Whether the notebook takes new notes. `set_writable` on the admin door changes it, and the main
+/// door's tool list is built from it, so closing the notebook takes `write` out of that list entirely.
+///
+/// An `AtomicBool` rather than a `Mutex`, because there is no lock here to be poisoned and nothing to
+/// keep in step with anything else. A switch that has to outlive a restart goes to `net::state`
+/// instead; `mcps/caldav` does that with its task tools.
+static WRITABLE: AtomicBool = AtomicBool::new(true);
+
+fn writable() -> bool {
+    WRITABLE.load(Ordering::Relaxed)
+}
 
 fn notes() -> std::sync::MutexGuard<'static, Vec<String>> {
     mcp::lock(&NOTES, "the notebook")
@@ -120,6 +133,23 @@ fn fails(_: &Ctx) -> Result<Out, String> {
     Err("this tool fails on purpose, so you can see what a failure looks like".to_owned())
 }
 
+/// Open or close the notebook. While it is closed, `write` is not in the main door's tool list at all,
+/// and calling it answers "no such tool" - the same answer as for a tool that was never declared.
+fn set_writable(ctx: &Ctx) -> Result<Out, String> {
+    let writable = ctx
+        .args
+        .get("writable")
+        .and_then(Value::as_bool)
+        .ok_or("`writable` is required and must be true or false")?;
+
+    WRITABLE.store(writable, Ordering::Relaxed);
+    Ok(if writable {
+        "the notebook takes notes again; `write` is back on the main door".into()
+    } else {
+        "the notebook is closed; `write` has left the main door's tool list".into()
+    })
+}
+
 /// Emptying the notebook is destructive, so it lives on the admin door and off the bare one. That keeps
 /// it out of the tool list an ordinary agent is offered. It does not stop anyone: a door is not a
 /// boundary, and whoever can open this socket can call this tool.
@@ -198,21 +228,24 @@ fn review(ctx: &Ctx) -> Result<Vec<Msg>, String> {
 
 // ---- what each door serves ------------------------------------------------------------------------
 
-const MAIN_TOOLS: &[Tool] = &[
-    Tool::new(
-        "write",
-        "Add a note to the notebook.",
-        || {
-            json!({
-                "type": "object",
-                "properties": { "text": { "type": "string", "description": "What the note says." } },
-                "required": ["text"],
-            })
-        },
-        write,
-    )
-    .titled("Write a note")
-    .doing(Hints::WRITES),
+/// The one tool a closed notebook does not serve.
+const WRITING_TOOLS: &[Tool] = &[Tool::new(
+    "write",
+    "Add a note to the notebook.",
+    || {
+        json!({
+            "type": "object",
+            "properties": { "text": { "type": "string", "description": "What the note says." } },
+            "required": ["text"],
+        })
+    },
+    write,
+)
+.titled("Write a note")
+.doing(Hints::WRITES)];
+
+/// What the notebook serves whether it is open or closed.
+const READING_TOOLS: &[Tool] = &[
     Tool::new(
         "read_all",
         "Every note, as structured data.",
@@ -253,14 +286,46 @@ const MAIN_TOOLS: &[Tool] = &[
     .doing(Hints::READS),
 ];
 
-const ADMIN_TOOLS: &[Tool] = &[Tool::new(
-    "clear",
-    "Remove every note.",
-    || json!({ "type": "object", "additionalProperties": false }),
-    clear,
-)
-.titled("Empty the notebook")
-.doing(Hints::DESTROYS)];
+/// The main door's tools, asked for on each request.
+///
+/// This is the whole of what a backend writes to make a tool come and go. The lib does the rest: it
+/// asks again after every tool call, and tells every client whose door can change when the answer
+/// moves. Nothing here announces anything.
+fn main_tools() -> Vec<Tool> {
+    let mut tools = Vec::new();
+    if writable() {
+        tools.extend_from_slice(WRITING_TOOLS);
+    }
+    tools.extend_from_slice(READING_TOOLS);
+    tools
+}
+
+const ADMIN_TOOLS: &[Tool] = &[
+    Tool::new(
+        "clear",
+        "Remove every note.",
+        || json!({ "type": "object", "additionalProperties": false }),
+        clear,
+    )
+    .titled("Empty the notebook")
+    .doing(Hints::DESTROYS),
+    Tool::new(
+        "set_writable",
+        "Open or close the notebook. Closing it takes `write` out of the main door's tool list.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "writable": { "type": "boolean", "description": "true takes new notes, false does not." },
+                },
+                "required": ["writable"],
+            })
+        },
+        set_writable,
+    )
+    .titled("Open or close the notebook")
+    .doing(Hints::WRITES),
+];
 
 // Three resources here, plus the free `mcp://status`, makes four. One page holds three (see the lib's
 // PAGE), so `resources/list` really answers in two pages - the paging path runs for real, not only in a
@@ -313,7 +378,7 @@ const PROMPTS: &[Prompt] = &[Prompt::new(
 // `clear` in its list and cannot call it. Both doors also list the resources and the template, because
 // the Cockpit page connects to the admin socket and reads the notebook from there.
 const DOORS: &[Door] = &[
-    Door::new(None, MAIN_TOOLS)
+    Door::asking(None, main_tools)
         .resources(RESOURCES)
         .templates(TEMPLATES)
         .prompts(PROMPTS),

@@ -232,6 +232,10 @@ fn declared<T: Mcp>() -> Result<&'static [Door], String> {
 
 fn listen<T: Mcp>() -> Result<Vec<Bound>, String> {
     let doors = declared::<T>()?;
+    // Take the first reading of every list that is asked for, before a client can connect and list.
+    // From here on a list that moves is a real change, and the lib announces it without the backend
+    // having to remember to.
+    subs::watch_lists(doors);
     if let Some(bound) = handed_over(doors)? {
         return Ok(bound);
     }
@@ -413,7 +417,7 @@ fn session<T: Mcp>(conn: UnixStream, door: &'static Door) {
         }
     });
 
-    subs::register(id, tx.clone());
+    subs::register(id, tx.clone(), door);
 
     let inflight = Arc::new(AtomicUsize::new(0));
     let mut reader = BufReader::new(conn);

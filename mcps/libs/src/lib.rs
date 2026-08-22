@@ -43,6 +43,7 @@ mod sock;
 mod subs;
 pub mod testing;
 
+use std::borrow::Cow;
 use std::process;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -50,7 +51,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 pub use serde_json;
 pub use serde_json::{Value, json};
-pub use subs::changed;
+pub use subs::{changed, relist};
 
 /// The status resource, served on every door without the backend declaring it.
 ///
@@ -101,6 +102,40 @@ pub trait Mcp {
 /// accepted the socket. No door here is privileged over another. That a door named `admin` tends to
 /// hold the settings tools is a habit of the backends and the Cockpit page; this crate never reads the
 /// name.
+/// A list a door serves: fixed for the life of the process, or asked for when somebody wants it.
+///
+/// Almost every list is `Fixed`. It is a `const` slice, it is served straight from the binary, and it
+/// costs no allocation. `Asked` is for a list that depends on something a person can change - a feature
+/// they have switched off, an account they have added - and the function is called on each request, so
+/// what a caller sees is what is true now.
+///
+/// The lib announces the change: after every `tools/call` it asks each `Asked` list again and sends
+/// `list_changed` for the ones that moved. A backend never has to remember to say so. See
+/// [`relist`] for the rare change that happens outside a tool call.
+pub enum Serves<T: 'static> {
+    Fixed(&'static [T]),
+    Asked(fn() -> Vec<T>),
+}
+
+impl<T: Clone + 'static> Serves<T> {
+    /// What this list holds right now. Borrowed for a `Fixed` list, so the common case allocates
+    /// nothing.
+    pub(crate) fn now(&self) -> Cow<'static, [T]> {
+        match self {
+            Serves::Fixed(items) => Cow::Borrowed(items),
+            Serves::Asked(build) => Cow::Owned(build()),
+        }
+    }
+}
+
+impl<T: 'static> Serves<T> {
+    /// Whether this list is asked for rather than fixed. It decides two things: whether the door
+    /// advertises `listChanged`, and whether [`relist`] watches it.
+    pub(crate) const fn is_asked(&self) -> bool {
+        matches!(self, Serves::Asked(_))
+    }
+}
+
 pub struct Door {
     pub suffix: Option<&'static str>,
     /// What this door is for, in one line a person reads. `cargo xtask install` writes it into the
@@ -115,10 +150,12 @@ pub struct Door {
     /// offers is: a door serving four settings tools should not be told to start by listing folders it
     /// does not have.
     pub instructions: Option<&'static str>,
-    pub tools: &'static [Tool],
-    pub resources: &'static [Resource],
+    pub tools: Serves<Tool>,
+    pub resources: Serves<Resource>,
+    /// Templates have no `Serves`, because the protocol has no `templates/list_changed`: a template
+    /// list that could change would have no way to say so.
     pub templates: &'static [Template],
-    pub prompts: &'static [Prompt],
+    pub prompts: Serves<Prompt>,
 }
 
 impl Door {
@@ -127,10 +164,22 @@ impl Door {
             suffix,
             description: None,
             instructions: None,
-            tools,
-            resources: &[],
+            tools: Serves::Fixed(tools),
+            resources: Serves::Fixed(&[]),
             templates: &[],
-            prompts: &[],
+            prompts: Serves::Fixed(&[]),
+        }
+    }
+
+    /// A door whose tools are asked for on each request, rather than fixed.
+    ///
+    /// For a backend that serves a group of tools only when somebody wants them. `mcps/caldav` does
+    /// this: a person who keeps their tasks elsewhere turns the task tools off, and they leave the
+    /// list rather than sitting in it to be ignored.
+    pub const fn asking(suffix: Option<&'static str>, tools: fn() -> Vec<Tool>) -> Door {
+        Door {
+            tools: Serves::Asked(tools),
+            ..Door::new(suffix, &[])
         }
     }
 
@@ -153,7 +202,18 @@ impl Door {
 
     /// Add resources to this door. [`STATUS`] is served without adding it, so leave it out.
     pub const fn resources(self, resources: &'static [Resource]) -> Door {
-        Door { resources, ..self }
+        Door {
+            resources: Serves::Fixed(resources),
+            ..self
+        }
+    }
+
+    /// Ask for this door's resources on each request, rather than fixing them.
+    pub const fn asking_resources(self, resources: fn() -> Vec<Resource>) -> Door {
+        Door {
+            resources: Serves::Asked(resources),
+            ..self
+        }
     }
 
     /// Add resource templates: URI shapes such as `mcp://note/{id}` that stand for many resources.
@@ -163,7 +223,18 @@ impl Door {
 
     /// Add prompts, the slash commands a person picks.
     pub const fn prompts(self, prompts: &'static [Prompt]) -> Door {
-        Door { prompts, ..self }
+        Door {
+            prompts: Serves::Fixed(prompts),
+            ..self
+        }
+    }
+
+    /// Ask for this door's prompts on each request, rather than fixing them.
+    pub const fn asking_prompts(self, prompts: fn() -> Vec<Prompt>) -> Door {
+        Door {
+            prompts: Serves::Asked(prompts),
+            ..self
+        }
     }
 
     /// What `Description=` says for this door's unit: the backend's own line, or one naming the door.
@@ -252,6 +323,7 @@ pub type SuggestFn = fn(&Ctx, &str) -> Vec<String>;
 // ---- the things a door serves ---------------------------------------------------------------------
 
 /// One tool a door offers. What may call it is settled by which door lists it, not by any field here.
+#[derive(Clone)]
 pub struct Tool {
     pub name: &'static str,
     /// A label a person reads in a tool picker. Set it with [`Tool::titled`]. `name` stays the
@@ -316,6 +388,7 @@ impl Tool {
 /// These are advice, not a guard. They ride in the tool list, which is the server describing itself,
 /// and a client is told not to trust them. The real guard is the door: put the tools that reach a
 /// network behind their own door, and an agent on another door cannot call them, hint or no hint.
+#[derive(Clone, Copy)]
 pub struct Hints {
     /// The tool changes nothing.
     pub read_only: bool,
@@ -529,6 +602,7 @@ impl Arg {
 /// The arguments arrive in [`Ctx::args`], read the same way a tool reads its own. A required argument
 /// that is missing is refused before `render` runs: a prompt is built for a person, and there is no
 /// model waiting to read an error result and recover.
+#[derive(Clone)]
 pub struct Prompt {
     pub name: &'static str,
     pub title: Option<&'static str>,

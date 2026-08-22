@@ -249,7 +249,24 @@ comes from reading what each client calls and handles, not from what its schemas
 
 `ping`; tools, with `title`, `outputSchema`/`structuredContent`, `resource_link` results, and behaviour
 hints; resources; resource templates; `completion/complete`; prompts; pagination on all four list
-methods; `notifications/progress`; `notifications/cancelled`; logging; and resource subscriptions.
+methods; `notifications/progress`; `notifications/cancelled`; logging; resource subscriptions; and
+`listChanged` for tools, resources and prompts.
+
+**A door's lists can change, and the lib says so on its own.** A list is a `const` slice by default and
+costs nothing. `Door::asking`, `.asking_resources` and `.asking_prompts` instead take a function, which
+the lib calls on each request, so what a caller is served is what is true now. `mcps/caldav` puts its
+five task tools behind one, for a person who keeps a calendar here and their tasks elsewhere.
+
+The announcing is the lib's job, not the backend's. After every `tools/call` - the only request that can
+change anything - it asks each of those functions again and sends `list_changed` for the lists whose
+names moved. A backend that had to remember would eventually forget, and a forgotten notification is
+silent: the client keeps a list that is quietly wrong. Only a door whose own list can change advertises
+`listChanged`, and only that door's connections are told, so the daemon never speaks outside what it
+declared at its handshake. `mcp::relist` is the same check by hand, for a change that happens outside a
+tool call.
+
+There is no `listChanged` for templates, because the protocol has none: `templates/list_changed` does
+not exist, so a template list that could change would have no way to say so. Templates stay `const`.
 
 **`instructions` is per door, like everything else a door offers.** The wire has always carried it per
 connection, and a connection is to exactly one door, so a door with its own `.instructing(...)` sends
@@ -257,16 +274,13 @@ that and any other door falls back to `Mcp::instructions()`. Set it wherever the
 work: a client that arrived at an admin door should not be told to begin by listing folders it does not
 have, which is exactly what one text for the whole backend used to do.
 
-Three things are left out on purpose:
+Two things are left out on purpose:
 
 - **Sampling, elicitation, and roots.** Both clients support them, but they are deprecated, and the two
   eras deliver them by different mechanisms: a server-initiated request in the old one,
   `InputRequiredResult` in the new. A backend that used them could not stay identical across the two
   builds, and staying identical is the property the two build targets exist to protect.
 - **Icons.** They are in both clients' schemas, and neither client renders them.
-- **`listChanged` for tools, resources, and prompts.** A door's lists are `const` slices and cannot
-  change while the process runs, so the capability would promise a notification the daemon can never
-  send.
 
 **Logging stays in, although `2026-07-28` deprecates it.** The deprecation points to stderr instead, and
 that assumes the client owns the server process and reads its stderr. Here the daemon is a shared service

@@ -9,12 +9,15 @@
 //! `subscriptions/listen` that opened it. The older `resources/subscribe` has no id, and its URIs
 //! collect on the one subscription whose id is `None`.
 
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{Value, json};
 
+use crate::Door;
 #[cfg_attr(feature = "modern", allow(unused_imports))]
 use crate::Level;
 
@@ -28,6 +31,36 @@ struct Listen {
     /// id. It stays a [`Value`] because a JSON-RPC id may be a string or a number.
     id: Option<Value>,
     uris: Vec<String>,
+    /// Which `list_changed` notifications this subscription asked for. The newer protocol carries them
+    /// as filters on `subscriptions/listen`; the older one has no such request, so nothing sets them
+    /// and the door's capability is the opt-in instead.
+    #[cfg_attr(not(feature = "modern"), allow(dead_code))]
+    lists: Lists,
+}
+
+/// The three list-changed filters a `subscriptions/listen` may carry.
+///
+/// The older protocol has no such request, so nothing there ever sets one: its opt-in is the door's
+/// `listChanged` capability instead. The fields are still declared on both builds so that one `Listen`
+/// serves both eras.
+#[derive(Clone, Copy, Default)]
+#[cfg_attr(not(feature = "modern"), allow(dead_code))]
+pub(crate) struct Lists {
+    pub tools: bool,
+    pub resources: bool,
+    pub prompts: bool,
+}
+
+impl Lists {
+    /// Whether this subscription asked for one kind.
+    #[cfg_attr(not(feature = "modern"), allow(dead_code))]
+    fn wants(&self, which: Which) -> bool {
+        match which {
+            Which::Tools => self.tools,
+            Which::Resources => self.resources,
+            Which::Prompts => self.prompts,
+        }
+    }
 }
 
 /// One request in flight, and the flag that tells it to stop.
@@ -39,6 +72,10 @@ struct Running {
 /// One live connection.
 struct Conn {
     id: u64,
+    /// The door this connection arrived on, fixed by the socket that accepted it. A list change is
+    /// announced only to the connections that could see it, which is what keeps the daemon's
+    /// notifications inside the capabilities each door reported at its handshake.
+    door: &'static Door,
     /// The channel this connection's writer thread drains. Every notification for the connection is
     /// sent here.
     tx: Sender<Vec<u8>>,
@@ -73,9 +110,10 @@ pub(crate) fn next_id() -> u64 {
 }
 
 /// Add a connection to the registry.
-pub(crate) fn register(id: u64, tx: Sender<Vec<u8>>) {
+pub(crate) fn register(id: u64, tx: Sender<Vec<u8>>, door: &'static Door) {
     conns().push(Conn {
         id,
+        door,
         tx,
         listens: Vec::new(),
         running: Vec::new(),
@@ -163,29 +201,50 @@ pub(crate) fn level(conn: u64) -> Option<Level> {
 /// another thread could otherwise arrive first, which the protocol forbids. Sending into an unbounded
 /// channel never blocks, so holding the lock across the send is safe.
 #[cfg(feature = "modern")]
-pub(crate) fn listen(conn: u64, id: &Value, uris: Vec<String>) {
+pub(crate) fn listen(conn: u64, id: &Value, uris: Vec<String>, asked: Lists) {
     let mut conns = conns();
     let Some(c) = conns.iter_mut().find(|c| c.id == conn) else {
         return;
     };
-    let ack = acknowledged(id, &uris);
+    // Acknowledge only what this door can really send. A door whose lists are all `const` cannot send
+    // a list change however keenly the subscription asked for one.
+    let can = Lists {
+        tools: asked.tools && c.door.tools.is_asked(),
+        resources: asked.resources && c.door.resources.is_asked(),
+        prompts: asked.prompts && c.door.prompts.is_asked(),
+    };
+    let ack = acknowledged(id, &uris, can);
     c.listens.push(Listen {
         id: Some(id.clone()),
         uris,
+        lists: can,
     });
     let _ = c.tx.send(ack);
 }
 
 /// The `notifications/subscriptions/acknowledged` line for one subscription.
 ///
-/// It names only the notification types this daemon honours. A door's lists are `const` and never
-/// change, so claiming `toolsListChanged` would promise a notification the daemon can never send. A type
-/// it does not serve is left out, never set to false.
+/// It names only what this daemon will really send for this subscription, and a type it will not send
+/// is left out rather than set to false.
+///
+/// This is a contract, so it has to be exact in both directions. Naming a filter the daemon ignores
+/// would have a client believe a promise nobody kept; leaving out one it then sends would have the
+/// daemon contradict what it had just said. So a list is named here only when the subscription asked
+/// for it and the door can actually serve it, and [`relist`] sends to exactly the subscriptions named.
 #[cfg(feature = "modern")]
-fn acknowledged(id: &Value, uris: &[String]) -> Vec<u8> {
+fn acknowledged(id: &Value, uris: &[String], can: Lists) -> Vec<u8> {
     let mut notifications = json!({});
     if !uris.is_empty() {
         notifications["resourceSubscriptions"] = json!(uris);
+    }
+    if can.tools {
+        notifications["toolsListChanged"] = json!(true);
+    }
+    if can.resources {
+        notifications["resourcesListChanged"] = json!(true);
+    }
+    if can.prompts {
+        notifications["promptsListChanged"] = json!(true);
     }
     notification(
         "notifications/subscriptions/acknowledged",
@@ -206,6 +265,7 @@ pub(crate) fn subscribe(id: u64, uri: &str) {
             c.listens.push(Listen {
                 id: None,
                 uris: Vec::new(),
+                lists: Lists::default(),
             });
             c.listens.last_mut().expect("just pushed")
         }
@@ -269,4 +329,139 @@ pub(crate) fn line(v: Value) -> Vec<u8> {
 /// One JSON-RPC notification, framed. A notification carries no id, because nobody answers it.
 pub(crate) fn notification(method: &str, params: Value) -> Vec<u8> {
     line(json!({ "jsonrpc": "2.0", "method": method, "params": params }))
+}
+
+// ---- lists that change ------------------------------------------------------------------------------
+
+/// The doors this daemon serves, remembered at startup.
+///
+/// [`relist`] needs them and is called from places the backend type does not reach, so the doors are
+/// kept here rather than threaded through every call site.
+static DOORS: OnceLock<&'static [Door]> = OnceLock::new();
+
+/// The shape each asked-for list had when it was last looked at, so a change can be told from a
+/// repeat. Keyed by the door's place in `DOORS` and which of its lists this is.
+static SHAPES: Mutex<Option<HashMap<(usize, Which), u64>>> = Mutex::new(None);
+
+/// Which of a door's lists a shape belongs to.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Which {
+    Tools,
+    Resources,
+    Prompts,
+}
+
+fn shapes() -> std::sync::MutexGuard<'static, Option<HashMap<(usize, Which), u64>>> {
+    SHAPES
+        .lock()
+        .unwrap_or_else(|_| crate::poisoned("the record of which lists have changed"))
+}
+
+/// Remember the doors, and take the first reading of every list that is asked for.
+///
+/// The first reading is what makes [`relist`] silent at startup: it records each shape without
+/// announcing, so the first announcement is a real change and not the daemon noticing itself.
+pub(crate) fn watch_lists(doors: &'static [Door]) {
+    let _ = DOORS.set(doors);
+    relist();
+}
+
+/// Ask every list that is asked for whether it still holds what it held, and tell every connection
+/// about the ones that moved.
+///
+/// The lib calls this after every `tools/call`, which is the only request that can change anything, so
+/// a backend does not have to remember to announce. Call it by hand only when something changes
+/// outside a tool call - a background thread that discovered a new account, say.
+///
+/// Nothing is sent for a list that is fixed, nothing for one that came back the same, and nothing to a
+/// connection on another door. That last one matters: a door reports its own capabilities at the
+/// handshake, so a door whose lists are all fixed promises no `listChanged`, and sending it one anyway
+/// would be the daemon speaking outside what it had just declared.
+pub fn relist() {
+    let Some(doors) = DOORS.get() else {
+        return;
+    };
+    for (at, door) in doors.iter().enumerate() {
+        if door.tools.is_asked() {
+            let now = shape(door.tools.now().iter().map(|t| t.name));
+            moved(
+                door,
+                at,
+                Which::Tools,
+                now,
+                "notifications/tools/list_changed",
+            );
+        }
+        if door.resources.is_asked() {
+            let now = shape(door.resources.now().iter().map(|r| r.uri));
+            moved(
+                door,
+                at,
+                Which::Resources,
+                now,
+                "notifications/resources/list_changed",
+            );
+        }
+        if door.prompts.is_asked() {
+            let now = shape(door.prompts.now().iter().map(|p| p.name));
+            moved(
+                door,
+                at,
+                Which::Prompts,
+                now,
+                "notifications/prompts/list_changed",
+            );
+        }
+    }
+}
+
+/// Record a list's shape, and announce it if this is not the first look and it differs.
+fn moved(door: &'static Door, at: usize, which: Which, now: u64, method: &str) {
+    let announce = {
+        let mut shapes = shapes();
+        let seen = shapes.get_or_insert_with(HashMap::new);
+        match seen.insert((at, which), now) {
+            // The first look, taken at startup. Nobody has listed yet, so nobody is behind.
+            None => false,
+            Some(before) => before != now,
+        }
+    };
+    if announce {
+        // Only this door's connections. Every `Door` is `'static` and each connection holds the one the
+        // kernel handed it, so comparing the addresses is exact.
+        for c in conns().iter().filter(|c| std::ptr::eq(c.door, door)) {
+            if wanted(c, which) {
+                let _ = c.tx.send(notification(method, json!({})));
+            }
+        }
+    }
+}
+
+/// Whether this connection is owed a `list_changed` for one kind.
+///
+/// The two eras ask for it differently, which is the whole of the difference here. The newer one names
+/// the lists it wants on `subscriptions/listen`, and the daemon acknowledged exactly those, so exactly
+/// those are sent. The older one has no such request: its opt-in is the `listChanged` capability the
+/// door reported at the handshake, so every connection on a door that declared it is owed one.
+#[cfg(feature = "modern")]
+fn wanted(c: &Conn, which: Which) -> bool {
+    c.listens.iter().any(|l| l.lists.wants(which))
+}
+
+#[cfg(not(feature = "modern"))]
+fn wanted(_: &Conn, _: Which) -> bool {
+    true
+}
+
+/// What a list holds, as one number. Names in order, which is what a client would see change.
+///
+/// It does not cover a description or a schema that changed while the names stayed put. `list_changed`
+/// is about the list, and comparing whole entries is not possible anyway: two of a tool's fields are
+/// function pointers, and what they return is not knowable without calling them.
+fn shape<'a>(names: impl Iterator<Item = &'a str>) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    for name in names {
+        name.hash(&mut hasher);
+    }
+    hasher.finish()
 }

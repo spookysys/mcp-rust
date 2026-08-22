@@ -98,15 +98,30 @@ fn titled(mut entry: Value, title: Option<&'static str>) -> Value {
 /// The capabilities this door advertises.
 ///
 /// Tools, resource subscriptions, and logging are always on. Prompts appear only if the door has any,
-/// and completions only if it has prompts or templates - the two features that offer them. There is no
-/// `listChanged` anywhere: a door's lists are `const` slices and cannot change while the process runs,
-/// so advertising it would promise a notification the daemon can never send.
+/// and completions only if it has prompts or templates - the two features that offer them.
+///
+/// `listChanged` appears only on a list this door is asked for. A `const` list cannot move, so claiming
+/// it could would promise a notification the daemon can never send - and a client reads this to decide
+/// whether to install a refresh handler at all, so a door that promises nothing is one whose client
+/// will never be told. That is why the promise is made per list and per door rather than once.
 pub(crate) fn capabilities(door: &Door) -> Value {
     let mut caps = json!({ "tools": {}, "resources": { "subscribe": true }, "logging": {} });
-    if !door.prompts.is_empty() {
-        caps["prompts"] = json!({});
+    if door.tools.is_asked() {
+        caps["tools"]["listChanged"] = json!(true);
     }
-    if !door.prompts.is_empty() || !door.templates.is_empty() {
+    if door.resources.is_asked() {
+        caps["resources"]["listChanged"] = json!(true);
+    }
+    // A list that is asked for counts as having prompts even while it is momentarily empty: it may
+    // fill later, and a client that was told there are no prompts would never look again.
+    let has_prompts = door.prompts.is_asked() || !door.prompts.now().is_empty();
+    if has_prompts {
+        caps["prompts"] = json!({});
+        if door.prompts.is_asked() {
+            caps["prompts"]["listChanged"] = json!(true);
+        }
+    }
+    if has_prompts || !door.templates.is_empty() {
         caps["completions"] = json!({});
     }
     caps
@@ -115,7 +130,8 @@ pub(crate) fn capabilities(door: &Door) -> Value {
 // ---- tools ----------------------------------------------------------------------------------------
 
 pub(crate) fn tools_list(door: &Door, params: &Value) -> Result<Value, Fault> {
-    let (page, next) = paginate(door.tools, params)?;
+    let tools = door.tools.now();
+    let (page, next) = paginate(&tools, params)?;
     // `schema` and `output` are the backend's own closures and can panic like any other backend code,
     // and this was the last place in this file that called one without catching. A panic here would
     // unwind the request thread, which then answers nothing at all. Faulting names the tool, where
@@ -168,7 +184,8 @@ pub(crate) fn tools_call(door: &Door, params: &Value, wire: &Wire) -> Result<Val
         .unwrap_or_default();
     let args = params.get("arguments").unwrap_or(&Value::Null);
 
-    let tool = door.tools.iter().find(|t| t.name == name).ok_or_else(|| {
+    let tools = door.tools.now();
+    let tool = tools.iter().find(|t| t.name == name).ok_or_else(|| {
         Fault::new(
             INVALID_PARAMS,
             // The same answer whether the tool exists nowhere or lives on another door. A door is not a
@@ -186,6 +203,11 @@ pub(crate) fn tools_call(door: &Door, params: &Value, wire: &Wire) -> Result<Val
                 "`{name}` panicked; see the journal for the backtrace"
             ))
         });
+
+    // A tool call is the only request that can change what a door serves, so this is where a list that
+    // moved is noticed. It runs whether the tool succeeded or not: a tool that failed part way may
+    // still have changed something before it did.
+    subs::relist();
 
     Ok(match outcome {
         Ok(out) => answered(out, false),
@@ -216,7 +238,7 @@ fn answered(out: Out, failed: bool) -> Value {
 // ---- resources and templates ----------------------------------------------------------------------
 
 pub(crate) fn resources_list<T: Mcp>(door: &Door, params: &Value) -> Result<Value, Fault> {
-    let all: Vec<Resource> = served::<T>(door).collect();
+    let all: Vec<Resource> = served::<T>(door);
     let (page, next) = paginate(&all, params)?;
     let resources: Vec<Value> = page
         .iter()
@@ -239,8 +261,10 @@ pub(crate) fn resources_list<T: Mcp>(door: &Door, params: &Value) -> Result<Valu
 ///
 /// The status resource is an ordinary [`Resource`] here, not a case the list and read paths each carry
 /// separately. A second resource the lib serves for free would join this list and need nothing else.
-fn served<T: Mcp>(door: &Door) -> impl Iterator<Item = Resource> + '_ {
-    std::iter::once(status_resource::<T>()).chain(door.resources.iter().copied())
+fn served<T: Mcp>(door: &Door) -> Vec<Resource> {
+    std::iter::once(status_resource::<T>())
+        .chain(door.resources.now().iter().copied())
+        .collect()
 }
 
 /// The free [`STATUS`] resource, as a [`Resource`] like any other. A generic fn item coerces to the
@@ -289,7 +313,7 @@ pub(crate) fn resources_read<T: Mcp>(
         .and_then(Value::as_str)
         .unwrap_or_default();
 
-    if let Some(res) = served::<T>(door).find(|r| r.uri == uri) {
+    if let Some(res) = served::<T>(door).into_iter().find(|r| r.uri == uri) {
         let text = guarded(uri, || {
             (res.read)(&Ctx {
                 args: &Value::Null,
@@ -367,7 +391,8 @@ fn fill(template: &str, uri: &str) -> Option<Value> {
 // ---- prompts ---------------------------------------------------------------------------------------
 
 pub(crate) fn prompts_list(door: &Door, params: &Value) -> Result<Value, Fault> {
-    let (page, next) = paginate(door.prompts, params)?;
+    let prompts = door.prompts.now();
+    let (page, next) = paginate(&prompts, params)?;
     let prompts: Vec<Value> = page
         .iter()
         .map(|p| {
@@ -395,8 +420,8 @@ pub(crate) fn prompts_get(door: &Door, params: &Value, wire: &Wire) -> Result<Va
         .unwrap_or_default();
     let args = params.get("arguments").unwrap_or(&Value::Null);
 
-    let prompt = door
-        .prompts
+    let prompts = door.prompts.now();
+    let prompt = prompts
         .iter()
         .find(|p| p.name == name)
         .ok_or_else(|| Fault::new(INVALID_PARAMS, format!("no such prompt: {name}")))?;
@@ -452,11 +477,12 @@ pub(crate) fn complete(door: &Door, params: &Value, wire: &Wire) -> Result<Value
     let args = Value::Object(args);
     let ctx = Ctx { args: &args, wire };
 
+    let prompts = door.prompts.now();
     let suggest = match reference.get("type").and_then(Value::as_str) {
         Some("ref/prompt") => reference
             .get("name")
             .and_then(Value::as_str)
-            .and_then(|name| door.prompts.iter().find(|p| p.name == name))
+            .and_then(|name| prompts.iter().find(|p| p.name == name))
             .and_then(|p| p.suggest),
         Some("ref/resource") => reference
             .get("uri")

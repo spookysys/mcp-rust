@@ -250,12 +250,18 @@ records the condition for deleting itself.
 Every MCP feature both Claude Code and OpenCode act on, and nothing else: `ping`; tools, with titles,
 structured output, resource links, and behaviour hints; resources; resource templates;
 `completion/complete`; prompts; pagination on every list; `notifications/progress`,
-`notifications/cancelled`, and logging; and resource subscriptions.
+`notifications/cancelled`, and logging; resource subscriptions; and `listChanged` for tools, resources
+and prompts.
 
 Left out on purpose: sampling, elicitation, and roots (deprecated, and delivered differently by the two
 eras, so a backend could not stay identical across builds); icons (in both clients' schemas, rendered by
-neither); and `listChanged` (a door's lists are `const` and cannot change, so the daemon could never send
-it).
+neither).
+
+A door's tools, resources and prompts may be a `const` slice or asked for on each request -
+`Door::asking` and its two partners take a function instead. The lib asks those functions again after
+every tool call and sends `list_changed` itself, so a backend never has to remember to announce one.
+Templates have no such partner, and that is the protocol's doing rather than a choice: there is no
+`templates/list_changed`, so a template list that could change would have no way to say so.
 
 ---
 

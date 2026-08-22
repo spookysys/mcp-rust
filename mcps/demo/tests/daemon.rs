@@ -627,3 +627,140 @@ fn each_door_says_what_it_is_for() {
         "the admin text carries the bare door's: {on_admin}"
     );
 }
+
+/// A door's tool list can change, and the daemon says so without being told to.
+///
+/// Three things have to hold together. The list a client is served must follow the switch; a tool that
+/// has left the list must be refused exactly as a name that was never declared; and every client whose
+/// door can change must be told, so it re-lists rather than holding a list that is quietly wrong. The
+/// backend announces nothing - `set_writable` only flips a flag.
+#[test]
+fn a_tool_list_that_changes_says_so_without_being_asked() {
+    let d = daemon();
+    let mut main = d.connect();
+    main.open();
+    main.wants_list_changes();
+    let mut admin = d.door("admin");
+    admin.open();
+    admin.wants_list_changes();
+
+    let listed = |c: &mut mcp::testing::Conn| -> Vec<String> {
+        c.list_all("tools/list", "tools")
+            .iter()
+            .filter_map(|t| t["name"].as_str().map(str::to_owned))
+            .collect()
+    };
+
+    assert!(
+        listed(&mut main).contains(&"write".to_owned()),
+        "write starts on offer"
+    );
+    assert_eq!(
+        main.tool("write", json!({ "text": "before" }))["result"]["isError"],
+        false
+    );
+
+    admin.text("set_writable", json!({ "writable": false }));
+
+    let now = listed(&mut main);
+    assert!(
+        !now.contains(&"write".to_owned()),
+        "write is still listed: {now:?}"
+    );
+    // One tool left, not the list.
+    assert!(now.contains(&"read_all".to_owned()), "{now:?}");
+
+    // Refused the way a tool that never existed is: a protocol error, not a tool result that ran and
+    // failed. Those are different answers and this is the one that says the door has no such tool.
+    let refused = main.tool("write", json!({ "text": "after" }));
+    assert!(
+        refused.get("result").is_none(),
+        "a tool off the list ran: {refused}"
+    );
+    let never = main.tool("no_such_thing_at_all", json!({}));
+    assert_eq!(refused["error"]["code"], never["error"]["code"]);
+    assert_eq!(
+        main.tool("read_all", json!({}))["result"]["structuredContent"]["count"],
+        1
+    );
+
+    // The main door was told, unasked, because its tools are asked for.
+    let told = main.seen("notifications/tools/list_changed");
+    assert_eq!(told.len(), 1, "the main door was told {} times", told.len());
+
+    // The admin door was not: its own tools are fixed, so it advertised no listChanged and nothing
+    // about it moved.
+    assert!(admin.seen("notifications/tools/list_changed").is_empty());
+
+    // Switching back restores both, and says so again.
+    admin.text("set_writable", json!({ "writable": true }));
+    assert!(listed(&mut main).contains(&"write".to_owned()));
+    assert_eq!(main.seen("notifications/tools/list_changed").len(), 2);
+}
+
+/// Only a door that can change advertises `listChanged`, which is what makes one broadcast harmless:
+/// a client on a fixed door installs no refresh handler, so what it is sent it ignores.
+#[test]
+fn only_a_door_whose_lists_can_change_promises_a_list_changed() {
+    let d = daemon();
+
+    let mut main = d.connect();
+    main.open();
+    let mut admin = d.door("admin");
+    admin.open();
+
+    assert_eq!(
+        main.capabilities()["tools"]["listChanged"],
+        true,
+        "the main door's tools are asked for"
+    );
+    assert_eq!(
+        admin.capabilities()["tools"].get("listChanged"),
+        None,
+        "the admin door's tools are fixed, so it promises nothing it cannot send"
+    );
+    // Neither door's resources or prompts are asked for, so neither claims those.
+    assert_eq!(main.capabilities()["resources"].get("listChanged"), None);
+}
+
+/// What a door acknowledges is exactly what it will send.
+///
+/// The acknowledgement is a contract. Naming a list the daemon then stays silent about would have a
+/// client waiting for a notification that never comes; staying silent about one it then sends would
+/// have the daemon contradict what it had just said. Both halves are checked here, on the door that
+/// can change its tools and on the door that cannot.
+#[cfg(feature = "modern")]
+#[test]
+fn a_door_acknowledges_exactly_the_list_changes_it_can_send() {
+    let d = daemon();
+
+    let mut main = d.connect();
+    main.open();
+    main.wants_list_changes();
+    let acked = main
+        .seen("notifications/subscriptions/acknowledged")
+        .last()
+        .expect("the main door acknowledged")["params"]["notifications"]
+        .clone();
+    // Its tools are asked for, so it says so. Its resources and prompts are `const`, so it does not.
+    assert_eq!(acked["toolsListChanged"], true, "{acked}");
+    assert_eq!(acked.get("resourcesListChanged"), None, "{acked}");
+    assert_eq!(acked.get("promptsListChanged"), None, "{acked}");
+
+    let mut admin = d.door("admin");
+    admin.open();
+    admin.wants_list_changes();
+    let acked = admin
+        .seen("notifications/subscriptions/acknowledged")
+        .last()
+        .expect("the admin door acknowledged")["params"]["notifications"]
+        .clone();
+    // Every list on this door is fixed, so it promises nothing at all.
+    assert_eq!(acked.get("toolsListChanged"), None, "{acked}");
+
+    // And the promise holds: the door that said yes is told, the door that said nothing is not.
+    admin.text("set_writable", json!({ "writable": false }));
+    let _ = main.list_all("tools/list", "tools");
+    assert_eq!(main.seen("notifications/tools/list_changed").len(), 1);
+    assert!(admin.seen("notifications/tools/list_changed").is_empty());
+}
