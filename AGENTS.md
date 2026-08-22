@@ -414,18 +414,31 @@ run.
 | socket | `$XDG_RUNTIME_DIR/mcp-<name>-<door>.sock`, or `mcp-<name>.sock` for a null-suffix door |
 | lock | `$XDG_RUNTIME_DIR/mcp-<name>[-<door>].lock`, held for the process's life so a second daemon cannot take a live door |
 | units | one `.socket` per door, generated from `const DOORS`, plus one `mcp-<name>.service` |
-| env | `~/.config/mcp-<name>/env` (0600), environment only - there is no config-file parser |
-| settings | `$XDG_CONFIG_HOME/mcp-<name>/` (0700), what decides how the daemon behaves |
-| data | `$XDG_DATA_HOME/mcp-<name>/`, what the daemon owns and you would miss: a database, a store |
-| state | `$XDG_STATE_HOME/mcp-<name>/`, what costs a resync and not an account: a cursor, a last id |
-| cache | `$XDG_CACHE_HOME/mcp-<name>/`, anything it can fetch or compute again |
+| env | `~/.config/mcp-<name>/env` (0600), environment variables, read by systemd and never by us |
+| settings | `$XDG_CONFIG_HOME/mcp-<name>/` (0700), what a person told the daemon |
+| data | `$XDG_DATA_HOME/mcp-<name>/`, the only copy of something: lose it and it is gone |
+| state | `$XDG_STATE_HOME/mcp-<name>/`, the daemon's notes on work it has already done |
+| cache | `$XDG_CACHE_HOME/mcp-<name>/`, whatever it can fetch or work out again |
 | secrets | the login keyring, `service=mcp-<name>` and `account=<id>`. See *Secrets* |
 
-**Which of the four a file belongs in is decided by what losing it costs.** `mcp::xdg` names each one,
-including the runtime directory the sockets sit in, and `mcp::store` reads and writes a JSON file in
-whichever you hand it, so the call site says where the file lives:
-`store::load(&xdg::config("imap")?, "accounts.json")`. Everything any backend keeps today is settings,
-so no `data`, `state`, or `cache` directory exists yet, and nothing makes one it has no use for.
+**To pick one, ask where else the thing exists.** Somewhere else already, so throwing it away costs a
+moment: cache, and a local copy of mail belongs there because the server still has it. Nowhere else,
+but it is only the daemon's record of what it has already done, a cursor or a last-seen id, so losing
+it costs repeated work and no content: state. Nowhere else and it is the thing itself, such as an
+archive this machine generated: data. Settings are the fourth and are not in that line at all, because
+nothing can work out again what a person chose.
+
+**`mcp::xdg` names the directory, whatever ends up in it, and that is the part every backend uses.**
+`mcp::store` is one helper for one case: a small JSON file, written atomically and validated on read,
+which is what settings are. `store::load(&xdg::config("imap")?, "accounts.json")` is the whole of it. A
+backend with a database asks `xdg::data("<name>")` for the directory and owns the file itself, because
+SQLite keeps its own journal and wants nothing renamed underneath it. A directory is made by the first
+write into it, so a backend that keeps nothing of a kind has no directory of that kind.
+
+**`env` and the settings share a directory only by default.** systemd expands `%h/.config` and has no
+specifier for `$XDG_CONFIG_HOME`, so the env file is always under `~/.config` while the daemon obeys
+the variable. Move the variable and the two part company, and because the unit writes
+`EnvironmentFile=-`, systemd starts the daemon without a word about the file it did not find.
 
 **A daemon never goes on `PATH`; `mcpcat` does.** The two are different things. Nobody starts a daemon
 by hand - systemd's `ExecStart` names an absolute path and never consults `PATH` - and a daemon sitting
