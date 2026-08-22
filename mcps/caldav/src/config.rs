@@ -24,6 +24,9 @@ use crate::dav::Dav;
 pub const SERVICE: &str = "mcp-caldav";
 /// The name of the state file, under `$XDG_STATE_HOME/mcp-caldav/`.
 const FILE: &str = "account.json";
+/// Which groups of tools this backend offers. Kept apart from the account on purpose: it is a
+/// preference about this daemon, not about the server, so forgetting the server must not reset it.
+const TOOLS_FILE: &str = "tools.json";
 
 /// Which server, and who we are on it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,6 +39,8 @@ pub struct Account {
 static ACCOUNT: Mutex<Option<Option<Account>>> = Mutex::new(None);
 /// The open connection, kept between calls.
 static SESSION: Mutex<Option<Dav>> = Mutex::new(None);
+/// Whether the task tools are offered, once read.
+static TASKS: Mutex<Option<bool>> = Mutex::new(None);
 
 /// The configured account, or `None` when the admin page has not set one up yet.
 ///
@@ -144,21 +149,50 @@ pub fn with_server<T>(work: impl FnOnce(&mut Dav) -> Result<T, String>) -> Resul
     result
 }
 
+/// Whether the five task tools are on the calendar door.
+///
+/// The lib asks this on every `tools/list` and every `tools/call`, so it answers from memory after the
+/// first read. A settings file that will not parse answers `true`: hiding tools because a file is
+/// broken would be a worse failure than showing them, and the status card reports the problem.
+pub fn tasks_offered() -> bool {
+    let mut cached = mcp::lock(&TASKS, "the tool settings");
+    if let Some(known) = *cached {
+        return known;
+    }
+    let offered = state::load("caldav", TOOLS_FILE)
+        .ok()
+        .flatten()
+        .and_then(|saved| saved.get("tasks").and_then(Value::as_bool))
+        .unwrap_or(true);
+    *cached = Some(offered);
+    offered
+}
+
+/// Offer the task tools, or stop offering them.
+pub fn set_tasks(offered: bool) -> Result<(), String> {
+    state::save("caldav", TOOLS_FILE, &json!({ "tasks": offered }))?;
+    *mcp::lock(&TASKS, "the tool settings") = Some(offered);
+    Ok(())
+}
+
 /// What the status card shows. Local facts only: reading it must never wait on the network, because a
 /// page refreshes it on every load and subscribes to it.
 pub fn status() -> Value {
     match account() {
         Ok(Some(account)) => json!({
             "configured": true,
+            "tasks": tasks_offered(),
             "server": account.url.text(),
             "user": account.user,
             "password": secret::present(SERVICE, &account.user),
         }),
         // No server and no user, rather than two nulls: a field with no value is left out everywhere
         // on this wire, and `configured` is the one field a page has to read either way.
-        Ok(None) => json!({ "configured": false, "password": false }),
+        Ok(None) => json!({ "configured": false, "password": false, "tasks": tasks_offered() }),
         // A settings file that will not parse is worth saying on the card, because the tools will all
         // fail with the same message and this is where somebody looks first.
-        Err(e) => json!({ "configured": false, "password": false, "problem": e }),
+        Err(e) => {
+            json!({ "configured": false, "password": false, "tasks": tasks_offered(), "problem": e })
+        }
     }
 }

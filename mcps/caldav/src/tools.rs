@@ -625,6 +625,25 @@ pub fn test_connection(_: &Ctx) -> Result<Out, String> {
     .into())
 }
 
+/// Offer the task tools, or stop offering them.
+pub fn offer_tasks(ctx: &Ctx) -> Result<Out, String> {
+    let offered = ctx
+        .args
+        .get("on")
+        .and_then(Value::as_bool)
+        .ok_or("`on` is required and must be true or false")?;
+
+    config::set_tasks(offered)?;
+    mcp::changed(mcp::STATUS);
+    Ok(if offered {
+        "the task tools are on the calendar door again".into()
+    } else {
+        "the task tools have left the calendar door. The tasks themselves are untouched on the \
+         server; this daemon simply stops offering to read them."
+            .into()
+    })
+}
+
 /// Forget the account and remove its password from the keyring.
 pub fn forget(_: &Ctx) -> Result<Out, String> {
     config::forget()?;

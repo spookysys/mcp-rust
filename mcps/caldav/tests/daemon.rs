@@ -127,7 +127,13 @@ fn the_calendar_door_cannot_reconfigure_the_account_and_the_admin_door_cannot_re
     let admin_tools = tool_names(&mut admin);
     assert_eq!(
         admin_tools,
-        ["forget", "set_password", "set_server", "test_connection"]
+        [
+            "forget",
+            "offer_tasks",
+            "set_password",
+            "set_server",
+            "test_connection"
+        ]
     );
 
     // Nothing is on both, which is what "doors do not nest" means in practice.
@@ -330,4 +336,83 @@ fn each_door_tells_a_client_about_itself_and_not_about_the_other() {
     assert!(on_calendar.contains("offset"), "{on_calendar}");
     // And the admin door says the thing a person setting a password most needs to hear.
     assert!(on_admin.contains("password"), "{on_admin}");
+}
+
+/// The task tools can be switched off, and then they are not on the calendar door at all.
+///
+/// For somebody who keeps a calendar here and their tasks somewhere else. Five tools that will never
+/// be called are worse than none: they are five more things for a model to weigh on every turn.
+///
+/// This test puts the switch back where it found it, because every test in this file shares one
+/// settings directory.
+#[test]
+fn the_task_tools_can_be_switched_off_and_then_they_are_not_there() {
+    let daemon = daemon();
+    let mut calendar = daemon.connect();
+    calendar.open();
+    calendar.wants_list_changes();
+    let mut admin = daemon.door("admin");
+    admin.open();
+    admin.wants_list_changes();
+
+    const TASK_TOOLS: [&str; 5] = [
+        "complete_todo",
+        "create_todo",
+        "delete_todo",
+        "list_todos",
+        "update_todo",
+    ];
+
+    // The calendar door's tools are asked for, so it says it may announce a change. The admin door's
+    // are fixed, so it promises nothing it could not send.
+    assert_eq!(calendar.capabilities()["tools"]["listChanged"], true);
+    assert_eq!(admin.capabilities()["tools"].get("listChanged"), None);
+
+    assert_eq!(tool_names(&mut calendar).len(), 10);
+    assert_eq!(admin.resource(mcp::STATUS)["tasks"], true);
+
+    admin.text("offer_tasks", json!({ "on": false }));
+
+    let left = tool_names(&mut calendar);
+    for gone in TASK_TOOLS {
+        assert!(
+            !left.contains(&gone.to_owned()),
+            "`{gone}` is still listed: {left:?}"
+        );
+    }
+    for kept in [
+        "list_calendars",
+        "list_events",
+        "create_event",
+        "update_event",
+        "delete_event",
+    ] {
+        assert!(
+            left.contains(&kept.to_owned()),
+            "`{kept}` went with them: {left:?}"
+        );
+    }
+    assert_eq!(left.len(), 5, "{left:?}");
+
+    // Refused the way a name that was never declared is: a protocol error, not a tool result.
+    let refused = calendar.tool(
+        "list_todos",
+        json!({ "calendar": "https://dav.example.org/c/" }),
+    );
+    assert!(
+        refused.get("result").is_none(),
+        "a tool off the list ran: {refused}"
+    );
+
+    // The calendar door was told, unasked. Nothing in caldav announces this - the lib noticed.
+    assert_eq!(calendar.seen("notifications/tools/list_changed").len(), 1);
+    // The admin door was not: its own list did not move.
+    assert!(admin.seen("notifications/tools/list_changed").is_empty());
+
+    assert_eq!(admin.resource(mcp::STATUS)["tasks"], false);
+
+    // Put it back, for the next test and because that is the other half of the feature.
+    admin.text("offer_tasks", json!({ "on": true }));
+    assert_eq!(tool_names(&mut calendar).len(), 10);
+    assert_eq!(calendar.seen("notifications/tools/list_changed").len(), 2);
 }

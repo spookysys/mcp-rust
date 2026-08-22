@@ -68,7 +68,8 @@ fn repeats_arg() -> Value {
     })
 }
 
-const CALENDAR_TOOLS: &[Tool] = &[
+/// The appointments half, which this backend always serves.
+const EVENT_TOOLS: &[Tool] = &[
     Tool::new(
         "list_calendars",
         "Every calendar in the account, with the URL each other tool needs. Start here: no other \
@@ -163,6 +164,10 @@ const CALENDAR_TOOLS: &[Tool] = &[
     )
     .titled("Remove an appointment")
     .doing(Hints::DESTROYS.networked()),
+];
+
+/// The tasks half, which a person who keeps their tasks elsewhere can switch off.
+const TASK_TOOLS: &[Tool] = &[
     Tool::new(
         "list_todos",
         "The tasks in a calendar. By default the open ones, in the order a task list shows them: what \
@@ -274,6 +279,19 @@ const CALENDAR_TOOLS: &[Tool] = &[
     .doing(Hints::DESTROYS.networked()),
 ];
 
+/// What the calendar door serves right now.
+///
+/// Asked for on each request, so the switch below takes effect at once. Nothing here announces the
+/// change: the lib asks this again after every tool call and tells the calendar door's clients when
+/// the answer moves.
+fn calendar_tools() -> Vec<Tool> {
+    let mut tools = EVENT_TOOLS.to_vec();
+    if config::tasks_offered() {
+        tools.extend_from_slice(TASK_TOOLS);
+    }
+    tools
+}
+
 const ADMIN_TOOLS: &[Tool] = &[
     Tool::new(
         "set_server",
@@ -327,6 +345,24 @@ const ADMIN_TOOLS: &[Tool] = &[
     .titled("Test the connection")
     .doing(Hints::READS.networked()),
     Tool::new(
+        "offer_tasks",
+        "Offer the task tools on the calendar door, or stop offering them. Switched off, the five \
+         task tools leave that door's list entirely and an agent connecting there sees only the \
+         calendar. Nothing on the server changes, and switching it back brings them back.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "on": { "type": "boolean", "description": "true offers the task tools, false takes them off the calendar door." },
+                },
+                "required": ["on"],
+            })
+        },
+        tools::offer_tasks,
+    )
+    .titled("Offer the task tools")
+    .doing(Hints::WRITES),
+    Tool::new(
         "forget",
         "Remove the account and delete its password from the keyring. The calendars on the server are \
          untouched; this daemon simply stops knowing about them.",
@@ -341,7 +377,7 @@ const ADMIN_TOOLS: &[Tool] = &[
 // are different audiences, and each door says its own, because a client that arrived at the admin door
 // should not be told to start by listing calendars it cannot reach from there.
 const DOORS: &[Door] = &[
-    Door::new(None, CALENDAR_TOOLS)
+    Door::asking(None, calendar_tools)
         .described("caldav MCP - calendars and tasks, for an agent")
         .instructing(
             "Calendars and tasks on a CalDAV server, read live rather than from a local copy. Call \
