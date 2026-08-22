@@ -1,4 +1,4 @@
-# Rules for agents working in this repo
+# Working in this repo
 
 Local MCP servers as small Rust daemons: one daemon per user, reached by any agent through one small
 relay, with a web surface for configuring it and reading its data.
@@ -7,7 +7,9 @@ relay, with a web surface for configuring it and reading its data.
 hard to find. Anyone can pile up something that works but is too tangled to extend. The change worth
 making leaves the code shorter *and* its reasoning easier to state.
 
-## Shape
+## Orientation
+
+### Shape
 
 ```
 agent --stdio--> mcpcat <name>-<door> --> $XDG_RUNTIME_DIR/mcp-<name>-<door>.sock --> the daemon
@@ -15,7 +17,7 @@ Cockpit page ----------------------------> the same socket, directly (no mcpcat)
 ```
 
 - **One daemon per user**, never per session or per machine. It is a `systemd --user` service, started
-  by socket activation. Per-session is wrong for concrete reasons: Signal allows one linked device, and
+  by socket activation. Per-session is wrong: Signal allows one linked device, and
   an IMAP sync should run once per account, not once per session. Per-machine is wrong because the data
   is one person's.
 - **Newline-delimited JSON-RPC over a Unix socket.** No Rust code here speaks HTTP.
@@ -23,8 +25,8 @@ Cockpit page ----------------------------> the same socket, directly (no mcpcat)
   not change them; anything we write connects to the socket directly. The specification allows this
   transport: it says the stdio message format works unchanged over a Unix socket, and it tells a custom
   transport on a byte stream to use that same format. But stdio and Streamable HTTP are the only
-  *standard* transports, so a Unix socket is a custom one that a client can support and no client we use
-  does. `mcpcat` supplies the missing part. **When a client can open a Unix socket, delete `mcpcat`.**
+  *standard* transports, so a Unix socket is a custom transport, one a client may support but none we
+  use does. `mcpcat` supplies the missing part. **When a client can open a Unix socket, delete `mcpcat`.**
 - **`ncat -U <socket>` does the same work, and `socat -t60` does too.** Both are correct. We keep
   `mcpcat` because it is smaller: 0.5 MB PSS per connection, against 2.9 MB for `ncat` and 1.3 MB for
   `socat`. The measurement is in the table below. Two warnings if you use the other programs on a daemon:
@@ -37,7 +39,82 @@ Cockpit page ----------------------------> the same socket, directly (no mcpcat)
 - **`$XDG_RUNTIME_DIR` is `0700`**, so the kernel makes the socket per-user: no token, no network route
   in, nothing to DNS-rebind.
 
+### Layout
+
+- `mcpcat/` - the stdio-to-socket relay. Not an MCP, hence not under `mcps/`.
+- `mcps/libs/` - one crate, packaged `mcp`: the trait, the sockets, every MCP feature in `feature.rs`,
+  and one protocol envelope in each of `rpc.rs` and `rpc_legacy.rs`. It is `libs/`, plural, so a second
+  library crate has a home when there is one, not before. It also holds what a daemon needs from this
+  machine rather than from the protocol: `xdg` for the directories, `store` for the files in them, and
+  `secret` for the keyring. `net/` is not that second crate: it knows nothing about MCP.
+- `mcps/demo/` - one minimal example of every feature. **Copy it to start a backend that needs one.**
+- `mcps/hello/` - tools and doors, and nothing else: two tools on the bare door, one on `admin`,
+  no resource, no template, no prompt, no `status` fields, no instructions. That is what almost every
+  MCP server is, so it is the shorter thing to copy, and it is the proof that the rest is optional.
+  Its Cockpit page is the same proof: `ui/hello/main.ts` is one call to `page()`, and it still gets a
+  status card and a form for `set_greeting` built from that tool's schema.
+- `net/` - packaged `net`: what a backend needs when the thing it serves is on somebody else's machine.
+  A connection with TLS, HTTP/1.1 for CalDAV, base64, the date spellings the protocols use, and the zone
+  files behind the wall clocks in them. It knows nothing about MCP and does not depend on `mcp`, so it
+  sits at the top level beside `mcpcat/` rather than under `mcps/`, because it is not an MCP either.
+  A backend that reaches nobody does not depend on it, and so never builds a TLS stack.
+- `mcps/caldav/` - calendars and tasks on a CalDAV server. Nothing is mirrored: every read is a request.
+- `mcps/imap/` - mail on an IMAP server, several accounts, sending over SMTP. Nothing is mirrored either.
+- `mcps/<name>/` - `src/`, `deploy/` (the `.service` + `env.example`), `tests/`. Its views live in
+  `ui/<name>/`.
+- `ui/` - one Bun source tree, built into one Cockpit package per MCP. All Cockpit contact lives in
+  `ui/libs/transport.ts` and nowhere else, which is what keeps replacing Cockpit cheap.
+
+### Naming
+
+| thing | form |
+|---|---|
+| directory | `mcps/<name>/` |
+| package | `<name>` - the `mcps/` path already says what it is |
+| binary | `<name>d` - so the install directory says which files are daemons and which is `mcpcat` |
+| installed to | `~/.local/libexec/mcp/` for a daemon, `~/.local/bin/` for `mcpcat` |
+| socket | `$XDG_RUNTIME_DIR/mcp-<name>-<door>.sock`, or `mcp-<name>.sock` for a null-suffix door |
+| lock | `$XDG_RUNTIME_DIR/mcp-<name>[-<door>].lock`, held for the process's life so a second daemon cannot take a live door |
+| units | one `.socket` per door, generated from `const DOORS`, plus one `mcp-<name>.service` |
+| env | `~/.config/mcp-<name>/env` (0600), environment variables, read by systemd and never by us |
+| settings | `$XDG_CONFIG_HOME/mcp-<name>/` (0700), what a person told the daemon |
+| data | `$XDG_DATA_HOME/mcp-<name>/`, the only copy of something: lose it and it is gone |
+| state | `$XDG_STATE_HOME/mcp-<name>/`, the daemon's notes on work it has already done |
+| cache | `$XDG_CACHE_HOME/mcp-<name>/`, whatever it can fetch or work out again |
+| secrets | the login keyring, `service=mcp-<name>` and `account=<id>`. See *Secrets* |
+
+**To pick one, ask where else the thing exists.** Somewhere else already, so throwing it away costs a
+moment: cache, and a local copy of mail belongs there because the server still has it. Nowhere else,
+but it is only the daemon's record of what it has already done, a cursor or a last-seen id, so losing
+it costs repeated work and no content: state. Nowhere else and it is the thing itself, such as an
+archive this machine generated: data. Settings are the fourth and are not in that line at all, because
+nothing can work out again what a person chose.
+
+**`mcp::xdg` names the directory, whatever ends up in it, and that is the part every backend uses.**
+`mcp::store` is one helper for one case: a small JSON file, written atomically and validated on read,
+which is what settings are. `store::load(&xdg::config("imap")?, "accounts.json")` is the whole of it. A
+backend with a database asks `xdg::data("<name>")` for the directory and owns the file itself, because
+SQLite keeps its own journal and wants nothing renamed underneath it. A directory is made by the first
+write into it, so a backend that keeps nothing of a kind has no directory of that kind.
+
+**`env` and the settings share a directory only by default.** systemd expands `%h/.config` and has no
+specifier for `$XDG_CONFIG_HOME`, so the env file is always under `~/.config` while the daemon obeys
+the variable. Move the variable and the two part company, and because the unit writes
+`EnvironmentFile=-`, systemd starts the daemon without a word about the file it did not find.
+
+**A daemon never goes on `PATH`; `mcpcat` does.** The two are different things. Nobody starts a daemon
+by hand - systemd's `ExecStart` names an absolute path and never consults `PATH` - and a daemon sitting
+on `PATH` is one tab-complete away from a second copy of itself, which is the failure this whole design
+exists to prevent. `mcpcat` is the opposite case: dialling a door by hand is how you examine a running
+daemon, and it is the one thing here a person types.
+
+**An agent registration still names `mcpcat` in full.** An agent started from a desktop session may
+have almost no `PATH`, so an absolute path is the one that always works. `PATH` is for the person at
+the keyboard, never for a caller.
+
 ## Rules
+
+### One daemon, and its doors
 
 - **A backend is a literal and a function.** A `Tool`, `Resource`, `Template`, or `Prompt` is a `const`
   and the function behind it, and a backend writes nothing else. If it ever needs more, the gap is in the
@@ -62,15 +139,9 @@ Cockpit page ----------------------------> the same socket, directly (no mcpcat)
   below structural, not something to remember. Sort by side effect, not by who you imagine calling.
   `Hints` says the same on the wire, but a client is told to treat it as untrusted, so it never replaces
   the sorting.
-- **Secrets are write-only, and there is one way to store one.** A secret goes in, the daemon uses it,
-  and no method ever returns it, so even full socket access cannot read one back. **Never in the tree**,
-  not even in `private/`: no passwords, phone numbers, or API hashes in committed files. The one way is
-  `mcp::secret`, which is the login keyring through `secret-tool`, and every backend uses it the same
-  way. See *Secrets* below for the whole of it.
-- **A tool that sends or destroys asks the person first.** The rule rides in the tool's own
-  description, where the model meets it on every listing, and the wording is the backend's own because
-  only the backend knows what the action costs. A tool that reaches another person asks twice: the
-  exact wording, then the act of sending. See *Consent* below.
+
+### When something goes wrong
+
 - **`panic = "abort"` is never set, and every call is caught.** One bad request must not kill the daemon.
   A panic in a tool is that caller's logic error, so it comes back as a failed call. Most tool bugs are
   that kind - a bad index, an `unwrap` on a parse - and they touch nothing another caller can see.
@@ -87,34 +158,18 @@ Cockpit page ----------------------------> the same socket, directly (no mcpcat)
 - **Every `.service` sets `RUST_BACKTRACE=1`.** A failed tool tells its caller to read the journal for the
   backtrace. Without this the journal answers "run with `RUST_BACKTRACE=1`" instead, so the one diagnostic
   the message names is the one thing missing. It costs nothing until something panics.
-- **Offline reads are never gated on the network.** With a local store, only sending and fetching new
-  data can fail when the far end is down. Never `await` the network on a read path, even to enrich it:
-  refresh behind the response. Test with the far end **hung**, not merely stopped.
 - **Liveness is a protocol round trip, never "the process is running".** The sibling repo ran a proxy
   whose dead children left it `active` and green for hours.
 - **A truncated file passes an existence check.** Three separate daemons in the sibling repo broke in one
   day from exactly that. Validate the content, require the fields that make state usable, and refuse to
   act on a stub rather than act on it badly.
-- **Tests assert the requirement and drive the path production takes.** A test named after the
-  implementation protects a bug as faithfully as a feature; two such tests in the sibling repo stayed
-  green all day while the daemon they described could not start.
-- **`cargo test` proves the daemon, never the clients.** The suite drives the real binary over a real
-  socket, but with a client of ours, so it cannot see what a third-party client makes of the bytes. That
-  is where the real faults have been: a caching field the specification requires that only Claude Code
-  noticed was missing, and a client release that stopped probing. **`cargo xtask verify` installs each
-  build in turn and asks the real clients** - connect, handshake, list, no model - which is the cheap
-  half. Calling a tool stays manual, because it costs tokens and is not deterministic.
-- **The UI never reads a backend's SQLite.** The backend owns its schema and serves pages. Two readers
-  with private assumptions about WAL, `busy_timeout`, and half-written rows is the same bug family as
-  above.
+
+### One request, arrival to reply
+
+- **Offline reads are never gated on the network.** With a local store, only sending and fetching new
+  data can fail when the far end is down. Never `await` the network on a read path, even to enrich it:
+  refresh behind the response. Test with the far end **hung**, not merely stopped.
 - **Large blobs go by path, not base64.** Same uid, same machine.
-- **Never remove a unit from `~/.config/systemd/user/` that we did not write.** Other MCP daemons on this
-  machine share the `mcp-` prefix there, eleven of them as symlinks into another repo, so
-  `rm ~/.config/systemd/user/mcp-*` makes systemd forget eleven live units. `xtask` does read that
-  directory, because uninstall must find units for doors that have since left the code, and a name it
-  derived would miss exactly those. Two things settle ownership instead: the name is `mcp-<backend>` then
-  nothing or a dash and a door, **and** the file is a plain file carrying `# Generated by
-  cargo xtask install` on its first line. A symlink is never read, written through, or removed.
 - **End of input is not a disconnect.** The reader reaching end of input means the peer will send nothing
   more; it does not mean the peer has gone. A one-shot pipe closes its write half the moment the input
   ends and then waits for the answer, so a reply owed to a half-closed connection is still owed. This was
@@ -134,7 +189,32 @@ Cockpit page ----------------------------> the same socket, directly (no mcpcat)
   connection drops, and the daemon must see both. It holds no thread and no in-flight slot:
   `subscriptions/listen` registers and returns, so the entry outlives the request that opened it.
 
-## Time
+### The machine around the daemon
+
+- **Never remove a unit from `~/.config/systemd/user/` that we did not write.** Other MCP daemons on this
+  machine share the `mcp-` prefix there, eleven of them as symlinks into another repo, so
+  `rm ~/.config/systemd/user/mcp-*` makes systemd forget eleven live units. `xtask` does read that
+  directory, because uninstall must find units for doors that have since left the code, and a name it
+  derived would miss exactly those. Two things settle ownership instead: the name is `mcp-<backend>` then
+  nothing or a dash and a door, **and** the file is a plain file carrying `# Generated by
+  cargo xtask install` on its first line. A symlink is never read, written through, or removed.
+- **The UI never reads a backend's SQLite.** The backend owns its schema and serves pages. Two readers
+  with private assumptions about WAL, `busy_timeout`, and half-written rows is the same bug family as
+  a truncated file passing an existence check.
+
+### Proving it works
+
+- **Tests assert the requirement and drive the path production takes.** A test named after the
+  implementation protects a bug as faithfully as a feature; two such tests in the sibling repo stayed
+  green all day while the daemon they described could not start.
+- **`cargo test` proves the daemon, never the clients.** The suite drives the real binary over a real
+  socket, but with a client of ours, so it cannot see what a third-party client makes of the bytes. That
+  is where the real faults have been: a caching field the specification requires that only Claude Code
+  noticed was missing, and a client release that stopped probing. **`cargo xtask verify` installs each
+  build in turn and asks the real clients** - connect, handshake, list, no model - which is the cheap
+  half. Calling a tool stays manual, because it costs tokens and is not deterministic.
+
+### Time
 
 **A time on the wire is a wall clock carrying its offset**, such as `2026-08-21T16:30:00+02:00`. Every
 tool argument and every tool result in every backend uses that one form.
@@ -154,7 +234,7 @@ so a relative time needs no guessing. Zones come from `/usr/share/zoneinfo`, so 
 
 `Stamp::iso()` still writes UTC and is what the parsers are tested against. Nothing on the wire uses it.
 
-## Secrets
+### Secrets
 
 One policy, so that a person who has learned where one backend keeps a password has learned where all
 of them do, and so that a reviewer has one place to check.
@@ -162,7 +242,8 @@ of them do, and so that a reviewer has one place to check.
 **A secret lives in the login keyring and nowhere else.** `mcp::secret` is the only code that touches
 it, and it shells out to `secret-tool`, the libsecret command line the desktop already ships. That
 costs no dependency; the keyring crate measured 37 of them and pulled in `syn`, which this workspace
-does not build.
+does not build. **Never in the tree**, not even in `private/`: no passwords, phone numbers, or API
+hashes in committed files.
 
 **Two attributes name a secret**: `service` is `mcp-<backend>`, and `account` says which account within
 it. So `mcp-imap` + an account id is one mailbox's password, and adding a second mailbox at the same
@@ -193,7 +274,7 @@ different owners: a person writes `env` and systemd reads it at start, the daemo
 nothing else does. Anything that is not settings - a database, a cursor, a cache - goes in the
 directory meant for it; see the table under *Naming*.
 
-## Consent
+### Consent
 
 A tool that sends something or destroys something asks the person before it acts, and it says so in
 its own description. The description is where the rule has to be, because a client puts it in front of
@@ -221,7 +302,7 @@ the only place the rule lives. For a send a careless model cannot make on its ow
 it from a surface the agent does not reach, such as the Cockpit page; until a backend does that, the
 words are the guard.
 
-## Comments and documentation
+### Comments and documentation
 
 A comment explains what the code does not already say. It tells the next person who opens the file the
 thing they cannot see at a glance: why a choice was made, what a value guards against, what a
@@ -280,7 +361,9 @@ The third says the thing you would otherwise miss:
 if inflight.fetch_add(1, Ordering::Relaxed) >= MAX_INFLIGHT {
 ```
 
-## What the lib serves, and what it leaves out
+## Reference
+
+### What the lib serves, and what it leaves out
 
 **The lib serves every MCP feature both Claude Code and OpenCode act on, and nothing else.** The list
 comes from reading what each client calls and handles, not from what its schemas can parse:
@@ -329,7 +412,7 @@ and its stderr goes to the journal, which the calling agent never sees. Until so
 for one, and Claude Code's are only a method table. The Cockpit page is the sole subscriber, and it is
 the page's whole freshness mechanism, so the feature belongs there.
 
-## Two protocols, two build targets, one installed
+### Two protocols, two build targets, one installed
 
 MCP `2026-07-28` removed the `initialize` handshake. Each request now names its own protocol version,
 `server/discover` reports what a server speaks, and `subscriptions/listen` replaces
@@ -355,7 +438,7 @@ MCP `2026-07-28` removed the `initialize` handshake. Each request now names its 
   feature.** The condition is recorded at the top of that file. It is the same arrangement as `mcpcat`:
   a small piece of code that exists because a client lags, with its removal condition written next to it.
 
-## Measured, not guessed
+### Measured, not guessed
 
 Release build, this machine, 2026-08-20. The `mcpcat` row was re-measured on 2026-08-21, after its read
 buffer went from 64 KiB to 8 KiB. The perf test in `mcps/demo/tests/daemon.rs` re-measures the round trip
@@ -378,7 +461,7 @@ question comes back every six months.
 The first row also shows that transport cost is four orders of magnitude below the 10 to 100 ms of real
 work in a tool call. That is why NDJSON over a socket, rather than HTTP, was never a performance decision.
 
-## Dependencies
+### Dependencies
 
 The `mcp` crate has one feature, `modern`, and each backend passes it through, so
 `cargo test --workspace --features modern` reaches both builds. The feature adds no dependency, and no
@@ -402,76 +485,3 @@ are in `mcp`, so a backend that talks to nobody gets those without a TLS stack.
 Adding any dependency needs a paragraph here saying why, and a lib may never depend on a backend.
 `ui/` is the only directory with `node_modules`, and nothing in Rust may depend on it or need it to
 run.
-
-## Naming
-
-| thing | form |
-|---|---|
-| directory | `mcps/<name>/` |
-| package | `<name>` - the `mcps/` path already says what it is |
-| binary | `<name>d` - so the install directory says which files are daemons and which is `mcpcat` |
-| installed to | `~/.local/libexec/mcp/` for a daemon, `~/.local/bin/` for `mcpcat` |
-| socket | `$XDG_RUNTIME_DIR/mcp-<name>-<door>.sock`, or `mcp-<name>.sock` for a null-suffix door |
-| lock | `$XDG_RUNTIME_DIR/mcp-<name>[-<door>].lock`, held for the process's life so a second daemon cannot take a live door |
-| units | one `.socket` per door, generated from `const DOORS`, plus one `mcp-<name>.service` |
-| env | `~/.config/mcp-<name>/env` (0600), environment variables, read by systemd and never by us |
-| settings | `$XDG_CONFIG_HOME/mcp-<name>/` (0700), what a person told the daemon |
-| data | `$XDG_DATA_HOME/mcp-<name>/`, the only copy of something: lose it and it is gone |
-| state | `$XDG_STATE_HOME/mcp-<name>/`, the daemon's notes on work it has already done |
-| cache | `$XDG_CACHE_HOME/mcp-<name>/`, whatever it can fetch or work out again |
-| secrets | the login keyring, `service=mcp-<name>` and `account=<id>`. See *Secrets* |
-
-**To pick one, ask where else the thing exists.** Somewhere else already, so throwing it away costs a
-moment: cache, and a local copy of mail belongs there because the server still has it. Nowhere else,
-but it is only the daemon's record of what it has already done, a cursor or a last-seen id, so losing
-it costs repeated work and no content: state. Nowhere else and it is the thing itself, such as an
-archive this machine generated: data. Settings are the fourth and are not in that line at all, because
-nothing can work out again what a person chose.
-
-**`mcp::xdg` names the directory, whatever ends up in it, and that is the part every backend uses.**
-`mcp::store` is one helper for one case: a small JSON file, written atomically and validated on read,
-which is what settings are. `store::load(&xdg::config("imap")?, "accounts.json")` is the whole of it. A
-backend with a database asks `xdg::data("<name>")` for the directory and owns the file itself, because
-SQLite keeps its own journal and wants nothing renamed underneath it. A directory is made by the first
-write into it, so a backend that keeps nothing of a kind has no directory of that kind.
-
-**`env` and the settings share a directory only by default.** systemd expands `%h/.config` and has no
-specifier for `$XDG_CONFIG_HOME`, so the env file is always under `~/.config` while the daemon obeys
-the variable. Move the variable and the two part company, and because the unit writes
-`EnvironmentFile=-`, systemd starts the daemon without a word about the file it did not find.
-
-**A daemon never goes on `PATH`; `mcpcat` does.** The two are different things. Nobody starts a daemon
-by hand - systemd's `ExecStart` names an absolute path and never consults `PATH` - and a daemon sitting
-on `PATH` is one tab-complete away from a second copy of itself, which is the failure this whole design
-exists to prevent. `mcpcat` is the opposite case: dialling a door by hand is how you examine a running
-daemon, and it is the one thing here a person types.
-
-**An agent registration still names `mcpcat` in full.** An agent started from a desktop session may
-have almost no `PATH`, so an absolute path is the one that always works. `PATH` is for the person at
-the keyboard, never for a caller.
-
-## Layout
-
-- `mcpcat/` - the stdio-to-socket relay. Not an MCP, hence not under `mcps/`.
-- `mcps/libs/` - one crate, packaged `mcp`: the trait, the sockets, every MCP feature in `feature.rs`,
-  and one protocol envelope in each of `rpc.rs` and `rpc_legacy.rs`. It is `libs/`, plural, so a second
-  library crate has a home when there is one, not before. It also holds what a daemon needs from this
-  machine rather than from the protocol: `xdg` for the directories, `store` for the files in them, and
-  `secret` for the keyring. `net/` is not that second crate: it knows nothing about MCP.
-- `mcps/demo/` - one minimal example of every feature. **Copy it to start a backend that needs one.**
-- `mcps/hello/` - tools and doors, and nothing else: two tools on the bare door, one on `admin`,
-  no resource, no template, no prompt, no `status` fields, no instructions. That is what almost every
-  MCP server is, so it is the shorter thing to copy, and it is the proof that the rest is optional.
-  Its Cockpit page is the same proof: `ui/hello/main.ts` is one call to `page()`, and it still gets a
-  status card and a form for `set_greeting` built from that tool's schema.
-- `net/` - packaged `net`: what a backend needs when the thing it serves is on somebody else's machine.
-  A connection with TLS, HTTP/1.1 for CalDAV, base64, the date spellings the protocols use, and the zone
-  files behind the wall clocks in them. It knows nothing about MCP and does not depend on `mcp`, so it
-  sits at the top level beside `mcpcat/` rather than under `mcps/`, because it is not an MCP either.
-  A backend that reaches nobody does not depend on it, and so never builds a TLS stack.
-- `mcps/caldav/` - calendars and tasks on a CalDAV server. Nothing is mirrored: every read is a request.
-- `mcps/imap/` - mail on an IMAP server, several accounts, sending over SMTP. Nothing is mirrored either.
-- `mcps/<name>/` - `src/`, `deploy/` (the `.service` + `env.example`), `tests/`. Its views live in
-  `ui/<name>/`.
-- `ui/` - one Bun source tree, built into one Cockpit package per MCP. All Cockpit contact lives in
-  `ui/libs/transport.ts` and nowhere else, which is what keeps replacing Cockpit cheap.
