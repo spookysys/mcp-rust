@@ -344,7 +344,9 @@ fn slot(id: &str) -> Slot {
 
 /// Drop the connection to an account, so the next call opens a new one.
 pub fn close(id: &str) {
-    *slot(id).lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *slot(id)
+        .lock()
+        .unwrap_or_else(|_| mcp::poisoned("a mail connection")) = None;
 }
 
 /// Run `work` against an account's server, connecting if there is no connection.
@@ -357,7 +359,9 @@ pub fn with_account<T>(
     work: impl FnOnce(&mut Session) -> Result<T, String>,
 ) -> Result<T, String> {
     let slot = slot(&account.id);
-    let mut open = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let mut open = slot
+        .lock()
+        .unwrap_or_else(|_| mcp::poisoned("a mail connection"));
 
     if let Some(session) = open.as_mut()
         && !session.alive()

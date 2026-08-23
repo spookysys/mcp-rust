@@ -532,9 +532,10 @@ fn read_claude(said: &str, door: &str) -> String {
 
 /// Register every door with OpenCode in a scratch config, ask it to list them, then discard the config.
 ///
-/// OpenCode has no project-scoped registration like Claude Code, so verify hands it a whole config
-/// through `OPENCODE_CONFIG` and never touches the one in `~/.config/opencode`. Every door verify built
-/// gets a row here: a door OpenCode fails to list is a failure, not a smaller table.
+/// OpenCode has no project-scoped registration like Claude Code. `OPENCODE_CONFIG` names one more
+/// config file, read on top of the person's own, so the scratch file adds the doors and the one in
+/// `~/.config/opencode` is never written. Every door verify built gets a row here, and a door OpenCode
+/// fails to list is a failure.
 fn ask_opencode(dialled: &[String], era: Era, checks: &mut Vec<Check>) {
     let Some(opencode) = which("opencode") else {
         println!("  opencode: not installed, skipping");

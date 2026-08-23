@@ -27,9 +27,9 @@ use std::sync::{Mutex, MutexGuard};
 static CACHED: Mutex<Option<HashMap<(String, String), String>>> = Mutex::new(None);
 
 fn cached() -> MutexGuard<'static, Option<HashMap<(String, String), String>>> {
-    // Not `mcp::state`: this crate does not depend on `mcp`, and a poisoned cache here is recoverable
-    // in a way backend state is not. Clearing it costs one keyring round trip and nothing else, so it
-    // is cleared and the daemon carries on.
+    // Not `mcp::lock`, which aborts on poison. A poisoned cache here is recoverable in a way backend
+    // state is not: clearing it costs one keyring round trip and nothing else, so it is cleared and the
+    // daemon carries on.
     CACHED.lock().unwrap_or_else(|poisoned| {
         let mut guard = poisoned.into_inner();
         *guard = None;

@@ -181,8 +181,9 @@ pub fn with_server<T>(work: impl FnOnce(&mut Dav) -> Result<T, String>) -> Resul
 /// Whether the five task tools are on the calendar door.
 ///
 /// The lib asks this on every `tools/list` and every `tools/call`, so it answers from memory after the
-/// first read. A settings file that will not parse answers `true`: hiding tools because a file is
-/// broken would be a worse failure than showing them, and the status card reports the problem.
+/// first read. A settings file that will not parse answers `true`, because hiding tools over a broken
+/// file would be a worse failure than showing them. Nothing reports the broken file; the next
+/// `offer_tasks` writes a whole one.
 pub fn tasks_offered() -> bool {
     let mut cached = mcp::lock(&TASKS, "the tool settings");
     if let Some(known) = *cached {

@@ -32,17 +32,17 @@ const TRUST_STORES: &[&str] = &[
     "/etc/ca-certificates/extracted/tls-ca-bundle.pem",
 ];
 
-/// How long a connection, a handshake, or a single read may take before it is called dead.
+/// How long a single read or write may take before the server is called dead.
 ///
 /// A hung server is the case this exists for: a server that refuses the connection fails at once, but
 /// one that accepts and then says nothing would hold a thread for as long as the kernel allows. Two
 /// minutes is longer than any tool call here should need and short enough to notice.
 pub const TIMEOUT: Duration = Duration::from_secs(120);
 
-/// How long one connection attempt may take. Shorter than `TIMEOUT`, because a handshake that has not
-/// completed in ten seconds will not, and a port a network blocks answers nothing at all. `dial` tries
-/// every address of a host in turn, and the Cockpit page waits thirty seconds for an answer, so this
-/// is what lets a person read "cannot connect" rather than "no answer".
+/// How long connecting may take, over every address of the host together. A port a network blocks
+/// answers nothing at all, and a connection that has not opened in ten seconds will not. The deadline
+/// is one for the whole of `dial`, so a host with six addresses behind a blocked port still fails in
+/// ten seconds and not in sixty.
 pub const CONNECT: Duration = Duration::from_secs(10);
 
 /// A connection to a server, plain or encrypted. Reads and writes the same way either way.
@@ -131,8 +131,13 @@ fn dial(host: &str, port: u16) -> Result<TcpStream, String> {
     let addresses = (host, port)
         .to_socket_addrs()
         .map_err(|e| format!("cannot resolve {host}: {e}"))?;
+    let deadline = std::time::Instant::now() + CONNECT;
     for address in addresses {
-        match TcpStream::connect_timeout(&address, CONNECT) {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match TcpStream::connect_timeout(&address, left) {
             Ok(sock) => {
                 sock.set_read_timeout(Some(TIMEOUT))
                     .map_err(|e| e.to_string())?;

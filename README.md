@@ -142,8 +142,9 @@ ok   MCP 2026-07-28  opencode  demo        refuses, naming our version  refused 
 ```
 
 It restores the default build when it finishes. It runs only the checks that need no model, so it costs
-nothing but a few minutes. A client that is not installed is skipped; OpenCode's servers live in your own
-configuration, so `verify` reads it and never writes to it.
+nothing but a few minutes. A client that is not installed is skipped. OpenCode is given every door in a
+scratch config through `OPENCODE_CONFIG`, which it reads on top of your own; `verify` never writes to
+yours.
 
 ## Talk to it by hand
 

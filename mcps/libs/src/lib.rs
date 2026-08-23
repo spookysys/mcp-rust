@@ -850,7 +850,10 @@ pub fn lock<T>(mutex: &'static Mutex<T>, name: &str) -> MutexGuard<'static, T> {
 }
 
 /// What a poisoned lock does, wherever it is found. It never returns.
-pub(crate) fn poisoned(name: &str) -> ! {
+///
+/// [`lock`] is the usual way in. A backend whose mutex is not a `static`, such as one slot per account,
+/// calls this from its own `unwrap_or_else`, so the rule holds there too.
+pub fn poisoned(name: &str) -> ! {
     eprintln!(
         "mcp: a thread panicked while holding {name}, so its contents can no longer be trusted. \
          Stopping. The sockets belong to systemd, so they outlive this process and every client \
