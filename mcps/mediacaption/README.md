@@ -151,9 +151,13 @@ The reply is the item:
 
 The call blocks until the caption is there. A hit answers from the table. Anything else asks the
 `now` model and answers when it has replied: a new item, a failed one, and an item that is in a
-batch, because `caption` means now and the caller chose it over `lookup`. When the batch answer for
-that item arrives later, collection finds the row `done` and leaves it. If another call is on the
-same item right now, this one waits for that step and then acts on what it finds.
+batch, because `caption` means now and the caller chose it over `lookup`. An item in a batch gets
+one check before the money is spent twice: unless its batch was polled in the last 60 s, `caption`
+polls it in line, and a batch that has ended is collected and its caption reported, paid for once.
+A batch still running, and a poll that fails, do not hold the call: `caption` asks the `now` model,
+and when the batch answer for that item arrives later, collection finds the row `done` and leaves
+it. If another call is on the same item right now, this one waits for that step and then acts on
+what it finds.
 
 A `caption` call can come back `failed`, or `missing` for a hash alone with nothing behind it. It
 comes back `batched` only when it has neither the file nor the parts to ask from. It never says
@@ -285,12 +289,13 @@ A call does some of these steps, and its time is their sum:
 | prepare (ffmpeg) | the item is new, or failed before its parts were made, or its parts expired | under a second for a picture; tens of seconds for an hour of audio; 10 to 60 s for a video |
 | ask the model | `caption` on an item with no caption yet | seconds for a picture, minutes for a long recording; at most 10 minutes per attempt, and at most three attempts (section 7) |
 | submit a batch | `batch`, once per provider batch | the upload, then at most 30 s for the answer |
-| poll a batch | `lookup`, `batch`, and `collect` start it behind their answer; `caption` never polls, it asks | at most 30 s, a little more when the batch ended and its results are fetched |
+| poll a batch | `lookup`, `batch`, and `collect` start it behind their answer; `caption` on a batched item polls that batch in line first | at most 30 s, a little more when the batch ended and its results are fetched |
 | wait for another call | `caption` or `batch` on an item another call is working on; `lookup` never waits | the rest of that one step |
 
 Which steps each tool can take:
 
-- `caption`: read; hash if needed; prepare if needed; ask the model if there is no caption; wait if
+- `caption`: read; hash if needed; prepare if needed; on a batched item, poll its batch; ask the
+  model if there is no caption; wait if
   held. A hit by hash is milliseconds, a hit by path is the hash, a miss is hash, prepare, and model.
 - `batch`: read; hash each file; prepare each new item in turn; submit. It never asks a model and
   never waits for one. Seconds for a hundred photos; many minutes for fifty hour-long recordings,
@@ -338,7 +343,7 @@ the call takes the claim on `(kind, sha256)`, reads the row, and acts on the tab
 | `prepared`, reserved by a live `batch` call | take the reservation away; ask the `now` model; report | reserve for this call instead (the earlier call skips it at submit and reports `working` for it) | report `working` |
 | `prepared`, reservation dead (the call ended without submitting) | as `failed` with parts | as `failed` with parts | report it as `failed`, class `transient`, step `submit`, "the call that prepared it ended before sending" |
 | claimed by another call | wait on the condvar, then read the row and act on this table again | the same | report `working` |
-| `batched` | ask the `now` model from the parts, or from the file when the parts are gone and a path was given (`caption` means now; the open batch is left alone, and its answer is skipped later because the row is `done`). With neither, report the row as it is, `needs_original: true` | report `batched`; poll behind the answer if due | report `batched`; poll behind the answer if due |
+| `batched` | poll its batch in line unless a poll ran within 60 s, and report the caption when the batch has ended. Else ask the `now` model from the parts, or from the file when the parts are gone and a path was given (the batch keeps running; its answer is skipped later because the row is `done`). With neither, report the row as it is, `needs_original: true` | report `batched`; poll behind the answer if due | report `batched`; poll behind the answer if due |
 | `done` | report the caption | the same | the same |
 
 The reservation is what keeps an item from being paid for twice without holding claims across a
@@ -406,7 +411,11 @@ the meantime. A batch the provider refused as a whole, on a validation error, ma
 closed. The parts of the `done` items are deleted after the commit, and a directory that is already
 gone counts as deleted.
 
-Who polls: `caption` on a batched item does not poll, it asks. `lookup`, `batch`, and `collect`
+Who polls: `caption` on a batched item polls that one batch in line, before it asks, unless a poll
+ran in the last 60 s: one listing costs a second and can save paying for the item twice. A batch
+another call is already polling means the answer is about to be stored, so `caption` releases its
+claims, waits for that poll, and reads the row again; that is the one poll a caller waits for.
+`lookup`, `batch`, and `collect`
 start polls behind their answer, one thread per provider: `lookup` for the providers of the due
 batches among its items, `batch` and `collect` for every provider with a due open batch (`collect`
 for every provider with an open batch, due or not). `polled` is set to the submit time at
@@ -897,7 +906,10 @@ and fail naming the package when it is missing. Where a test needs time to have 
    second batch is collected behind it, seen on the status card; a batch the fake stops listing is
    closed with its items `failed`, `transient`, `collect`; an unrelated `list_kinds` call, with a
    batch submitted two hours ago (the test writes the table) and not polled for an hour, makes the
-   fake see one listing behind it.
+   fake see one listing behind it. `caption` on a batched item whose batch the fake lists as ended
+   answers the batch's caption, and the fake's `generateContent` endpoint is reached zero times; on
+   a batch the fake lists as running, `caption` asks the `now` model, answers `done`, and the batch
+   stays open.
 8. Failures: the fake refuses the connection twice then answers, and `caption` returns `done`; the
    fake holds its answer past the daemon's limit (set short for the test), and the call returns
    `failed`, `transient`, with the fake reached once; the fake answers 401, the call returns
