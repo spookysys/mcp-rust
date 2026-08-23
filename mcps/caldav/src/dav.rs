@@ -262,29 +262,19 @@ impl Dav {
         Ok(objects_in(&answer))
     }
 
-    /// One object, by its href. `None` when the server says there is nothing there.
-    pub fn object(&mut self, calendar: &Url, href: &str) -> Result<Option<Object>, String> {
-        let body = format!(
-            "<c:calendar-multiget xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\">\
-             <d:prop><d:getetag/><c:calendar-data/></d:prop><d:href>{}</d:href>\
-             </c:calendar-multiget>",
-            xml::escape(href)
-        );
-        let answer = self.report(calendar, &body)?;
-        Ok(objects_in(&answer).into_iter().next())
-    }
-
-    /// One object, found by the UID it carries rather than by where it is filed.
+    /// The objects whose UID contains `uid`, wherever in the calendar they are filed.
     ///
     /// `<calendar>/<uid>.ics` is a guess, and a server is free to file an object anywhere in the
     /// collection. Asking the server which href holds a UID is the only way to be sure, and it is the
-    /// standard `calendar-query` filter, so every CalDAV server answers it.
+    /// standard `calendar-query` filter, so every CalDAV server answers it. The filter is a substring
+    /// match, which is what RFC 4791 defines `text-match` as, so the caller checks the UID exactly
+    /// before it acts on an object: `a1` would otherwise find every object with `a1` in its UID.
     pub fn by_uid(
         &mut self,
         calendar: &Url,
         component: &str,
         uid: &str,
-    ) -> Result<Option<Object>, String> {
+    ) -> Result<Vec<Object>, String> {
         let body = format!(
             "<c:calendar-query xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\">\
              <d:prop><d:getetag/><c:calendar-data/></d:prop>\
@@ -297,7 +287,7 @@ impl Dav {
             xml::escape(uid)
         );
         let answer = self.report(calendar, &body)?;
-        Ok(objects_in(&answer).into_iter().next())
+        Ok(objects_in(&answer))
     }
 
     /// Create or replace one object, and return the ETag the server gave it.
@@ -422,15 +412,20 @@ fn href_in(answer: &Node, property: &str) -> Option<String> {
     None
 }
 
-/// Every object in a multistatus answer.
+/// Every object in a multistatus answer. A response with no href names nothing a write could go back
+/// to, and RFC 4918 requires one, so such a response is skipped.
 fn objects_in(answer: &Node) -> Vec<Object> {
     answer
         .all("response")
         .filter_map(|response| {
             let prop = first_good_prop(response)?;
             let data = prop.text_of("calendar-data")?;
+            let href = response.text_of("href")?.trim();
+            if href.is_empty() {
+                return None;
+            }
             Some(Object {
-                href: response.text_of("href").unwrap_or_default().to_owned(),
+                href: href.to_owned(),
                 // ETags are quoted on the wire, and a weak one carries a `W/` this has no use for.
                 etag: prop
                     .text_of("getetag")
@@ -464,11 +459,10 @@ pub fn safe_uid(uid: &str) -> Result<&str, String> {
     }
 }
 
-/// Where an object is most likely filed: `<calendar>/<uid>.ics`.
+/// Where a new object goes: `<calendar>/<uid>.ics`, which is where almost every server files one.
 ///
-/// It is a guess, not a rule. Almost every server files an object there, and it is the href to use when
-/// creating one, but a server may keep an object anywhere in the collection. [`Dav::by_uid`] is what
-/// finds one that is somewhere else.
+/// Only a create uses it. An object that exists is found by [`Dav::by_uid`] and written back to the
+/// href the server reports, because a server may keep an object anywhere in the collection.
 pub fn object_url(calendar: &Url, uid: &str) -> Result<Url, String> {
     let uid = safe_uid(uid)?;
     let path = calendar.path.trim_end_matches('/');

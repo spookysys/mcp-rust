@@ -14,7 +14,7 @@ use net::tz;
 
 use crate::config;
 use crate::dav::{self, Dav, Object, Only};
-use crate::ical::{self, Event, NEEDS_ACTION, TODO_STATUSES, Todo};
+use crate::ical::{self, Component, Event, NEEDS_ACTION, Prop, TODO_STATUSES, Todo};
 
 // ---- reading arguments ----------------------------------------------------------------------------
 
@@ -185,50 +185,78 @@ fn rrule(value: &Value, start: When) -> Result<String, String> {
     Ok(parts.join(";"))
 }
 
-/// Where to write an object back to: the href the server reported, or the one built from the UID when
-/// the server reported none. A server is free to file an object somewhere other than
-/// `<calendar>/<uid>.ics`, and writing to the guessed path would then create a second copy instead of
-/// replacing the one that was read.
-fn where_it_is(calendar: &Url, href: &str, guessed: &Url) -> Result<Url, String> {
-    if href.trim().is_empty() {
-        return Ok(guessed.clone());
-    }
-    calendar.join(href)
-}
-
-/// The object carrying `uid`, wherever the server keeps it.
+/// The object carrying exactly `uid`, wherever the server keeps it, and its parsed tree.
 ///
-/// The guessed `<calendar>/<uid>.ics` is where almost every server files an object, and asking for that
-/// href directly costs one request, so it is tried first. A server that files it elsewhere answers
-/// nothing there, and then the server is asked which href holds the uid. Without that second step an
-/// event `list_events` had just returned could not be changed or removed at all.
-///
-/// The guessed href is trusted only when the object at it really carries the uid. A different object
-/// filed under that name would otherwise be the one updated, or deleted, which nothing undoes.
+/// The server is asked which object holds the uid, because a server may file an object anywhere in
+/// the collection, and only the server knows. Its answer is a substring match, so each object is
+/// checked for the uid itself before it is trusted: an object that will not parse, or that carries a
+/// longer uid, is not the one.
 fn locate(
     dav: &mut Dav,
     calendar: &Url,
     component: &str,
     uid: &str,
-    guessed: &Url,
-) -> Result<Option<Object>, String> {
-    if let Some(object) = dav.object(calendar, &guessed.path)?
-        && carries(&object, component, uid)
-    {
-        return Ok(Some(object));
+) -> Result<Option<(Object, Component)>, String> {
+    for object in dav.by_uid(calendar, component, uid)? {
+        if let Ok(parsed) = ical::parse(&object.data)
+            && parsed.has(component, uid)
+        {
+            return Ok(Some((object, parsed)));
+        }
     }
-    dav.by_uid(calendar, component, uid)
+    Ok(None)
 }
 
-/// Whether an object holds the component with this uid. An object that will not parse holds nothing we
-/// can act on, so it answers false and the search goes on.
-fn carries(object: &Object, component: &str, uid: &str) -> bool {
-    let Ok(parsed) = ical::parse(&object.data) else {
-        return false;
-    };
-    match component {
-        "VTODO" => ical::todos(&parsed).iter().any(|todo| todo.uid == uid),
-        _ => ical::events(&parsed).iter().any(|event| event.uid == uid),
+/// Change the object carrying the `uid` argument: find it, let `apply` set what changes on its block,
+/// and write the whole tree back to where the server keeps it, on condition that nobody else changed
+/// it in between. `apply` answers what the tool reports.
+///
+/// CalDAV has no partial update, so the whole object goes back. Everything `apply` does not touch goes
+/// back as it came: the alarm, the attendees, a moved instance of a repeating event.
+fn rewrite(
+    ctx: &Ctx,
+    component: &str,
+    noun: &str,
+    apply: impl FnOnce(&mut Component) -> Result<Value, String>,
+) -> Result<Out, String> {
+    let calendar = calendar(ctx)?;
+    let uid = ctx.str("uid")?.to_owned();
+    config::with_server(|dav| {
+        let (object, mut tree) = locate(dav, &calendar, component, &uid)?
+            .ok_or_else(|| format!("there is no {noun} `{uid}` in this calendar"))?;
+        let block = tree
+            .find_mut(component, &uid)
+            .ok_or_else(|| format!("`{uid}` is only a moved instance of a repeating {noun}"))?;
+        let reply = apply(block)?;
+        block.set(Prop::plain("DTSTAMP", &Stamp::now().ical()));
+
+        let only = object.etag.map_or(Only::Whatever, Only::IfUnchanged);
+        dav.put(&calendar.join(&object.href)?, &ical::write(&tree), only)?;
+        Ok(reply.into())
+    })
+}
+
+/// Remove the object carrying the `uid` argument, on condition that nobody else changed it since it
+/// was found. Finding it first is what keeps a delete from removing whatever else happened to be at
+/// the guessed path.
+fn remove(ctx: &Ctx, component: &str, noun: &str) -> Result<Out, String> {
+    let calendar = calendar(ctx)?;
+    let uid = ctx.str("uid")?.to_owned();
+    config::with_server(|dav| {
+        let (object, _) = locate(dav, &calendar, component, &uid)?
+            .ok_or_else(|| format!("there is no {noun} `{uid}` in this calendar"))?;
+        dav.delete(&calendar.join(&object.href)?, object.etag.as_deref())
+    })?;
+    Ok(format!("{noun} `{uid}` is gone").into())
+}
+
+/// Set a TEXT property from an optional argument: absent leaves it, empty text removes it, which is
+/// the only way to take a description off an event once it is set.
+fn set_text(block: &mut Component, name: &str, value: Option<String>) {
+    match value {
+        None => {}
+        Some(text) if text.is_empty() => block.remove(name),
+        Some(text) => block.set(Prop::text(name, &text)),
     }
 }
 
@@ -368,10 +396,6 @@ pub fn create_event(ctx: &Ctx) -> Result<Out, String> {
 
 /// Change an event. Only the fields given are changed; the rest of the event is left as it is.
 pub fn update_event(ctx: &Ctx) -> Result<Out, String> {
-    let calendar = calendar(ctx)?;
-    let uid = dav::safe_uid(ctx.str("uid")?)?.to_owned();
-    let url = dav::object_url(&calendar, &uid)?;
-
     let summary = opt_text(ctx, "summary");
     let description = opt_text(ctx, "description");
     let location = opt_text(ctx, "location");
@@ -379,60 +403,33 @@ pub fn update_event(ctx: &Ctx) -> Result<Out, String> {
     let end = opt_time(ctx, "end")?;
     let repeats = ctx.args.get("repeats").filter(|v| !v.is_null()).cloned();
 
-    config::with_server(|dav| {
-        // Read, change, write back with the ETag. Sending only the changed fields is not an option:
-        // CalDAV has no partial update, so the whole object goes back and the rest of it has to be
-        // the rest of what was there.
-        let object = locate(dav, &calendar, "VEVENT", &uid, &url)?
-            .ok_or_else(|| format!("there is no event `{uid}` in this calendar"))?;
-        let parsed = ical::parse(&object.data)?;
-        let mut event = ical::events(&parsed)
-            .into_iter()
-            .find(|event| event.uid == uid)
-            .ok_or_else(|| format!("`{uid}` is in this calendar but is not an event"))?;
+    rewrite(ctx, "VEVENT", "event", |block| {
+        let was = ical::event(block).ok_or("this event has no start")?;
+        let now_start = start.unwrap_or(was.start);
+        check_span(now_start, end.unwrap_or(was.end))?;
 
-        if let Some(summary) = summary {
-            event.summary = summary;
-        }
-        // Empty text clears a field, which is the only way to remove a description once it is set.
-        if let Some(description) = description {
-            event.description = Some(description).filter(|text| !text.is_empty());
-        }
-        if let Some(location) = location {
-            event.location = Some(location).filter(|text| !text.is_empty());
-        }
+        set_text(block, "SUMMARY", summary);
+        set_text(block, "DESCRIPTION", description);
+        set_text(block, "LOCATION", location);
         if let Some(start) = start {
-            event.start = start;
+            block.set(Prop::time("DTSTART", start));
         }
         if let Some(end) = end {
-            event.end = end;
+            // An end given as a time replaces one given as a length.
+            block.set(Prop::time("DTEND", end));
+            block.remove("DURATION");
         }
-        check_span(event.start, event.end)?;
         // The rule is built after the start is known, because `UNTIL` takes its form from the start.
         if let Some(repeats) = &repeats {
-            event.rrule = Some(rrule(repeats, event.start)?);
+            block.set(Prop::plain("RRULE", &rrule(repeats, now_start)?));
         }
-
-        let body = ical::build_event(&event);
-        let only = object.etag.map_or(Only::Whatever, Only::IfUnchanged);
-        dav.put(&where_it_is(&calendar, &object.href, &url)?, &body, only)?;
-        Ok(json!({ "uid": uid, "calendar": calendar.text() }).into())
+        Ok(json!({ "uid": was.uid }))
     })
 }
 
 /// Remove an event.
 pub fn delete_event(ctx: &Ctx) -> Result<Out, String> {
-    let calendar = calendar(ctx)?;
-    let uid = dav::safe_uid(ctx.str("uid")?)?.to_owned();
-    let url = dav::object_url(&calendar, &uid)?;
-    config::with_server(|dav| {
-        // Find it before removing it. Deleting the guessed href would miss an event the server filed
-        // somewhere else, and would remove whatever else happened to be under that name.
-        let object = locate(dav, &calendar, "VEVENT", &uid, &url)?
-            .ok_or_else(|| format!("there is no event `{uid}` in this calendar"))?;
-        dav.delete(&where_it_is(&calendar, &object.href, &url)?, None)
-    })?;
-    Ok(format!("event `{uid}` is gone").into())
+    remove(ctx, "VEVENT", "event")
 }
 
 // ---- tasks ----------------------------------------------------------------------------------------
@@ -587,70 +584,42 @@ pub fn complete_todo(ctx: &Ctx) -> Result<Out, String> {
 
 /// The body both `update_todo` and `complete_todo` run.
 fn change_todo(ctx: &Ctx, status: Option<String>) -> Result<Out, String> {
-    let calendar = calendar(ctx)?;
-    let uid = dav::safe_uid(ctx.str("uid")?)?.to_owned();
-    let url = dav::object_url(&calendar, &uid)?;
-
     let summary = opt_text(ctx, "summary");
     let description = opt_text(ctx, "description");
     let location = opt_text(ctx, "location");
     let due = opt_time(ctx, "due")?;
     let start = opt_time(ctx, "start")?;
 
-    config::with_server(|dav| {
-        let object = locate(dav, &calendar, "VTODO", &uid, &url)?
-            .ok_or_else(|| format!("there is no task `{uid}` in this calendar"))?;
-        let parsed = ical::parse(&object.data)?;
-        let mut todo = ical::todos(&parsed)
-            .into_iter()
-            .find(|todo| todo.uid == uid)
-            .ok_or_else(|| format!("`{uid}` is in this calendar but is not a task"))?;
-
-        if let Some(summary) = summary {
-            todo.summary = summary;
-        }
-        if let Some(description) = description {
-            todo.description = Some(description).filter(|text| !text.is_empty());
-        }
-        if let Some(location) = location {
-            todo.location = Some(location).filter(|text| !text.is_empty());
-        }
+    rewrite(ctx, "VTODO", "task", |block| {
+        let was = ical::todo(block).ok_or("this task has no uid")?;
+        set_text(block, "SUMMARY", summary);
+        set_text(block, "DESCRIPTION", description);
+        set_text(block, "LOCATION", location);
         if let Some(due) = due {
-            todo.due = Some(due);
+            block.set(Prop::time("DUE", due));
         }
         if let Some(start) = start {
-            todo.start = Some(start);
+            block.set(Prop::time("DTSTART", start));
         }
-        if let Some(status) = &status {
-            // RFC 5545 pairs a completed task with the time it was completed. Keeping the two in step
-            // here is what stops a task that reads as done but has no completion time, which is the
-            // state a task list shows as still open.
-            todo.completed = match status.as_str() {
-                "COMPLETED" => todo.completed.or_else(|| Some(Stamp::now())),
+        let status = status.unwrap_or(was.status);
+        block.set(Prop::plain("STATUS", &status));
+        // RFC 5545 pairs a completed task with the time it was completed. Keeping the two in step
+        // here is what stops a task that reads as done but has no completion time, which is the
+        // state a task list shows as still open.
+        ical::set_completed(
+            block,
+            match status.as_str() {
+                "COMPLETED" => was.completed.or_else(|| Some(Stamp::now())),
                 _ => None,
-            };
-            todo.status = status.clone();
-        }
-
-        let body = ical::build_todo(&todo);
-        let only = object.etag.map_or(Only::Whatever, Only::IfUnchanged);
-        dav.put(&where_it_is(&calendar, &object.href, &url)?, &body, only)?;
-        Ok(json!({ "uid": uid, "status": todo.status, "calendar": calendar.text() }).into())
+            },
+        );
+        Ok(json!({ "uid": was.uid, "status": status }))
     })
 }
 
 /// Remove a task.
 pub fn delete_todo(ctx: &Ctx) -> Result<Out, String> {
-    let calendar = calendar(ctx)?;
-    let uid = dav::safe_uid(ctx.str("uid")?)?.to_owned();
-    let url = dav::object_url(&calendar, &uid)?;
-    config::with_server(|dav| {
-        // Find it before removing it, for the reason `delete_event` gives.
-        let object = locate(dav, &calendar, "VTODO", &uid, &url)?
-            .ok_or_else(|| format!("there is no task `{uid}` in this calendar"))?;
-        dav.delete(&where_it_is(&calendar, &object.href, &url)?, None)
-    })?;
-    Ok(format!("task `{uid}` is gone").into())
+    remove(ctx, "VTODO", "task")
 }
 
 // ---- the admin door -------------------------------------------------------------------------------
@@ -723,41 +692,6 @@ pub fn forget(_: &Ctx) -> Result<Out, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn object(component: &str, uid: &str) -> Object {
-        Object {
-            href: format!("/cal/{uid}.ics"),
-            etag: None,
-            data: format!(
-                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:{component}\r\nUID:{uid}\r\n\
-                 SUMMARY:whatever\r\nDTSTART:20260821T120000Z\r\nDTEND:20260821T130000Z\r\n\
-                 END:{component}\r\nEND:VCALENDAR\r\n"
-            ),
-        }
-    }
-
-    /// The guessed href is only trusted when what is at it really carries the uid. A different object
-    /// filed under that name would otherwise be the one updated, or deleted, and nothing undoes that.
-    #[test]
-    fn an_object_is_recognised_only_by_the_uid_it_actually_carries() {
-        assert!(carries(&object("VEVENT", "abc"), "VEVENT", "abc"));
-        assert!(!carries(&object("VEVENT", "abc"), "VEVENT", "def"));
-        // A task is not an event, whatever it is filed as.
-        assert!(!carries(&object("VTODO", "abc"), "VEVENT", "abc"));
-        assert!(carries(&object("VTODO", "abc"), "VTODO", "abc"));
-    }
-
-    /// Something that will not parse carries nothing we can act on, so the search moves on to ask the
-    /// server rather than treating the guess as a hit.
-    #[test]
-    fn an_object_that_will_not_parse_carries_nothing() {
-        let rubbish = Object {
-            href: "/cal/abc.ics".to_owned(),
-            etag: None,
-            data: "not iCalendar at all".to_owned(),
-        };
-        assert!(!carries(&rubbish, "VEVENT", "abc"));
-    }
 
     #[test]
     fn a_fresh_identifier_looks_like_a_uuid_and_is_not_the_last_one() {
