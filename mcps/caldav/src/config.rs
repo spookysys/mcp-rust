@@ -233,9 +233,9 @@ pub fn status() -> Value {
         // on this wire, and `configured` is the one field a page has to read either way.
         Ok(None) => json!({ "configured": false, "password": false, "tasks": tasks_offered() }),
         // A settings file that will not parse is worth saying on the card, because the tools will all
-        // fail with the same message and this is where somebody looks first.
-        Err(e) => {
-            json!({ "configured": false, "password": false, "tasks": tasks_offered(), "problem": e })
-        }
+        // fail with the same message and this is where somebody looks first. Nothing is said about
+        // the password: without the account id the keyring cannot be asked, and `false` would tell a
+        // person to set one they may already have.
+        Err(e) => json!({ "configured": false, "tasks": tasks_offered(), "problem": e }),
     }
 }

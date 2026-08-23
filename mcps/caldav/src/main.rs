@@ -401,8 +401,11 @@ const ADMIN_TOOLS: &[Tool] = &[
     .doing(Hints::WRITES),
     Tool::new(
         "forget",
-        "Remove the account and delete its password from the keyring. The calendars on the server are \
-         untouched; this daemon simply stops knowing about them.",
+        ask_first!(
+            "Remove the account and delete its password from the keyring. The calendars on the \
+             server are untouched; this daemon simply stops knowing about them. The password cannot \
+             be recovered from here afterwards."
+        ),
         || json!({ "type": "object", "additionalProperties": false }),
         tools::forget,
     )

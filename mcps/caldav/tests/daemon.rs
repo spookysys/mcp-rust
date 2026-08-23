@@ -98,6 +98,35 @@ fn the_daemon_reports_the_doors_it_declares_and_serves_none() {
     assert_eq!(doors[1][0..2], ["admin", "mcp-caldav-admin"], "{said}");
 }
 
+/// A tool that writes to the server, or destroys something anywhere, says in its own description
+/// that the person must say yes first. The description is where the rule has to be, because a client
+/// puts it in front of the model on every listing. A setting of this daemon's own, such as the server
+/// address, is not in that class, which is why the admin door is checked for destroying only.
+#[test]
+fn every_tool_that_writes_to_the_server_or_destroys_asks_first_in_its_own_words() {
+    let daemon = daemon();
+    for door in [None, Some("admin")] {
+        let mut conn = match door {
+            None => daemon.connect(),
+            Some(name) => daemon.door(name),
+        };
+        conn.open();
+        for tool in conn.list_all("tools/list", "tools") {
+            let name = tool["name"].as_str().unwrap_or_default();
+            let hints = &tool["annotations"];
+            let must_ask = match door {
+                None => hints["readOnlyHint"].as_bool() != Some(true),
+                Some(_) => hints["destructiveHint"].as_bool() == Some(true),
+            };
+            let description = tool["description"].as_str().unwrap_or_default();
+            assert!(
+                !must_ask || description.contains("said yes"),
+                "{name} changes something and does not ask first: {description}"
+            );
+        }
+    }
+}
+
 /// Each door is its own MCP. A door that offered both sets would make the split pointless, and one
 /// that offered the wrong set would be worse than no split at all.
 #[test]
