@@ -530,24 +530,46 @@ fn read_claude(said: &str, door: &str) -> String {
     }
 }
 
-/// Ask OpenCode about the doors it already has registered. Its servers live in the user's own config, so
-/// this reads and never writes: a door nobody registered is reported as such and skipped.
+/// Register every door with OpenCode in a scratch config, ask it to list them, then discard the config.
+///
+/// OpenCode has no project-scoped registration like Claude Code, so verify hands it a whole config
+/// through `OPENCODE_CONFIG` and never touches the one in `~/.config/opencode`. Every door verify built
+/// gets a row here: a door OpenCode fails to list is a failure, not a smaller table.
 fn ask_opencode(dialled: &[String], era: Era, checks: &mut Vec<Check>) {
     let Some(opencode) = which("opencode") else {
         println!("  opencode: not installed, skipping");
         return;
     };
-    let said = match Command::new(&opencode).args(["mcp", "list"]).output() {
+
+    let cat = json_escape(&mcpcat().to_string_lossy());
+    let entries: Vec<String> = dialled
+        .iter()
+        .map(|door| {
+            let d = json_escape(door);
+            format!(
+                "\"{d}\":{{\"type\":\"local\",\"command\":[\"{cat}\",\"{d}\"],\"enabled\":true}}"
+            )
+        })
+        .collect();
+    let config = format!("{{\"mcp\":{{{}}}}}", entries.join(","));
+    let config_path =
+        std::env::temp_dir().join(format!("mcp-verify-opencode-{}.json", std::process::id()));
+    if let Err(e) = fs::write(&config_path, &config) {
+        println!("  opencode: cannot write the scratch config: {e}");
+        return;
+    }
+
+    let said = match Command::new(&opencode)
+        .args(["mcp", "list"])
+        .env("OPENCODE_CONFIG", &config_path)
+        .output()
+    {
         Ok(out) => plain(&String::from_utf8_lossy(&out.stdout)),
         Err(e) => format!("cannot run opencode: {e}"),
     };
+    let _ = fs::remove_file(&config_path);
 
     for door in dialled {
-        let saw = read_opencode(&said, door);
-        if saw == "not registered" {
-            println!("  opencode: {door} is not in your configuration, skipping");
-            continue;
-        }
         checks.push(Check {
             era: era.label(),
             client: "opencode",
@@ -558,7 +580,7 @@ fn ask_opencode(dialled: &[String], era: Era, checks: &mut Vec<Check>) {
                 Era::Legacy => "connects",
                 Era::Modern => "refuses, naming our version",
             },
-            saw,
+            saw: read_opencode(&said, door),
         });
     }
 }
@@ -580,7 +602,13 @@ fn read_opencode(said: &str, door: &str) -> String {
             return format!("refused - {why}");
         }
     }
-    "not registered".to_owned()
+    "not listed".to_owned()
+}
+
+/// Escape a string for a JSON double-quoted value. A filesystem path or a door name can carry only `\`
+/// and `"` of the characters JSON reserves, so those two are all this handles; xtask has no JSON writer.
+fn json_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 /// The last readable part of a line, after a path or a marker in front of it. The separator is an em
