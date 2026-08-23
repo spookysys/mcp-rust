@@ -8,10 +8,12 @@
 //! The password is a secret and lives in the keyring, written by the admin door and never read back
 //! out; see [`mcp::secret`].
 //!
-//! One connection is kept, behind one lock. Every calendar request therefore waits for the one before
-//! it. That is right rather than a compromise: HTTP/1.1 answers one request per connection at a time,
-//! and a second connection would mean a second TLS handshake and a second discovery for a daemon whose
-//! whole traffic is one person clicking around.
+//! One connection is kept, in a slot behind one lock. A calendar call takes the connection out of the
+//! slot, releases the lock, does its work, and puts the connection back. The lock is never held across
+//! the network, so the admin tools, which only replace the slot, never wait behind a server that is
+//! slow to answer. A second call arriving while the slot is empty opens a connection of its own, and
+//! one of the two is dropped afterwards. That costs a handshake and a discovery once in a while, for a
+//! daemon whose whole traffic is one person clicking around.
 
 use std::sync::Mutex;
 
@@ -37,8 +39,9 @@ pub struct Account {
 
 /// The settings, once read. `None` means they have not been read yet, not that there are none.
 static ACCOUNT: Mutex<Option<Option<Account>>> = Mutex::new(None);
-/// The open connection, kept between calls.
-static SESSION: Mutex<Option<Dav>> = Mutex::new(None);
+/// The open connection, kept between calls, and a count of how often the settings it was built from
+/// have changed. A connection that was out on a call when the count moved is not put back.
+static SESSION: Mutex<(u64, Option<Dav>)> = Mutex::new((0, None));
 /// Whether the task tools are offered, once read.
 static TASKS: Mutex<Option<bool>> = Mutex::new(None);
 
@@ -91,9 +94,7 @@ pub fn set_account(url: &str, user: &str) -> Result<Account, String> {
         user: user.to_owned(),
     };
     *mcp::lock(&ACCOUNT, "the calendar account") = Some(Some(account.clone()));
-    // The settings the open connection was built from have changed, so it is no longer the right
-    // connection. Dropping it makes the next call build a new one.
-    *mcp::lock(&SESSION, "the calendar connection") = None;
+    drop_session();
     Ok(account)
 }
 
@@ -104,7 +105,7 @@ pub fn forget() -> Result<(), String> {
     }
     store::forget(&xdg::config("caldav")?, FILE)?;
     *mcp::lock(&ACCOUNT, "the calendar account") = Some(None);
-    *mcp::lock(&SESSION, "the calendar connection") = None;
+    drop_session();
     Ok(())
 }
 
@@ -120,35 +121,59 @@ pub fn set_password(password: &str) -> Result<(), String> {
         ),
         password,
     )?;
-    // The next call must use the new password, not the one the open connection was built with.
-    *mcp::lock(&SESSION, "the calendar connection") = None;
+    drop_session();
     Ok(())
+}
+
+/// The settings the open connection was built from have changed, so it is no longer the right
+/// connection. The next call builds a new one, and a call that is out on the old one right now does
+/// not put it back.
+fn drop_session() {
+    let mut session = mcp::lock(&SESSION, "the calendar connection");
+    session.0 += 1;
+    session.1 = None;
 }
 
 /// Run `work` against the server, opening the connection if it is not already open.
 ///
-/// The connection is held for the whole of `work`, so two calendar calls never interleave on it. It is
-/// dropped when `work` fails, because a failure part way through a request leaves the connection at an
-/// unknown point in a response and the next request would read the wrong bytes.
+/// A second calendar call arriving while one runs finds the slot empty and opens a connection of its
+/// own; when both finish, the first one back keeps the slot and the other is dropped. That costs a
+/// handshake once in a while and holds no lock across the network. A panic inside `work` drops the
+/// connection with the stack and poisons nothing.
+///
+/// `work` failing does not drop the connection. A transport failure is handled where it happens:
+/// [`net::http::Client`] discards a socket it could not read a whole answer from, so what is left in
+/// the slot is always at a request boundary. Everything else that fails, such as "there is no event",
+/// failed after a complete answer, and dropping the discovered calendar home for it would cost the
+/// next call a full discovery.
 pub fn with_server<T>(work: impl FnOnce(&mut Dav) -> Result<T, String>) -> Result<T, String> {
-    let mut session = mcp::lock(&SESSION, "the calendar connection");
-    if session.is_none() {
-        let account = account()?.ok_or(
-            "no calendar server is set up yet. Open the CalDAV page in Cockpit and give it the \
-             server address, your user name, and your password.",
-        )?;
-        let password = secret::lookup(SERVICE, &account.user)?.ok_or_else(|| {
-            format!(
-                "there is no password in the keyring for {}. Set one on the CalDAV page in Cockpit.",
-                account.user
-            )
-        })?;
-        *session = Some(Dav::new(account.url, &account.user, &password));
-    }
+    let (generation, taken) = {
+        let mut session = mcp::lock(&SESSION, "the calendar connection");
+        (session.0, session.1.take())
+    };
+    let mut dav = match taken {
+        Some(dav) => dav,
+        None => {
+            let account = account()?.ok_or(
+                "no calendar server is set up yet. Open the CalDAV page in Cockpit and give it the \
+                 server address, your user name, and your password.",
+            )?;
+            let password = secret::lookup(SERVICE, &account.user)?.ok_or_else(|| {
+                format!(
+                    "there is no password in the keyring for {}. Set one on the CalDAV page in \
+                     Cockpit.",
+                    account.user
+                )
+            })?;
+            Dav::new(account.url, &account.user, &password)
+        }
+    };
 
-    let result = work(session.as_mut().expect("just opened"));
-    if result.is_err() {
-        *session = None;
+    let result = work(&mut dav);
+
+    let mut session = mcp::lock(&SESSION, "the calendar connection");
+    if session.0 == generation && session.1.is_none() {
+        session.1 = Some(dav);
     }
     result
 }
