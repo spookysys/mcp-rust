@@ -4,7 +4,7 @@
 import { el, fill, label } from "./dom.ts";
 import type { Mcp } from "./mcp.ts";
 
-const STATUS = "mcp://status";
+export const STATUS = "mcp://status";
 
 export async function statusCard(mcp: Mcp): Promise<HTMLElement> {
     const card = el("section", { class: "card" });

@@ -6,6 +6,7 @@ per backend, so the shared `libs/` stay plain imports and one typecheck covers e
 ```sh
 bun run build     # builds into ~/.local/share/cockpit/<backend>/
 bun run check     # typecheck (tsc --noEmit)
+bun test          # the logic a form has, with no DOM
 ```
 
 Cockpit does not cache `$XDG_DATA_HOME/cockpit`, so a rebuilt page shows on the next load. No restart, no
@@ -38,6 +39,13 @@ written to get it.
 For what a form cannot express - a live list, a message browser, a job log - add a bespoke view: a
 callback that returns a node, placed after the free part. `demo/main.ts` shows one. A new configuration
 field is a new property in a tool's schema in Rust, never a line of HTML.
+
+A form starts at the truth and sends what changed. Each field starts at what the status card reports
+under the same name, then at the schema's `default`, then empty. On Apply, a field goes to the tool when
+it differs from where it started, or when the schema requires it. So a setting the card shows as on is
+shown as on in its form, an untouched box sends nothing, and a tool that reads absence as "keep" gets
+exactly that. Name a status field the way the tool names its argument, and the form is right without a
+line of page code.
 
 ## Layout
 

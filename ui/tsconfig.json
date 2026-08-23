@@ -9,5 +9,5 @@
     "skipLibCheck": true,
     "allowImportingTsExtensions": true
   },
-  "exclude": ["build.ts", "node_modules"]
+  "exclude": ["build.ts", "node_modules", "**/*.test.ts"]
 }

@@ -401,7 +401,7 @@ fn the_task_tools_can_be_switched_off_and_then_they_are_not_there() {
     assert_eq!(tool_names(&mut calendar).len(), 10);
     assert_eq!(admin.resource(mcp::STATUS)["tasks"], true);
 
-    admin.text("offer_tasks", json!({ "on": false }));
+    admin.text("offer_tasks", json!({ "tasks": false }));
 
     let left = tool_names(&mut calendar);
     for gone in TASK_TOOLS {
@@ -442,7 +442,7 @@ fn the_task_tools_can_be_switched_off_and_then_they_are_not_there() {
     assert_eq!(admin.resource(mcp::STATUS)["tasks"], false);
 
     // Put it back, for the next test and because that is the other half of the feature.
-    admin.text("offer_tasks", json!({ "on": true }));
+    admin.text("offer_tasks", json!({ "tasks": true }));
     assert_eq!(tool_names(&mut calendar).len(), 10);
     assert_eq!(calendar.seen("notifications/tools/list_changed").len(), 2);
 }
@@ -565,10 +565,10 @@ fn the_agenda_asks_for_tasks_only_while_the_task_tools_are_offered() {
 
     assert!(agenda(&mut calendar).contains("`list_todos`"));
 
-    admin.text("offer_tasks", json!({ "on": false }));
+    admin.text("offer_tasks", json!({ "tasks": false }));
     let without = agenda(&mut calendar);
 
-    admin.text("offer_tasks", json!({ "on": true }));
+    admin.text("offer_tasks", json!({ "tasks": true }));
 
     assert!(
         !without.contains("`list_todos`"),

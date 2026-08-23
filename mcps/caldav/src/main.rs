@@ -390,9 +390,9 @@ const ADMIN_TOOLS: &[Tool] = &[
             json!({
                 "type": "object",
                 "properties": {
-                    "on": { "type": "boolean", "description": "true offers the task tools, false takes them off the calendar door." },
+                    "tasks": { "type": "boolean", "description": "true offers the task tools, false takes them off the calendar door. The status card reports the current state under the same name." },
                 },
-                "required": ["on"],
+                "required": ["tasks"],
             })
         },
         tools::offer_tasks,

@@ -2,7 +2,7 @@
 // form built from that tool's JSON Schema. A backend that ships no UI code of its own still gets a
 // usable page from this.
 
-import { statusCard } from "./card.ts";
+import { STATUS, statusCard } from "./card.ts";
 import { el, shell } from "./dom.ts";
 import { toolForm } from "./form.ts";
 import { Mcp } from "./mcp.ts";
@@ -43,11 +43,14 @@ export async function page(
         if (extra) main.append(await extra({ mcp, main }));
 
         // Every tool on this door becomes a form. There is nothing to filter: the admin door serves the
-        // settings tools and only those, so being listed here is what makes a tool a setting.
+        // settings tools and only those, so being listed here is what makes a tool a setting. A form
+        // starts at what the status card reports under the same names, so a setting the card shows as
+        // on is shown as on in its form too.
         const tools = await listing;
         if (tools.length) {
+            const status = (await mcp.resource(STATUS)) ?? {};
             main.append(el("h2", {}, "Settings"));
-            for (const tool of tools) main.append(toolForm(mcp, tool));
+            for (const tool of tools) main.append(toolForm(mcp, tool, status));
         }
     } catch (e) {
         fail(e);

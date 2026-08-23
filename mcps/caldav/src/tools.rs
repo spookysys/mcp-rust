@@ -667,9 +667,9 @@ pub fn test_connection(_: &Ctx) -> Result<Out, String> {
 pub fn offer_tasks(ctx: &Ctx) -> Result<Out, String> {
     let offered = ctx
         .args
-        .get("on")
+        .get("tasks")
         .and_then(Value::as_bool)
-        .ok_or("`on` is required and must be true or false")?;
+        .ok_or("`tasks` is required and must be true or false")?;
 
     config::set_tasks(offered)?;
     mcp::changed(mcp::STATUS);

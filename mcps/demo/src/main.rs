@@ -143,6 +143,7 @@ fn set_writable(ctx: &Ctx) -> Result<Out, String> {
         .ok_or("`writable` is required and must be true or false")?;
 
     WRITABLE.store(writable, Ordering::Relaxed);
+    changed(mcp::STATUS);
     Ok(if writable {
         "the notebook takes notes again; `write` is back on the main door".into()
     } else {
@@ -404,7 +405,8 @@ impl Mcp for Demo {
 
     /// Read on every page refresh, so keep it cheap.
     fn status() -> Value {
-        json!({ "notes": notes().len() })
+        // `writable` under the name `set_writable` takes it, so the Cockpit form starts at the truth.
+        json!({ "notes": notes().len(), "writable": writable() })
     }
 
     fn instructions() -> Option<&'static str> {
