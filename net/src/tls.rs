@@ -39,6 +39,12 @@ const TRUST_STORES: &[&str] = &[
 /// minutes is longer than any tool call here should need and short enough to notice.
 pub const TIMEOUT: Duration = Duration::from_secs(120);
 
+/// How long one connection attempt may take. Shorter than `TIMEOUT`, because a handshake that has not
+/// completed in ten seconds will not, and a port a network blocks answers nothing at all. `dial` tries
+/// every address of a host in turn, and the Cockpit page waits thirty seconds for an answer, so this
+/// is what lets a person read "cannot connect" rather than "no answer".
+pub const CONNECT: Duration = Duration::from_secs(10);
+
 /// A connection to a server, plain or encrypted. Reads and writes the same way either way.
 pub enum Stream {
     Plain(TcpStream),
@@ -126,7 +132,7 @@ fn dial(host: &str, port: u16) -> Result<TcpStream, String> {
         .to_socket_addrs()
         .map_err(|e| format!("cannot resolve {host}: {e}"))?;
     for address in addresses {
-        match TcpStream::connect_timeout(&address, TIMEOUT) {
+        match TcpStream::connect_timeout(&address, CONNECT) {
             Ok(sock) => {
                 sock.set_read_timeout(Some(TIMEOUT))
                     .map_err(|e| e.to_string())?;
