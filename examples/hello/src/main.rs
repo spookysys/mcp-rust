@@ -1,6 +1,6 @@
 //! A backend with tools and doors and nothing else: three tools over two doors.
 //!
-//! Most MCP servers serve tools and no other feature, so this is the common case. `mcps/demo` shows one
+//! Most MCP servers serve tools and no other feature, so this is the common case. `examples/demo` shows one
 //! example of every feature the lib serves and is longer; copy whichever is closer to what you are
 //! building.
 //!
@@ -46,7 +46,7 @@ fn set_greeting(ctx: &Ctx) -> Result<Out, String> {
 
     *greeting() = word.clone();
     // A backend with a Cockpit page would name the greeting in `Mcp::status` and call
-    // `changed(mcp::STATUS)` here, once the lock is released. `mcps/demo` shows that.
+    // `changed(mcp::STATUS)` here, once the lock is released. `examples/demo` shows that.
     Ok(format!("the greeting is now `{word}`").into())
 }
 

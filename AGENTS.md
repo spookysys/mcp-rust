@@ -47,8 +47,11 @@ Cockpit page ----------------------------> the same socket, directly (no mcpcat)
   library crate has a home when there is one, not before. It also holds what a daemon needs from this
   machine rather than from the protocol: `xdg` for the directories, `store` for the files in them, and
   `secret` for the keyring. `net/` is not that second crate: it knows nothing about MCP.
-- `mcps/demo/` - one minimal example of every feature. **Copy it to start a backend that needs one.**
-- `mcps/hello/` - tools and doors, and nothing else: two tools on the bare door, one on `admin`,
+- `examples/` - the two backends that exist to be copied. They are at the top level and not under
+  `mcps/`, because `mcps/` is what a person installs: `cargo xtask install` with no name takes every
+  backend under `mcps/`, and an example only when it is named.
+- `examples/demo/` - one minimal example of every feature. **Copy it to start a backend that needs one.**
+- `examples/hello/` - tools and doors, and nothing else: two tools on the bare door, one on `admin`,
   no resource, no template, no prompt, no `status` fields, no instructions. That is what almost every
   MCP server is, so it is the shorter thing to copy, and it is the proof that the rest is optional.
   Its Cockpit page is the same proof: `ui/hello/main.ts` is one call to `page()`, and it still gets a
@@ -453,7 +456,7 @@ MCP `2026-07-28` removed the `initialize` handshake. Each request now names its 
 ### Measured, not guessed
 
 Release build, this machine, 2026-08-20. The `mcpcat` row was re-measured on 2026-08-21, after its read
-buffer went from 64 KiB to 8 KiB. The perf test in `mcps/demo/tests/daemon.rs` re-measures the round trip
+buffer went from 64 KiB to 8 KiB. The perf test in `examples/demo/tests/daemon.rs` re-measures the round trip
 and fails if it regresses past a millisecond.
 
 | | |

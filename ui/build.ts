@@ -10,14 +10,23 @@ const home = process.env.HOME!;
 const outRoot = join(process.env.XDG_DATA_HOME ?? join(home, ".local/share"), "cockpit");
 const here = dirname(Bun.fileURLToPath(import.meta.url));
 
-// A package is any directory here that has a manifest.json.
+// A package is any directory here that has a manifest.json. Names on the command line pick some of
+// them, which is how `cargo xtask install imap` builds the one page it installs; with none, every page.
 const backends: string[] = [];
 for (const entry of await readdir(here, { withFileTypes: true })) {
     if (!entry.isDirectory() || entry.name === "libs" || entry.name === "node_modules") continue;
     if (await Bun.file(join(here, entry.name, "manifest.json")).exists()) backends.push(entry.name);
 }
+const wanted = process.argv.slice(2);
+for (const name of wanted) {
+    if (!backends.includes(name)) {
+        console.error(`${name}: no such page here`);
+        process.exit(1);
+    }
+}
+const chosen = wanted.length ? wanted : backends;
 
-for (const backend of backends) {
+for (const backend of chosen) {
     const out = join(outRoot, backend);
     await mkdir(out, { recursive: true });
 

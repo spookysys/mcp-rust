@@ -1,7 +1,7 @@
 //! Integration tests for the tools-only backend, over live Unix domain sockets.
 //!
 //! They drive the real binary, so what they prove is what a client would see. Most of the protocol is
-//! proved once in `mcps/demo/tests/daemon.rs`; these tests assert the two things this backend is for -
+//! proved once in `examples/demo/tests/daemon.rs`; these tests assert the two things this backend is for -
 //! a door that serves tools and declares nothing else still answers correctly, and two doors on one
 //! daemon serve different tools over the same state.
 

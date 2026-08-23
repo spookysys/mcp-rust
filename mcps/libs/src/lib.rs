@@ -100,7 +100,7 @@ pub trait Mcp {
     ///
     /// This is what every door says unless it says otherwise. A door with its own
     /// [`Door::instructing`] uses that instead, which is what a backend whose doors serve different
-    /// work wants: see `mcps/demo`.
+    /// work wants: see `examples/demo`.
     fn instructions() -> Option<&'static str> {
         None
     }

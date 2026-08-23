@@ -18,7 +18,7 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "\
-usage: cargo xtask <task> [backend...]
+usage: cargo xtask <task> [backend...] [--not backend]...
 
   install     [--no-ui] [--modern] [backend...]
                                        build, place everything, enable the sockets
@@ -26,7 +26,9 @@ usage: cargo xtask <task> [backend...]
   status                               what is installed, enabled and running
   verify               [backend...]    install each build in turn and ask the real clients
 
-With no backend named, every backend in the workspace is meant.
+With no backend named, every backend under mcps/ is meant: the ones a person installs to use.
+The two under examples/, demo and hello, are for building a backend of your own, and are
+installed only when named. `--not <backend>` leaves one out: `install --not imap`.
 
 `--modern` builds the daemons for MCP 2026-07-28. Without it they serve the older `initialize`
 protocol, which every client here can speak. See mcps/libs/src/rpc_legacy.rs.
@@ -44,17 +46,35 @@ fn main() -> ExitCode {
 
     let ui = !rest.iter().any(|a| a == "--no-ui");
     let modern = rest.iter().any(|a| a == "--modern");
-    let named: Vec<String> = rest
-        .iter()
-        .filter(|a| !a.starts_with('-'))
-        .cloned()
-        .collect();
+    let mut named: Vec<String> = Vec::new();
+    let mut left_out: Vec<String> = Vec::new();
+    let mut args = rest.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--not" {
+            match args.next() {
+                Some(name) => left_out.push(name.clone()),
+                None => {
+                    eprint!("--not needs a backend name\n\n{USAGE}");
+                    return ExitCode::from(2);
+                }
+            }
+        } else if !arg.starts_with('-') {
+            named.push(arg.clone());
+        }
+    }
+    let named = &named;
+    let left_out = &left_out;
 
     let result = match task {
-        "install" => install(&pick(&named), ui, modern),
-        "uninstall" => uninstall(&pick(&named)),
-        "status" => status(&pick(&named)),
-        "verify" => verify(&pick(&named)),
+        "install" => install(&pick(named, left_out), ui, modern),
+        "uninstall" => uninstall(&pick(named, left_out)),
+        // A report, so it covers the examples too when nothing is named.
+        "status" => status(&if named.is_empty() {
+            every_backend()
+        } else {
+            pick(named, left_out)
+        }),
+        "verify" => verify(&pick(named, left_out)),
         "-h" | "--help" => {
             print!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -118,8 +138,18 @@ fn root() -> PathBuf {
         .to_path_buf()
 }
 
-/// The backend names: every subdirectory of `mcps/` that has a `Cargo.toml`, minus the shared `libs`
-/// crate, sorted.
+/// The backend names a person installs to use: every subdirectory of `mcps/` that has a `Cargo.toml`,
+/// minus the shared `libs` crate, sorted.
+fn backends() -> Vec<String> {
+    crates_in("mcps")
+}
+
+/// The two backends that exist to be copied, under `examples/`. They are installed only when named.
+fn examples() -> Vec<String> {
+    crates_in("examples")
+}
+
+/// Every backend there is, installable or example.
 ///
 /// Two backends may not be named so that one plus a dash begins the other. A unit belongs to a backend
 /// by its name and then a door, so `mcp-imap-sync.socket` reads as a door of `imap` as readily as a
@@ -127,21 +157,38 @@ fn root() -> PathBuf {
 /// help, because this tool wrote that file too. One check here is cheaper than teaching every place
 /// that matches a unit name which doors exist, and it fails when a backend is added rather than when
 /// one is uninstalled.
-fn backends() -> Vec<String> {
-    let mut found: Vec<String> = fs::read_dir(root().join("mcps"))
-        .expect("mcps/")
+fn every_backend() -> Vec<String> {
+    let mut all = backends();
+    all.extend(examples());
+    if let Some((name, other)) = clashing(&all) {
+        panic!(
+            "the backends `{name}` and `{other}` cannot both exist: a unit named for the second reads \
+             as a door of the first, so installing one would remove the other's units. Rename one."
+        );
+    }
+    all
+}
+
+/// The crate directory of a backend, wherever it is.
+fn crate_dir(name: &str) -> PathBuf {
+    let under_mcps = root().join("mcps").join(name);
+    if under_mcps.exists() {
+        under_mcps
+    } else {
+        root().join("examples").join(name)
+    }
+}
+
+/// Every crate directory under `dir`, by name, sorted.
+fn crates_in(dir: &str) -> Vec<String> {
+    let mut found: Vec<String> = fs::read_dir(root().join(dir))
+        .unwrap_or_else(|e| panic!("{dir}/: {e}"))
         .filter_map(Result::ok)
         .filter(|e| e.path().join("Cargo.toml").exists())
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|name| name != "libs")
         .collect();
     found.sort();
-    if let Some((name, other)) = clashing(&found) {
-        panic!(
-            "the backends `{name}` and `{other}` cannot both exist: a unit named for the second reads \
-             as a door of the first, so installing one would remove the other's units. Rename one."
-        );
-    }
     found
 }
 
@@ -155,17 +202,22 @@ fn clashing(names: &[String]) -> Option<(&str, &str)> {
     })
 }
 
-/// The backends a task acts on: the ones named on the command line, or all of them when none is named.
-/// A name that is not a backend stops the task.
-fn pick(named: &[String]) -> Vec<String> {
-    if named.is_empty() {
-        return backends();
-    }
-    let all = backends();
-    for name in named {
+/// The backends a task acts on: the ones named on the command line, or every one under `mcps/` when
+/// none is named, minus any `--not`. A name that is not a backend or an example stops the task.
+fn pick(named: &[String], left_out: &[String]) -> Vec<String> {
+    let all = every_backend();
+    for name in named.iter().chain(left_out) {
         assert!(all.contains(name), "no such backend: {name} (have {all:?})");
     }
-    named.to_vec()
+    let chosen = if named.is_empty() {
+        backends()
+    } else {
+        named.to_vec()
+    };
+    chosen
+        .into_iter()
+        .filter(|name| !left_out.contains(name))
+        .collect()
 }
 
 /// Which protocol a build serves. `verify` installs each in turn.
@@ -257,7 +309,7 @@ fn install(chosen: &[String], ui: bool, modern: bool) -> Result<(), String> {
             write_unit(&units().join(door.unit()), &socket_unit(name, door))?;
         }
         let service = format!("mcp-{name}.service");
-        let from = root().join(format!("mcps/{name}/deploy/{service}"));
+        let from = crate_dir(name).join("deploy").join(&service);
         let template = fs::read_to_string(&from).map_err(|e| format!("{}: {e}", from.display()))?;
         write_unit(
             &units().join(&service),
@@ -310,7 +362,11 @@ fn install(chosen: &[String], ui: bool, modern: bool) -> Result<(), String> {
 
     if ui {
         match which("bun") {
-            Some(_) => run_in(&root().join("ui"), "bun", &["run", "build.ts"])?,
+            Some(_) => {
+                let mut args = vec!["run", "build.ts"];
+                args.extend(chosen.iter().map(String::as_str));
+                run_in(&root().join("ui"), "bun", &args)?
+            }
             None => println!("(no bun on PATH, so the Cockpit pages were skipped)"),
         }
     }
@@ -672,7 +728,7 @@ fn uninstall(chosen: &[String]) -> Result<(), String> {
     }
 
     // Keep `mcpcat` while any other installed backend still dials through it.
-    let left: Vec<String> = backends()
+    let left: Vec<String> = every_backend()
         .into_iter()
         .filter(|b| !chosen.contains(b))
         .filter(|b| libexec().join(format!("{b}d")).exists())
@@ -880,7 +936,7 @@ fn daemon_bin(name: &str, prefer_built: bool) -> Result<PathBuf, String> {
 fn socket_unit(name: &str, door: &Door) -> String {
     format!(
         "{GENERATED} from the doors {name}d declares. Editing it here does\n\
-         # nothing: the next install overwrites it. Change `const DOORS` in mcps/{name}/src/main.rs.\n\
+         # nothing: the next install overwrites it. Change `const DOORS` in {dir}/src/main.rs.\n\
          [Unit]\n\
          Description={description}\n\
          \n\
@@ -895,6 +951,10 @@ fn socket_unit(name: &str, door: &Door) -> String {
         description = door.description,
         stem = door.stem,
         fd = door.fd,
+        dir = crate_dir(name)
+            .strip_prefix(root())
+            .unwrap_or(&crate_dir(name))
+            .display(),
     )
 }
 
@@ -913,8 +973,12 @@ fn service_unit(name: &str, doors: &[Door], template: &str) -> Result<String, St
     // without it. Without the marker the service unit survives an uninstall that has already deleted
     // the binary it names, leaving a unit pointing at nothing.
     let mut out = format!(
-        "{GENERATED} from mcps/{name}/deploy/mcp-{name}.service. Editing it\n\
-         # here does nothing: the next install overwrites it.\n"
+        "{GENERATED} from {dir}/deploy/mcp-{name}.service. Editing it\n\
+         # here does nothing: the next install overwrites it.\n",
+        dir = crate_dir(name)
+            .strip_prefix(root())
+            .unwrap_or(&crate_dir(name))
+            .display()
     );
     let mut placed = false;
     for line in template.lines() {
@@ -932,7 +996,8 @@ fn service_unit(name: &str, doors: &[Door], template: &str) -> Result<String, St
     match placed {
         true => Ok(out),
         false => Err(format!(
-            "mcps/{name}/deploy/mcp-{name}.service has no [Unit] line to put Requires= under"
+            "{}/deploy/mcp-{name}.service has no [Unit] line to put Requires= under",
+            crate_dir(name).display()
         )),
     }
 }

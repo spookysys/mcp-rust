@@ -19,7 +19,10 @@ cargo test
 ## Install
 
 ```sh
-cargo xtask install               # everything, or name one backend
+cargo xtask install               # every backend under mcps/: caldav and imap
+cargo xtask install caldav        # one of them
+cargo xtask install --not imap    # all but one
+cargo xtask install demo hello    # the two examples, only ever by name
 cargo xtask status                # installed? enabled? running?
 cargo xtask uninstall <backend>   # reverse it, file by file
 ```
@@ -29,7 +32,7 @@ puts things in three places, none of them `PATH`:
 
 | what | where | why |
 |---|---|---|
-| the daemons (`demod`, and yours) | `~/.local/libexec/mcp/` | nobody starts one by hand, and a daemon on `PATH` is one tab-complete away from a second copy of itself |
+| the daemons (`imapd`, `caldavd`, and yours) | `~/.local/libexec/mcp/` | nobody starts one by hand, and a daemon on `PATH` is one tab-complete away from a second copy of itself |
 | `mcpcat` | `~/.local/bin/` | the one thing here you do type: dialling a door by hand is how you examine a daemon |
 | systemd units | `~/.config/systemd/user/` | one socket per door, plus one service per backend |
 | Cockpit pages | `$XDG_DATA_HOME/cockpit/<backend>/` | built with `bun`; skipped if bun is missing |
@@ -78,7 +81,7 @@ cannot touch a network path, because no tool that does is served there.
 
 ### Two examples to copy
 
-`mcps/demo/` serves one example of every feature, across the two doors above. `mcps/hello/` serves tools
+`examples/demo/` serves one example of every feature, across the two doors above. `examples/hello/` serves tools
 and nothing else - no resource, no template, no prompt - which is what almost every MCP server is. It has
 the same two doors: `greet` and `uptime` on `mcp-hello.sock`, and `set_greeting` on
 `mcp-hello-admin.sock`, where a person sets the word `greet` says:

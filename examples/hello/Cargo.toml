@@ -7,12 +7,12 @@ rust-version.workspace = true
 license.workspace = true
 
 # `d` for the daemon, as everywhere here: the install directory then says which files are daemons and
-# which one is `mcpcat`. The package keeps the plain name, matching `mcps/hello/`.
+# which one is `mcpcat`. The package keeps the plain name, matching `examples/hello/`.
 [[bin]]
 name = "hellod"
 path = "src/main.rs"
 
-# The same pass-through as `mcps/demo`, so `cargo test --workspace --features modern` reaches this
+# The same pass-through as `examples/demo`, so `cargo test --workspace --features modern` reaches this
 # crate's tests and the dispatcher they drive. No source file here reads it: a backend never asks
 # which protocol it is serving.
 [features]

@@ -25,8 +25,8 @@ designed out.
 The pieces:
 
 - `mcps/libs/` (the `mcp` crate): the library every backend is built on.
-- `mcps/demo/`: the backend to copy when you want an example of every feature.
-- `mcps/hello/`: the backend to copy when tools are all you need.
+- `examples/demo/`: the backend to copy when you want an example of every feature.
+- `examples/hello/`: the backend to copy when tools are all you need.
 - `mcpcat/`: a small relay, so an agent can reach a daemon.
 - `xtask/`: install, uninstall, status, and verify, as `cargo xtask`.
 - `ui/`: the Cockpit web surface.
@@ -287,7 +287,7 @@ Why keep our own program? Because it is smaller: 0.5 MB PSS per connection, agai
 
 ## 8. The backends: `demo` and `hello`
 
-`mcps/demo/src/main.rs` is one minimal example of every feature the library serves. Its state is a
+`examples/demo/src/main.rs` is one minimal example of every feature the library serves. Its state is a
 notebook, a `Mutex<Vec<String>>`, kept deliberately trivial so the storage never distracts from the
 features it shows. What each part shows:
 
@@ -303,7 +303,7 @@ features it shows. What each part shows:
 | `mcp://note/{id}` | a template: one URI shape for many resources, with completion |
 | `review` | a prompt, picked by a person, with completion |
 
-`mcps/hello/src/main.rs` is the other end of the range: three tools over two doors, and no other feature.
+`examples/hello/src/main.rs` is the other end of the range: three tools over two doors, and no other feature.
 `greet` and `uptime` are on the bare door, `set_greeting` on the admin door. The two doors share one
 daemon and one `Mutex<String>`, so what a person sets on `mcp-hello-admin.sock` is what an agent on
 `mcp-hello.sock` reads next. `hello` declares no resource, template, prompt, `status` field, or
@@ -378,9 +378,9 @@ cargo test --workspace --features modern
 ```
 
 - `mcps/libs/src/feature.rs`: unit tests for template matching, pagination, and structured output.
-- `mcps/demo/tests/daemon.rs`: integration tests driving the real binary over a real socket, covering
+- `examples/demo/tests/daemon.rs`: integration tests driving the real binary over a real socket, covering
   shared state, subscriptions, cancellation, the half-close, and a round-trip time under a millisecond.
-- `mcps/hello/tests/daemon.rs`: the same, for the tools-only backend, asserting the empty lists come back
+- `examples/hello/tests/daemon.rs`: the same, for the tools-only backend, asserting the empty lists come back
   as lists and the two doors do not share their tools.
 - `mcpcat/tests/pipe.rs`: the relay's byte passthrough, its exit codes, and its argument parsing.
 - `xtask/src/main.rs`: the parsers that read `claude mcp list` and `opencode mcp list`.
@@ -416,8 +416,8 @@ the bytes. That is where the real faults have been, and `cargo xtask verify` is 
 | `mcps/libs/src/sock.rs` | socket activation, the accept loops, and the per-connection threads |
 | `mcps/libs/src/subs.rs` | the connection registry, subscriptions, and in-flight requests |
 | `mcps/libs/src/testing.rs` | the test harness that drives a daemon over a socket |
-| `mcps/demo/` | the backend with an example of every feature |
-| `mcps/hello/` | the tools-only backend, over a bare door and an admin door |
+| `examples/demo/` | the backend with an example of every feature |
+| `examples/hello/` | the tools-only backend, over a bare door and an admin door |
 | `xtask/src/main.rs` | install, uninstall, status, and verify |
 | `ui/libs/transport.ts` | the Cockpit boundary |
 | `mcps/<name>/deploy/` | the systemd `.service`; the `.socket` units are generated |
