@@ -15,3 +15,7 @@ license.workspace = true
 # settings a backend keeps between runs, and JSON is what the rest of this workspace speaks.
 serde_json = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# Named directly for `hash`: the SHA-256 a file is addressed by. `rustls` already builds it, so this
+# line adds no crate to the build.
+ring = "0.17"
+

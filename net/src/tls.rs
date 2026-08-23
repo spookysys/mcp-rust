@@ -56,12 +56,24 @@ pub enum Stream {
 impl Stream {
     /// Open a plain TCP connection. Used for SMTP submission, which upgrades afterwards.
     pub fn connect(host: &str, port: u16) -> Result<Stream, String> {
-        Ok(Stream::Plain(dial(host, port)?))
+        Stream::connect_for(host, port, TIMEOUT)
+    }
+
+    /// [`Stream::connect`], with the read and write deadline the caller names. [`TIMEOUT`] fits a
+    /// protocol round trip; a model that thinks about an hour of audio needs longer, and only the
+    /// caller knows how long.
+    pub fn connect_for(host: &str, port: u16, timeout: Duration) -> Result<Stream, String> {
+        Ok(Stream::Plain(dial(host, port, timeout)?))
     }
 
     /// Open a connection that is TLS from the first byte: IMAPS, SMTPS, and HTTPS.
     pub fn connect_tls(host: &str, port: u16) -> Result<Stream, String> {
-        Stream::Plain(dial(host, port)?).upgrade(host)
+        Stream::connect_tls_for(host, port, TIMEOUT)
+    }
+
+    /// [`Stream::connect_tls`], with the read and write deadline the caller names.
+    pub fn connect_tls_for(host: &str, port: u16, timeout: Duration) -> Result<Stream, String> {
+        Stream::Plain(dial(host, port, timeout)?).upgrade(host)
     }
 
     /// Turn a plain connection into a TLS one, which is what STARTTLS does.
@@ -125,8 +137,8 @@ impl Write for Stream {
     }
 }
 
-/// Resolve `host`, connect, and put a deadline on every later read and write.
-fn dial(host: &str, port: u16) -> Result<TcpStream, String> {
+/// Resolve `host`, connect, and put `timeout` on every later read and write.
+fn dial(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, String> {
     let mut last = format!("{host}:{port} resolved to no address");
     let addresses = (host, port)
         .to_socket_addrs()
@@ -139,9 +151,9 @@ fn dial(host: &str, port: u16) -> Result<TcpStream, String> {
         }
         match TcpStream::connect_timeout(&address, left) {
             Ok(sock) => {
-                sock.set_read_timeout(Some(TIMEOUT))
+                sock.set_read_timeout(Some(timeout))
                     .map_err(|e| e.to_string())?;
-                sock.set_write_timeout(Some(TIMEOUT))
+                sock.set_write_timeout(Some(timeout))
                     .map_err(|e| e.to_string())?;
                 // Nagle's algorithm holds a small write back waiting for a larger one. Every protocol
                 // here is a command and then a wait for the answer, so that delay is pure latency.

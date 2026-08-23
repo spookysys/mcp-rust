@@ -415,7 +415,7 @@ impl Dav {
                     self.base.origin()
                 )
             })?;
-        client.request(method, url, &all, body)
+        Ok(client.request(method, url, &all, body)?)
     }
 }
 
