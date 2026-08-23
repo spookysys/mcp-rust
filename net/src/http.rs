@@ -174,6 +174,18 @@ impl Client {
         }
     }
 
+    /// The same credentials, for the server `url` names. For a server the configured one pointed at:
+    /// a redirect, or a calendar home kept on another host.
+    pub fn at(&self, url: &Url) -> Client {
+        Client {
+            host: url.host.clone(),
+            port: url.port,
+            tls: url.scheme == "https",
+            auth: self.auth.clone(),
+            open: None,
+        }
+    }
+
     /// True when `url` is the server this client was built for. A caller checks it before sending, so a
     /// URL that arrived in a tool argument cannot redirect the password to a host of its author's
     /// choosing.

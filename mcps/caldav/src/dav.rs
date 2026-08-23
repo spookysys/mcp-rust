@@ -16,9 +16,12 @@
 //!
 //! A calendar URL arrives in a tool argument, so it is shaped by whatever the model has read - an
 //! event description, a mail body. It could name any host. It never reaches the network unchecked:
-//! [`net::http::Client`] refuses to send to a host it was not built for, so the account's password
-//! cannot be steered to a server of an author's choosing. The same goes for a UID, which becomes a path
-//! segment; see [`safe_uid`].
+//! a request goes only to a server this account has a [`net::http::Client`] for, so the password
+//! cannot be steered to a server of an author's choosing. There is one client for the configured
+//! server, and one more for each server that server itself named during discovery, over https, in a
+//! redirect or as the calendar home. iCloud keeps the calendars on a different host from the
+//! principal, and the server's own word, given over TLS, is what every CalDAV client trusts there. The
+//! same goes for a UID, which becomes a path segment; see [`safe_uid`].
 
 use net::Stamp;
 use net::http::{Client, Response, Url};
@@ -59,7 +62,9 @@ pub enum Only {
 
 /// A connection to one CalDAV account.
 pub struct Dav {
-    client: Client,
+    /// One client per server this account reaches: the configured one first, then any the server
+    /// named during discovery. See [`Dav::admit`].
+    clients: Vec<Client>,
     base: Url,
     /// The calendar home, once discovery has found it.
     home: Option<Url>,
@@ -82,10 +87,31 @@ impl Dav {
     /// A connection to the account `base` names.
     pub fn new(base: Url, user: &str, password: &str) -> Dav {
         Dav {
-            client: Client::new(&base, user, password),
+            clients: vec![Client::new(&base, user, password)],
             base,
             home: None,
         }
+    }
+
+    /// Let a request reach the server `url` names, because the configured server named it.
+    ///
+    /// The configured server already has a client. Another is admitted only over https on both sides:
+    /// the word that named it then came over TLS, and the password will go over TLS. A server that
+    /// names a plain-http host for its calendars is refused, and the message says why.
+    fn admit(&mut self, url: &Url) -> Result<(), String> {
+        if self.clients.iter().any(|client| client.serves(url)) {
+            return Ok(());
+        }
+        if self.base.scheme != "https" || url.scheme != "https" {
+            return Err(format!(
+                "{} named {} as the place to go next, and a password follows the server's word only \
+                 over https",
+                self.base.origin(),
+                url.origin()
+            ));
+        }
+        self.clients.push(self.clients[0].at(url));
+        Ok(())
     }
 
     /// Where this account's calendars live, discovering it the first time it is asked for.
@@ -109,7 +135,8 @@ impl Dav {
             )
         })?;
 
-        let home = self.base.join(&href)?;
+        let home = principal.join(&href)?;
+        self.admit(&home)?;
         self.home = Some(home.clone());
         Ok(home)
     }
@@ -120,17 +147,20 @@ impl Dav {
         const ASK: &str = "<d:propfind xmlns:d=\"DAV:\"><d:prop><d:current-user-principal/></d:prop></d:propfind>";
 
         // The base URL first: on a server set up for it, that is one round trip and the search below
-        // never runs.
+        // never runs. A redirect is put in front of the remaining guesses, because the server has just
+        // said where to look.
         let mut refused = false;
-        let mut tried = Vec::new();
-        for candidate in std::iter::once(self.base.path.clone())
-            .chain(ROOTS.iter().map(|root| (*root).to_owned()))
-        {
-            let url = self.base.join(&candidate)?;
-            if tried.contains(&url.path) {
+        let mut tried: Vec<Url> = Vec::new();
+        let mut queue = vec![self.base.clone()];
+        for root in ROOTS {
+            queue.push(self.base.join(root)?);
+        }
+        while !queue.is_empty() {
+            let url = queue.remove(0);
+            if tried.contains(&url) {
                 continue;
             }
-            tried.push(url.path.clone());
+            tried.push(url.clone());
 
             match self.request("PROPFIND", &url, &[("Depth", "0")], Some(ASK)) {
                 Ok(response) if response.status == 401 || response.status == 403 => refused = true,
@@ -138,7 +168,18 @@ impl Dav {
                     if let Ok(parsed) = xml::parse(&response.body)
                         && let Some(href) = href_in(&parsed, "current-user-principal")
                     {
-                        return self.base.join(&href);
+                        let principal = url.join(&href)?;
+                        self.admit(&principal)?;
+                        return Ok(principal);
+                    }
+                }
+                Ok(response) if matches!(response.status, 301 | 302 | 307 | 308) => {
+                    // A redirect this account may not follow is one more path that answered nothing.
+                    if let Some(location) = response.header("location")
+                        && let Ok(next) = url.join(location)
+                        && self.admit(&next).is_ok()
+                    {
+                        queue.insert(0, next);
                     }
                 }
                 // A path that is not there, or a server that answers something else, is not a failure:
@@ -159,7 +200,11 @@ impl Dav {
             "{} answered, but none of {} names a CalDAV principal. Check the server URL: it should be \
              the address of the CalDAV service, not of the web interface.",
             self.base.origin(),
-            tried.join(", ")
+            tried
+                .iter()
+                .map(|url| url.path.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         ))
     }
 
@@ -211,7 +256,7 @@ impl Dav {
                 continue;
             }
 
-            let url = self.base.join(href)?;
+            let url = home.join(href)?;
             calendars.push(Calendar {
                 name: prop
                     .text_of("displayname")
@@ -359,7 +404,18 @@ impl Dav {
         {
             all.push(("Content-Type", "application/xml; charset=utf-8"));
         }
-        self.client.request(method, url, &all, body)
+        let client = self
+            .clients
+            .iter_mut()
+            .find(|client| client.serves(url))
+            .ok_or_else(|| {
+                format!(
+                    "refusing to send credentials to {}: this account is on {}",
+                    url.origin(),
+                    self.base.origin()
+                )
+            })?;
+        client.request(method, url, &all, body)
     }
 }
 
