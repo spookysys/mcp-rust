@@ -157,12 +157,15 @@ fn summary_json(summary: &Summary, folder: Option<&str>) -> Value {
 
 /// Newest first, which is the order a person means by "the latest".
 fn newest_first(summaries: &mut [Summary]) {
-    summaries.sort_by(|a, b| {
-        b.date
-            .map(|stamp| stamp.unix())
-            .cmp(&a.date.map(|stamp| stamp.unix()))
-            .then(b.uid.cmp(&a.uid))
-    });
+    summaries.sort_by(newer);
+}
+
+/// Orders `a` before `b` when `a` is newer: by date, then by UID, which a server hands out in order.
+fn newer(a: &Summary, b: &Summary) -> std::cmp::Ordering {
+    b.date
+        .map(|stamp| stamp.unix())
+        .cmp(&a.date.map(|stamp| stamp.unix()))
+        .then(b.uid.cmp(&a.uid))
 }
 
 /// Render a message body in the format the caller asked for.
@@ -357,7 +360,7 @@ pub fn search(ctx: &Ctx) -> Result<Out, String> {
     let one_folder = folder(ctx);
 
     let account = account(ctx)?;
-    let (found, searched, refused) = accounts::with_account(&account, |session| {
+    let (mut found, matched, searched, refused) = accounts::with_account(&account, |session| {
         let folders: Vec<String> = if everywhere {
             worth_searching(&mail::folders(session)?, ctx)
         } else {
@@ -365,6 +368,7 @@ pub fn search(ctx: &Ctx) -> Result<Out, String> {
         };
 
         let mut found: Vec<(String, Summary)> = Vec::new();
+        let mut matched = 0usize;
         let mut searched = Vec::new();
         let mut refused = Vec::new();
         for name in folders {
@@ -378,6 +382,7 @@ pub fn search(ctx: &Ctx) -> Result<Out, String> {
                 }
             };
             searched.push(name.clone());
+            matched += uids.len();
             // The newest are at the end of what the server returns, so the tail is what to fetch when
             // there are more matches than the caller wants.
             let wanted: Vec<u32> = uids.iter().rev().take(limit).copied().collect();
@@ -385,21 +390,19 @@ pub fn search(ctx: &Ctx) -> Result<Out, String> {
                 found.push((name.clone(), summary));
             }
         }
-        Ok((found, searched, refused))
+        Ok((found, matched, searched, refused))
     })?;
 
-    let mut summaries: Vec<Summary> = found.iter().map(|(_, summary)| summary.clone()).collect();
-    newest_first(&mut summaries);
-    let where_from: std::collections::HashMap<u32, String> = found
-        .into_iter()
-        .map(|(folder, summary)| (summary.uid, folder))
-        .collect();
-
+    // A summary keeps the folder it came from. A UID names a message only within its folder, so two
+    // folders can each hold UID 7, and a map from UID to folder would label one of them wrongly.
+    found.sort_by(|(_, a), (_, b)| newer(a, b));
     let mut out = json!({
-        "messages": summaries.iter().take(limit).map(|summary| {
-            summary_json(summary, everywhere.then(|| where_from.get(&summary.uid)).flatten().map(String::as_str))
+        "messages": found.iter().take(limit).map(|(folder, summary)| {
+            summary_json(summary, everywhere.then_some(folder.as_str()))
         }).collect::<Vec<_>>(),
-        "found": summaries.len(),
+        // How many the server matched, which is more than were fetched when a folder has more than
+        // `limit` of them.
+        "found": matched,
     });
     if everywhere {
         out["searched"] = json!(searched);
@@ -658,19 +661,7 @@ pub fn delete(ctx: &Ctx) -> Result<Out, String> {
 
     let account = account(ctx)?;
     let what = accounts::with_account(&account, |session| {
-        let trash = mail::by_role(
-            &mail::folders(session)?,
-            "\\Trash",
-            &[
-                "Trash",
-                "Deleted",
-                "Papierkorb",
-                "Gelöschte Objekte",
-                "Kurv",
-                "Bin",
-            ],
-        )
-        .map(|folder| folder.name.clone());
+        let trash = mail::trash(session)?;
         mail::delete(session, &folder, &uids, trash.as_deref())
     })?;
 
@@ -792,14 +783,18 @@ pub fn reply(ctx: &Ctx) -> Result<Out, String> {
         format!("Re: {subject}")
     };
 
-    // Reply-To is what the sender asked replies to go to, and it wins over From.
-    let sender = headers
-        .text("reply-to")
-        .filter(|text| !text.trim().is_empty())
-        .or_else(|| headers.text("from"))
-        .unwrap_or_default();
-
-    let mut to = vec![sender];
+    // Reply-To is what the sender asked replies to go to, and it wins over From. A `to` given in
+    // the call wins over both: it is the recipient the person approved.
+    let mut to = strings(ctx, "to");
+    if to.is_empty() {
+        to.push(
+            headers
+                .text("reply-to")
+                .filter(|text| !text.trim().is_empty())
+                .or_else(|| headers.text("from"))
+                .unwrap_or_default(),
+        );
+    }
     if to_all {
         // Everybody on the original, minus ourselves: otherwise every reply-all puts a copy of our own
         // message back in our inbox.
@@ -868,6 +863,20 @@ pub fn forward(ctx: &Ctx) -> Result<Out, String> {
 
     let mut draft = Draft {
         subject,
+        // What was attached to the original goes along. A forwarded invoice without its PDF is not the
+        // message the person asked to pass on.
+        attachments: original
+            .attachments()
+            .into_iter()
+            .map(|part| smtp::Attachment {
+                filename: part
+                    .filename
+                    .clone()
+                    .unwrap_or_else(|| "attachment".to_owned()),
+                mime: part.mime.clone(),
+                bytes: part.body.clone(),
+            })
+            .collect(),
         ..draft_from(ctx, &account)
     };
     draft.text = Some(format!("{}{quoted}", draft.text.unwrap_or_default()));
@@ -877,7 +886,10 @@ pub fn forward(ctx: &Ctx) -> Result<Out, String> {
     if draft.to.is_empty() {
         return Err("the message names nobody to forward it to".to_owned());
     }
-    Ok(deliver(&account, &draft)?.into())
+    let attached = draft.attachments.len();
+    let mut out = deliver(&account, &draft)?;
+    out["attachments"] = json!(attached);
+    Ok(out.into())
 }
 
 /// Write a message and keep it, without sending it.
@@ -946,7 +958,11 @@ pub fn find_thread(ctx: &Ctx) -> Result<Out, String> {
         uids.sort_unstable();
         uids.dedup();
         uids.retain(|found| !(*found == uid && searching == folder));
-        uids.truncate(limit);
+        // The newest UIDs are the highest, and a reply that arrived after the rest was filed is the
+        // one this tool exists to find, so the tail is what is kept.
+        if uids.len() > limit {
+            uids.drain(..uids.len() - limit);
+        }
 
         Ok((mail::summaries(session, &searching, &uids)?, id))
     })?;
@@ -1078,6 +1094,10 @@ pub fn judge(
     summaries
         .iter()
         .map(|summary| {
+            // The allow list wins over every other check, so an allowed sender gets no flag at all.
+            if lists.allows(&summary.from) {
+                return (summary.clone(), Vec::new());
+            }
             let mut flags: Vec<spam::Flag> = spam::check_sender(&summary.from, lists)
                 .into_iter()
                 .collect();
@@ -1146,6 +1166,34 @@ pub fn with_session<T>(
 mod tests {
     use super::*;
 
+    fn summary(uid: u32, from: &str) -> Summary {
+        Summary {
+            uid,
+            from: from.to_owned(),
+            to: Vec::new(),
+            cc: Vec::new(),
+            subject: String::new(),
+            date: None,
+            message_id: None,
+            flags: Vec::new(),
+            size: 0,
+        }
+    }
+
+    /// The allow list wins over the header checks too. A sender a person allowed may fail DMARC, or
+    /// send through a mass-mailing tool, and a sweep still leaves their mail alone.
+    #[test]
+    fn an_allowed_sender_gets_no_flag_from_its_headers_either() {
+        let mut lists = spam::Lists::default();
+        lists.allowed.insert("firma.de".to_owned());
+        let headers = mime::parse(
+            b"From: ann@firma.de\r\nAuthentication-Results: mx; dmarc=fail\r\nX-Mailer: PHPMailer\r\n\r\n",
+        )
+        .headers;
+        let judged = judge(&[summary(7, "ann@firma.de")], &[(7, headers)], &lists);
+        assert!(judged[0].1.is_empty(), "{:?}", judged[0].1);
+    }
+
     /// A filename comes from the sender, so it must not be able to name a file elsewhere.
     #[test]
     fn a_sender_supplied_filename_cannot_escape_the_directory() {
@@ -1164,15 +1212,8 @@ mod tests {
     #[test]
     fn newest_first_puts_the_newest_first_and_is_stable_without_dates() {
         let at = |iso: Option<&str>, uid: u32| Summary {
-            uid,
-            from: String::new(),
-            to: Vec::new(),
-            cc: Vec::new(),
-            subject: String::new(),
             date: iso.map(|iso| tz::parse(iso).expect("a date").instant()),
-            message_id: None,
-            flags: Vec::new(),
-            size: 0,
+            ..summary(uid, "")
         };
         let mut summaries = vec![
             at(Some("2026-01-01T00:00:00Z"), 1),

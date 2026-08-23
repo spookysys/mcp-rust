@@ -99,13 +99,26 @@ enum Term {
 }
 
 impl Criteria {
+    /// The text terms, with the blank ones left out. `FROM ""` matches every message, which is never
+    /// what a caller meant and is exactly what a delete must not do.
+    fn texts(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        [
+            ("FROM", &self.from),
+            ("TO", &self.to),
+            ("SUBJECT", &self.subject),
+            ("BODY", &self.body),
+        ]
+        .into_iter()
+        .filter_map(|(word, value)| {
+            let value = value.as_deref()?.trim();
+            (!value.is_empty()).then_some((word, value))
+        })
+    }
+
     /// Whether this searches for anything at all. A search with no terms would match the whole folder,
     /// which is a thing to refuse before deleting rather than after.
     pub fn is_empty(&self) -> bool {
-        self.from.is_none()
-            && self.to.is_none()
-            && self.subject.is_none()
-            && self.body.is_none()
+        self.texts().next().is_none()
             && self.since.is_none()
             && self.before.is_none()
             && self.seen.is_none()
@@ -117,16 +130,10 @@ impl Criteria {
 
     fn terms(&self) -> Vec<Term> {
         let mut terms = Vec::new();
-        let mut text = |word: &str, value: &Option<String>| {
-            if let Some(value) = value {
-                terms.push(Term::Word(word.to_owned()));
-                terms.push(Term::Text(value.clone()));
-            }
-        };
-        text("FROM", &self.from);
-        text("TO", &self.to);
-        text("SUBJECT", &self.subject);
-        text("BODY", &self.body);
+        for (word, value) in self.texts() {
+            terms.push(Term::Word(word.to_owned()));
+            terms.push(Term::Text(value.to_owned()));
+        }
 
         if let Some(since) = self.since {
             terms.push(Term::Word(format!("SINCE {}", since.imap())));
@@ -272,6 +279,23 @@ pub const DRAFT_NAMES: &[&str] = &[
     "Bozze",
     "Concepten",
 ];
+
+/// The names a Trash folder goes by on servers that do not advertise `\Trash`. Outlook's "Deleted
+/// Items" starts with `Deleted`.
+pub const TRASH_NAMES: &[&str] = &[
+    "Trash",
+    "Deleted",
+    "Papierkorb",
+    "Gelöschte Objekte",
+    "Kurv",
+    "Bin",
+];
+
+/// The trash folder's name, when the account has one. Every delete asks this, so the same folder is
+/// found whether one message goes or five hundred.
+pub fn trash(session: &mut Session) -> Result<Option<String>, String> {
+    Ok(by_role(&folders(session)?, "\\Trash", TRASH_NAMES).map(|folder| folder.name.clone()))
+}
 
 /// What `STATUS` says about a folder, without opening it.
 pub fn status(session: &mut Session, folder: &str) -> Result<Status, String> {
@@ -793,6 +817,14 @@ From: =?utf-8?q?Gr=C3=BC=C3=9Fe?= <a@b.c>\r\nSubject: Rechnung\r\nMessage-ID: <x
             ..Criteria::default()
         };
         assert!(!something.is_empty());
+
+        // A blank term is no term. `FROM ""` would match the whole folder, past the guard.
+        let blank = Criteria {
+            from: Some("  ".to_owned()),
+            ..Criteria::default()
+        };
+        assert!(blank.is_empty());
+        assert!(matches!(blank.terms().as_slice(), [Term::Word(word)] if word == "ALL"));
     }
 
     /// Several keywords are an OR, which IMAP writes in prefix form. Getting the count of `OR`s wrong

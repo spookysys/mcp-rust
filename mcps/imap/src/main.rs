@@ -367,8 +367,9 @@ const MAIL_TOOLS: &[Tool] = &[
     Tool::new(
         "reply",
         ask_twice!(
-            "Reply to a message. The recipient, the subject, and the threading headers are taken \
-             from the original, so a mail client shows your answer under it."
+            "Reply to a message. The subject and the threading headers are taken from the original, \
+             so a mail client shows your answer under it, and so is the recipient unless `to` is \
+             given."
         ),
         || {
             let mut schema = json!({ "type": "object", "required": ["uid"] });
@@ -385,7 +386,9 @@ const MAIL_TOOLS: &[Tool] = &[
     .doing(Hints::WRITES.networked()),
     Tool::new(
         "forward",
-        ask_twice!("Pass a message on to somebody else, quoted below whatever you add."),
+        ask_twice!(
+            "Pass a message on to somebody else, quoted below whatever you add, with its attachments."
+        ),
         || {
             let mut schema = json!({ "type": "object", "required": ["uid", "to"] });
             schema["properties"] = compose_args();

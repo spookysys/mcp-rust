@@ -150,19 +150,22 @@ pub fn domain_of(address: &str) -> Option<String> {
     (!domain.is_empty() && domain.contains('.')).then(|| domain.to_owned())
 }
 
-/// Judge one sender's address.
-///
-/// The allow list is checked first and wins over everything, which is what makes it useful: a domain
-/// on it can be as odd-looking as it likes.
+impl Lists {
+    /// Whether the allow list covers this sender. It wins over every other check, which is what makes
+    /// it useful: a domain on it can be as odd-looking as it likes and fail whatever header check it
+    /// fails, and no sweep touches its mail.
+    pub fn allows(&self, address: &str) -> bool {
+        domain_of(address)
+            .is_some_and(|domain| self.allowed.iter().any(|allowed| related(&domain, allowed)))
+    }
+}
+
+/// Judge one sender's address. An allowed sender is never flagged.
 pub fn check_sender(address: &str, lists: &Lists) -> Option<Flag> {
-    let domain = domain_of(address)?;
-    if lists
-        .allowed
-        .iter()
-        .any(|allowed| related(&domain, allowed))
-    {
+    if lists.allows(address) {
         return None;
     }
+    let domain = domain_of(address)?;
     if lists.spam.contains(&domain) {
         return Some(Flag {
             source: "sender".to_owned(),

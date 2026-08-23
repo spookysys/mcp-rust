@@ -333,19 +333,7 @@ fn sweep(
     }
 
     let what = tools::with_session(account, |session| {
-        let trash = mail::by_role(
-            &mail::folders(session)?,
-            "\\Trash",
-            &[
-                "Trash",
-                "Deleted",
-                "Papierkorb",
-                "Gelöschte Objekte",
-                "Kurv",
-                "Bin",
-            ],
-        )
-        .map(|folder| folder.name.clone());
+        let trash = mail::trash(session)?;
         mail::delete(session, folder, &uids, trash.as_deref())
     })?;
 

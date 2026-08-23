@@ -242,7 +242,10 @@ impl Session {
     /// before each one, and this waits for that. A server advertising `LITERAL+` takes them all in one
     /// go, which turns a search with three terms from four round trips into one.
     pub fn pieces(&mut self, pieces: &[Piece]) -> Result<Vec<Line>, String> {
-        let unprompted = self.can("LITERAL+") || self.can("LITERAL-");
+        let plus = self.can("LITERAL+");
+        // `LITERAL-` is the same thing with a ceiling: RFC 7888 lets a server that advertises it
+        // refuse an unprompted literal over 4096 bytes, and Gmail advertises it.
+        let minus = self.can("LITERAL-");
         let tag = self.next_tag();
         let mut line: Vec<u8> = format!("{tag} ").into_bytes();
 
@@ -250,6 +253,7 @@ impl Session {
             match piece {
                 Piece::Raw(text) => line.extend_from_slice(text.as_bytes()),
                 Piece::Literal(bytes) => {
+                    let unprompted = plus || (minus && bytes.len() <= 4096);
                     let marker = if unprompted { "+}" } else { "}" };
                     line.extend_from_slice(format!("{{{}{marker}\r\n", bytes.len()).as_bytes());
                     if unprompted {
@@ -515,8 +519,15 @@ fn read_items(bytes: &[u8], at: &mut usize, nested: bool) -> Vec<Item> {
                     .ok()
                     .and_then(|text| text.trim_end_matches('+').parse().ok())
                     .unwrap_or(0);
+                // Exactly one CRLF follows the brace, and the literal's own bytes begin after it. A
+                // literal may itself begin with a blank line, such as a header block with none of the
+                // fields asked for, and skipping every CR and LF here would eat that and shift every
+                // byte that follows.
                 let mut from = close + 1;
-                while from < bytes.len() && (bytes[from] == b'\r' || bytes[from] == b'\n') {
+                if bytes.get(from) == Some(&b'\r') {
+                    from += 1;
+                }
+                if bytes.get(from) == Some(&b'\n') {
                     from += 1;
                 }
                 let to = (from + size).min(bytes.len());
@@ -685,6 +696,18 @@ mod tests {
         assert_eq!(fields[1].number(), Some(345));
         assert_eq!(fields[3].list().len(), 2, "two flags");
         assert_eq!(fields[5].text(), "21-Aug-2026 14:30:00 +0200");
+    }
+
+    /// A literal's own bytes begin right after the one CRLF that follows the brace. A header block
+    /// with none of the fields asked for is the literal `\r\n` itself, and eating it would shift every
+    /// byte after it.
+    #[test]
+    fn a_literal_that_begins_with_a_blank_line_keeps_it() {
+        let items = parse_items(b"(BODY[HEADER.FIELDS (X-NONE)] {2}\r\n\r\n UID 7)");
+        let fields = items[0].list();
+        assert_eq!(fields[1], Item::Text(b"\r\n".to_vec()));
+        assert_eq!(fields[2], Item::Atom("UID".to_owned()));
+        assert_eq!(fields[3].number(), Some(7));
     }
 
     /// `BODY[HEADER.FIELDS (FROM TO)]` is one atom, brackets and all. Splitting it at the space inside
