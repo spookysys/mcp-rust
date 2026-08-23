@@ -194,16 +194,6 @@ pub fn open_batches_of(provider: &str) -> Result<i64, String> {
     })
 }
 
-/// The providers with open batches, each with its count, for `collect`.
-pub fn open_by_provider() -> Result<Vec<(String, i64)>, String> {
-    with(|conn| {
-        let mut ask = conn
-            .prepare("SELECT provider, COUNT(*) FROM batch WHERE closed IS NULL GROUP BY provider")?;
-        let rows = ask.query_map((), |row| Ok((row.get(0)?, row.get(1)?)))?;
-        rows.collect()
-    })
-}
-
 /// The parts directory is complete: write the row that says so. An earlier row for the same item
 /// starts over, its failure and record columns cleared, but its `created` kept.
 pub fn insert_prepared(
@@ -301,5 +291,291 @@ pub fn last_done() -> Result<Option<Row>, String> {
             rusqlite::Error::QueryReturnedNoRows => Ok(None),
             e => Err(e),
         })
+    })
+}
+
+// ---- the batch table, and the writes the flow makes ------------------------------------------------
+
+/// One batch row: a submission at a provider, open until `closed`. The model and dialect columns
+/// are mapped although nothing reads them back yet: the row is the record a person may need.
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub struct BatchRow {
+    pub id: String,
+    pub provider: String,
+    pub model: String,
+    pub dialect: String,
+    pub submitted: String,
+    pub polled: String,
+    pub closed: Option<String>,
+    pub problem: Option<String>,
+}
+
+fn read_batch(row: &rusqlite::Row) -> rusqlite::Result<BatchRow> {
+    Ok(BatchRow {
+        id: row.get("id")?,
+        provider: row.get("provider")?,
+        model: row.get("model")?,
+        dialect: row.get("dialect")?,
+        submitted: row.get("submitted")?,
+        polled: row.get("polled")?,
+        closed: row.get("closed")?,
+        problem: row.get("problem")?,
+    })
+}
+
+/// Every open batch, over every provider.
+pub fn open_batch_rows() -> Result<Vec<BatchRow>, String> {
+    with(|conn| {
+        let mut ask = conn.prepare("SELECT * FROM batch WHERE closed IS NULL")?;
+        let rows = ask.query_map((), read_batch)?;
+        rows.collect()
+    })
+}
+
+/// The open batches of one provider, by its stored spelling.
+pub fn open_of(provider: &str) -> Result<Vec<BatchRow>, String> {
+    with(|conn| {
+        let mut ask =
+            conn.prepare("SELECT * FROM batch WHERE closed IS NULL AND provider = ?1")?;
+        let rows = ask.query_map((provider,), read_batch)?;
+        rows.collect()
+    })
+}
+
+/// One batch by its id.
+pub fn batch_row(id: &str) -> Result<Option<BatchRow>, String> {
+    with(|conn| {
+        conn.query_row("SELECT * FROM batch WHERE id = ?1", (id,), read_batch)
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                e => Err(e),
+            })
+    })
+}
+
+/// A poll asked and the provider answered: the batch is still running.
+pub fn polled_fine(id: &str) -> Result<(), String> {
+    with(|conn| {
+        conn.execute(
+            "UPDATE batch SET polled = ?2, problem = NULL WHERE id = ?1",
+            (id, now()),
+        )?;
+        Ok(())
+    })
+}
+
+/// A poll failed, or found a word it does not know: the batch stays open and carries the problem,
+/// so a person sees a bad key on the card, and the next working poll clears it.
+pub fn poll_problem(id: &str, problem: &str) -> Result<(), String> {
+    with(|conn| {
+        conn.execute(
+            "UPDATE batch SET polled = ?2, problem = ?3 WHERE id = ?1",
+            (id, now(), problem),
+        )?;
+        Ok(())
+    })
+}
+
+/// The whole poll of one provider failed before any batch was asked about.
+pub fn poll_problem_all(provider: &str, problem: &str) -> Result<(), String> {
+    with(|conn| {
+        conn.execute(
+            "UPDATE batch SET polled = ?2, problem = ?3 WHERE provider = ?1 AND closed IS NULL",
+            (provider, now(), problem),
+        )?;
+        Ok(())
+    })
+}
+
+/// Mark a row as meant for `call`'s submission. The row keeps its state; the submit step re-reads
+/// the reservation under the claim, which is what stops an item being paid for twice.
+pub fn reserve(kind: &str, sha256: &str, call: &str) -> Result<(), String> {
+    with(|conn| {
+        conn.execute(
+            "UPDATE item SET reserved = ?3, updated = ?4 WHERE kind = ?1 AND sha256 = ?2",
+            (kind, sha256, call, now()),
+        )?;
+        Ok(())
+    })
+}
+
+/// Take a reservation away: a `caption` call means to ask now, and the batch call that reserved
+/// the row will find it gone at submit time and skip it.
+pub fn take_reservation(kind: &str, sha256: &str) -> Result<(), String> {
+    with(|conn| {
+        conn.execute(
+            "UPDATE item SET reserved = NULL, updated = ?3 WHERE kind = ?1 AND sha256 = ?2",
+            (kind, sha256, now()),
+        )?;
+        Ok(())
+    })
+}
+
+/// The request is about to go out: record who is asked and with what, so `inspect` can answer
+/// even for an attempt that fails. Clears the previous attempt's answer columns.
+pub fn asked(
+    kind: &str,
+    sha256: &str,
+    provider: &str,
+    dialect: &str,
+    model: &str,
+    prompt: &str,
+    request: &str,
+) -> Result<(), String> {
+    with(|conn| {
+        conn.execute(
+            "UPDATE item SET provider = ?3, dialect = ?4, model = ?5, prompt = ?6, request = ?7,
+                             asked = ?8, answered = NULL, response = NULL, model_version = NULL,
+                             updated = ?8
+             WHERE kind = ?1 AND sha256 = ?2",
+            (kind, sha256, provider, dialect, model, prompt, request, now()),
+        )?;
+        Ok(())
+    })
+}
+
+/// The caption landed: the one write that ends an item well. The parts directory is deleted by
+/// the caller after this commits.
+pub fn done_item(
+    kind: &str,
+    sha256: &str,
+    caption: &str,
+    model_version: Option<&str>,
+    response: &str,
+) -> Result<(), String> {
+    with(|conn| {
+        conn.execute(
+            "UPDATE item SET state = 'done', caption = ?3, model_version = ?4, response = ?5,
+                             answered = ?6, expires = NULL, reserved = NULL,
+                             step = NULL, class = NULL, error = NULL, updated = ?6
+             WHERE kind = ?1 AND sha256 = ?2",
+            (kind, sha256, caption, model_version, response, now()),
+        )?;
+        Ok(())
+    })
+}
+
+/// The interactive ask failed: record it, with the moment the failure came back.
+pub fn ask_failed(kind: &str, sha256: &str, class: &str, error: &str) -> Result<(), String> {
+    with(|conn| {
+        conn.execute(
+            "UPDATE item SET state = 'failed', step = 'ask', class = ?3, error = ?4,
+                             answered = ?5, updated = ?5
+             WHERE kind = ?1 AND sha256 = ?2",
+            (kind, sha256, class, error, now()),
+        )?;
+        Ok(())
+    })
+}
+
+/// One provider batch went out: the batch row and its items, in one transaction, right after the
+/// provider's reply. `polled` starts at the submit time, so the 60 s rule holds from the start.
+pub fn submitted(
+    id: &str,
+    provider: &str,
+    model: &str,
+    dialect: &str,
+    items: &[(String, String, String, String)],
+) -> Result<(), String> {
+    let full = format!("{provider}/{model}");
+    with(|conn| {
+        let moment = now();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO batch (id, provider, model, dialect, submitted, polled)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+            (id, provider, model, dialect, &moment),
+        )?;
+        for (kind, sha256, prompt, request) in items {
+            tx.execute(
+                "UPDATE item SET state = 'batched', batch = ?3, reserved = NULL,
+                                 provider = ?4, dialect = ?5, model = ?6,
+                                 prompt = ?7, request = ?8, asked = ?9,
+                                 answered = NULL, response = NULL, model_version = NULL,
+                                 step = NULL, class = NULL, error = NULL, updated = ?9
+                 WHERE kind = ?1 AND sha256 = ?2",
+                (kind, sha256, id, provider, dialect, &full, prompt, request, &moment),
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+/// Close a batch and fail what was still waiting on it: the provider no longer knows it, or
+/// refused it as a whole.
+pub fn close_batch_failing_items(
+    id: &str,
+    step: &str,
+    class: &str,
+    error: &str,
+) -> Result<(), String> {
+    with(|conn| {
+        let moment = now();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE item SET state = 'failed', step = ?2, class = ?3, error = ?4,
+                             answered = ?5, updated = ?5
+             WHERE batch = ?1 AND state = 'batched'",
+            (id, step, class, error, &moment),
+        )?;
+        tx.execute(
+            "UPDATE batch SET closed = ?2, polled = ?2, problem = NULL WHERE id = ?1",
+            (id, &moment),
+        )?;
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+/// Collect one ended batch: every answered item becomes done, every reported error failed at
+/// collect, everything the provider did not mention failed transient, and the batch closes - one
+/// transaction. A row already `done` is left as it is: a `caption` call answered it meanwhile.
+/// Returns the items whose parts the caller deletes after this commit.
+#[allow(clippy::type_complexity)]
+pub fn collect(
+    id: &str,
+    done: &[(String, String, String, Option<String>, String)],
+    failed: &[(String, String, &'static str, String)],
+) -> Result<Vec<(String, String)>, String> {
+    with(|conn| {
+        let moment = now();
+        let mut finished = Vec::new();
+        let tx = conn.transaction()?;
+        for (kind, sha256, caption, model_version, response) in done {
+            let landed = tx.execute(
+                "UPDATE item SET state = 'done', caption = ?3, model_version = ?4,
+                                 response = ?5, answered = ?6, expires = NULL, reserved = NULL,
+                                 step = NULL, class = NULL, error = NULL, updated = ?6
+                 WHERE kind = ?1 AND sha256 = ?2 AND batch = ?7 AND state = 'batched'",
+                (kind, sha256, caption, model_version, response, &moment, id),
+            )?;
+            if landed > 0 {
+                finished.push((kind.clone(), sha256.clone()));
+            }
+        }
+        for (kind, sha256, class, error) in failed {
+            tx.execute(
+                "UPDATE item SET state = 'failed', step = 'collect', class = ?3, error = ?4,
+                                 answered = ?5, updated = ?5
+                 WHERE kind = ?1 AND sha256 = ?2 AND batch = ?6 AND state = 'batched'",
+                (kind, sha256, class, error, &moment, id),
+            )?;
+        }
+        tx.execute(
+            "UPDATE item SET state = 'failed', step = 'collect', class = 'transient',
+                             error = 'the provider did not answer this item',
+                             answered = ?2, updated = ?2
+             WHERE batch = ?1 AND state = 'batched'",
+            (id, &moment),
+        )?;
+        tx.execute(
+            "UPDATE batch SET closed = ?2, polled = ?2, problem = NULL WHERE id = ?1",
+            (id, &moment),
+        )?;
+        tx.commit()?;
+        Ok(finished)
     })
 }

@@ -17,6 +17,9 @@
 
 mod admin;
 mod db;
+mod dialect;
+mod gemini;
+mod openai;
 mod prepare;
 mod settings;
 mod work;
@@ -434,6 +437,7 @@ impl Mcp for Mediacaption {
     /// The settings, the item counts, and whether ffmpeg is here. Nothing on this card touches
     /// the network, so the page loads whether the providers are up or not.
     fn status() -> Value {
+        work::piggyback();
         let mut out = settings::describe();
         let mut trouble = Vec::new();
         match db::counts() {
@@ -465,5 +469,10 @@ fn ffmpeg_found() -> bool {
 }
 
 fn main() -> ! {
+    // The start-up walk closes the loops a crash left open, before the first connection is
+    // accepted. `--doors` only reports and binds nothing, so it walks nothing either.
+    if !std::env::args().any(|arg| arg == "--doors") {
+        work::startup_walk();
+    }
     mcp::run::<Mediacaption>()
 }

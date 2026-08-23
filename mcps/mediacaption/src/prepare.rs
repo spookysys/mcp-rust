@@ -362,8 +362,7 @@ pub struct Part {
     /// The file name inside the parts directory: `image.jpg`, `frame-3.jpg`, `audio.mp3`, ...
     pub name: String,
     pub bytes: u64,
-    /// What the wire calls this part. The dialects, next step of the build, are its reader.
-    #[allow(dead_code)]
+    /// What the wire calls this part.
     pub mime: &'static str,
     /// What the model is told this part is, such as `Frame 1 of 5 at 0:12`. `None` for a lone
     /// part that needs no introduction.
@@ -377,9 +376,13 @@ pub struct Part {
 }
 
 impl Part {
-    /// The entry `inspect` shows for this part.
+    /// The entry the row records and `inspect` shows for this part. The mime and the label are
+    /// in it because a later request is rebuilt from this record alone.
     pub fn describe(&self) -> serde_json::Value {
-        let mut out = mcp::json!({ "name": self.name, "bytes": self.bytes });
+        let mut out = mcp::json!({ "name": self.name, "bytes": self.bytes, "mime": self.mime });
+        if let Some(label) = &self.label {
+            out["label"] = mcp::json!(label);
+        }
         for (key, value) in [("width", self.width), ("height", self.height)] {
             if let Some(value) = value {
                 out[key] = mcp::json!(value);

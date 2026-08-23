@@ -9,6 +9,7 @@ use crate::{db, prepare, settings, work};
 
 /// Change some of one kind's settings or its prompt.
 pub fn update_kind(ctx: &Ctx) -> Result<Out, String> {
+    work::piggyback();
     let kind = prepare::find(ctx.str("kind")?)?;
     let touched = settings::update_kind(kind, ctx.args)?;
     mcp::changed(mcp::STATUS);
@@ -78,7 +79,7 @@ pub fn update_provider(ctx: &Ctx) -> Result<Out, String> {
 }
 
 /// One short text request to the provider, to prove the URL, the key, and the model name work
-/// together. The request itself arrives with the dialect step of the build.
+/// together, within 20 s. The answer or the failure class comes back as the reply.
 pub fn test_provider(ctx: &Ctx) -> Result<Out, String> {
     let all = settings::all()?;
     let name = ctx.str("provider")?;
@@ -92,7 +93,10 @@ pub fn test_provider(ctx: &Ctx) -> Result<Out, String> {
             provider.models.join(", ")
         ));
     }
-    Err("this build cannot reach a provider yet; the dialects arrive in a later step".to_owned())
+    match work::probe(provider, model) {
+        Ok(said) => Ok(format!("{}/{model} answered: {said}", provider.provider).into()),
+        Err(f) => Err(format!("{}: {}", f.class, f.message)),
+    }
 }
 
 /// Remove a provider, unless it still has open batches nobody collected.
@@ -141,17 +145,17 @@ pub fn set_journal(ctx: &Ctx) -> Result<Out, String> {
     Ok(format!("the journal now says `{level}`").into())
 }
 
-/// Start a poll of every open batch, behind this answer, and say how many there are. The polling
-/// itself arrives with the dialect step of the build.
+/// Start a poll of every open batch now, behind this answer, and say how many there are. What
+/// the polls find lands on the status card, which the page watches.
 pub fn collect(_: &Ctx) -> Result<Out, String> {
-    let open = db::open_by_provider()?;
-    let batches: i64 = open.iter().map(|(_, n)| n).sum();
-    journal::info!("collect providers={} batches={batches}", open.len());
-    Ok(json!({ "providers": open.len(), "batches": batches }).into())
+    let (providers, batches) = work::poll_everything()?;
+    journal::info!("collect providers={providers} batches={batches}");
+    Ok(json!({ "providers": providers, "batches": batches }).into())
 }
 
 /// The items a person may want to act on: the batched, the failed, and the last finished one.
 pub fn list_work(_: &Ctx) -> Result<Out, String> {
+    work::piggyback();
     let mut out = json!({});
     for state in ["batched", "failed"] {
         let items: Vec<Value> = db::in_state(state)?
@@ -187,10 +191,7 @@ pub fn forget(ctx: &Ctx) -> Result<Out, String> {
             "`{sha256}` is not a SHA-256: 64 hex digits, as `sha256sum` prints"
         ));
     }
-    if let Ok(dir) = work::parts_dir(kind.name, &sha256) {
-        let _ = std::fs::remove_dir_all(dir);
-    }
-    let was_there = db::delete_item(kind.name, &sha256)?;
+    let was_there = work::forget_item(ctx, kind, &sha256)?;
     mcp::changed(mcp::STATUS);
     journal::info!("forget kind={} sha256={sha256}", kind.name);
     Ok(if was_there {

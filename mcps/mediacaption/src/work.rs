@@ -1,28 +1,65 @@
-//! The flow of one item: naming it, hashing it, reading its row, and building its reply.
+//! The flow of one item, arrival to reply: claims, reservations, asking, submitting, polling.
 //!
-//! The bare-door tools live here. Each one reads the table through `db`, and what it says back
-//! follows the reply rules of the README: every item carries `kind`, `sha256`, the echoed `path`,
-//! `state`, and `needs_original`, and the state adds its own fields. The claims, the reservations,
-//! and the model calls arrive with the later steps of the build; what is here already holds the
-//! rules that need no network: a hit answers from the table, a read is never gated on anything,
-//! and parts past their 72 hours are deleted by whoever reads the row next.
+//! The bare-door tools live here, around three small mechanisms. A **claim** is an in-memory key
+//! behind a mutex and a condvar: one call works on one item at a time, holds the claim for one
+//! step of work, and its guard's `Drop` releases it, so a panic releases it too. A
+//! **reservation** is on the row: the id of the `batch` call that prepared it and means to submit
+//! it, checked again under the claim at submit time, which is what stops an item being paid for
+//! twice. A **poll** asks a provider which of its batches ended, one listing per provider, always
+//! behind an answer, never on a timer.
+//!
+//! Three rules keep the waiting safe: no call holds a claim while it waits for another, the
+//! submit step claims its rows in sorted order, and a waiter that wakes re-reads the row and acts
+//! on what it finds rather than copying anybody's result.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
 
 use mcp::{Ctx, Out, Value, journal, json, xdg};
 use net::tz;
 
-use crate::{db, prepare, settings};
+use crate::dialect::{Collected, Failure, News, Wire};
+use crate::{db, dialect, gemini, openai, prepare, settings};
 
 /// A list call takes at most this many items: a request line is capped at 1 MiB by the lib, and a
 /// longer list is refused by name rather than truncated by the transport.
 pub const MAX_ITEMS: usize = 1000;
+
+/// A batch is due for a poll when its last one is older than this.
+const POLL_SECONDS: i64 = 60;
+
+/// The piggyback rule: any request polls a batch submitted longer ago than this and not polled
+/// within it, so a batch whose submitter never came back is still collected.
+const PIGGYBACK_SECONDS: i64 = 3600;
 
 /// Where one item's parts live.
 pub fn parts_dir(kind: &str, sha256: &str) -> Result<PathBuf, String> {
     Ok(xdg::data("mediacaption")?
         .join("parts")
         .join(format!("{sha256}-{kind}")))
+}
+
+/// A provider's answer with every `null` removed, object fields and array entries alike. Nothing
+/// on this wire may be null, and `inspect` returns the stored response as it is.
+fn scrub_nulls(value: Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .filter(|(_, v)| !v.is_null())
+                .map(|(k, v)| (k, scrub_nulls(v)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .filter(|v| !v.is_null())
+                .map(scrub_nulls)
+                .collect(),
+        ),
+        other => other,
+    }
 }
 
 /// A stored UTC time, written for the wire: this machine's wall clock with its offset.
@@ -32,6 +69,141 @@ fn wire_time(stored: &str) -> Value {
         Err(_) => json!(stored),
     }
 }
+
+/// The stored form of "this many seconds ago", for comparing against the table's times.
+fn ago(seconds: i64) -> String {
+    net::Stamp::from_unix(net::Stamp::now().unix() - seconds).iso()
+}
+
+// ---- claims ----------------------------------------------------------------------------------------
+
+static HELD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static FREED: Condvar = Condvar::new();
+
+/// The claim on one item or one poll, released by `Drop`, so a panic releases it too.
+pub struct Claim {
+    key: String,
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        let mut held = mcp::lock(&HELD, "the claims");
+        held.retain(|key| *key != self.key);
+        FREED.notify_all();
+        journal::debug!("claim released key={}", self.key);
+    }
+}
+
+/// Wait a beat on the condvar. A poisoned claim set stops the daemon, as every poisoned lock here
+/// does: a panic left it half-written, and serving from it anyway breeds stranger faults later.
+fn a_beat(
+    held: std::sync::MutexGuard<'static, Vec<String>>,
+) -> std::sync::MutexGuard<'static, Vec<String>> {
+    match FREED.wait_timeout(held, Duration::from_secs(1)) {
+        Ok((held, _)) => held,
+        Err(_) => {
+            journal::error!("the claim set is poisoned; stopping");
+            std::process::abort();
+        }
+    }
+}
+
+fn item_key(kind: &str, sha256: &str) -> String {
+    format!("item:{kind}/{sha256}")
+}
+
+fn poll_key(provider: &str) -> String {
+    format!("poll:{}", provider.to_ascii_lowercase())
+}
+
+/// Take the claim on `key`, waiting for whoever holds it. `stop` is read each second, so a
+/// cancelled caller leaves instead of waiting on work it no longer wants.
+fn claim(key: &str, stop: &dyn Fn() -> bool) -> Option<Claim> {
+    let mut held = mcp::lock(&HELD, "the claims");
+    let mut waited = false;
+    loop {
+        if !held.iter().any(|k| k == key) {
+            held.push(key.to_owned());
+            drop(held);
+            journal::debug!("claim taken key={key} waited={waited}");
+            return Some(Claim {
+                key: key.to_owned(),
+            });
+        }
+        if stop() {
+            return None;
+        }
+        if !waited {
+            journal::debug!("claim wait key={key}");
+            waited = true;
+        }
+        held = a_beat(held);
+    }
+}
+
+/// Take the claim only if it is free. A poll that finds the provider claimed does nothing,
+/// because the holder will store the result.
+fn try_claim(key: &str) -> Option<Claim> {
+    let mut held = mcp::lock(&HELD, "the claims");
+    if held.iter().any(|k| k == key) {
+        return None;
+    }
+    held.push(key.to_owned());
+    drop(held);
+    journal::debug!("claim taken key={key} waited=false");
+    Some(Claim {
+        key: key.to_owned(),
+    })
+}
+
+/// Wait until `key` is free, without taking it: the holder is about to store the result this
+/// caller wants to read. Holds nothing while it waits.
+fn wait_free(key: &str, stop: &dyn Fn() -> bool) {
+    let mut held = mcp::lock(&HELD, "the claims");
+    while held.iter().any(|k| k == key) {
+        if stop() {
+            return;
+        }
+        held = a_beat(held);
+    }
+}
+
+fn item_claimed(kind: &str, sha256: &str) -> bool {
+    let key = item_key(kind, sha256);
+    mcp::lock(&HELD, "the claims").iter().any(|k| *k == key)
+}
+
+// ---- the registry of live batch calls --------------------------------------------------------------
+
+static CALLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static NEXT_CALL: AtomicU64 = AtomicU64::new(1);
+
+/// One running `batch` call. While its id is in the registry, its reservations are live; the
+/// guard's `Drop` ends that, so a cancelled or crashed call leaves only dead reservations, and
+/// nothing waits on a call that will not submit.
+struct BatchCall {
+    id: String,
+}
+
+impl BatchCall {
+    fn begin() -> BatchCall {
+        let id = format!("call-{}", NEXT_CALL.fetch_add(1, Ordering::Relaxed));
+        mcp::lock(&CALLS, "the batch calls").push(id.clone());
+        BatchCall { id }
+    }
+}
+
+impl Drop for BatchCall {
+    fn drop(&mut self) {
+        mcp::lock(&CALLS, "the batch calls").retain(|id| *id != self.id);
+    }
+}
+
+fn reservation_live(id: &str) -> bool {
+    mcp::lock(&CALLS, "the batch calls").iter().any(|c| *c == id)
+}
+
+// ---- naming an item --------------------------------------------------------------------------------
 
 /// One item as a request names it: the kind, and a path, a hash, or both.
 pub struct Named {
@@ -73,11 +245,7 @@ pub fn named(value: &Value, takes_path: bool) -> Result<Named, String> {
             "every item needs a `sha256`; the `caption` or `batch` reply carries it".to_owned()
         });
     }
-    Ok(Named {
-        kind,
-        path,
-        sha256,
-    })
+    Ok(Named { kind, path, sha256 })
 }
 
 /// The items of a list call, or a refusal naming what is wrong with the list as a whole.
@@ -121,8 +289,7 @@ pub fn hash_file(path: &str, stop: impl Fn() -> bool) -> Result<String, String> 
     if !p.is_absolute() {
         return Err(format!("`{path}` is not an absolute path"));
     }
-    let meta =
-        std::fs::metadata(p).map_err(|e| format!("cannot read `{path}`: {e}"))?;
+    let meta = std::fs::metadata(p).map_err(|e| format!("cannot read `{path}`: {e}"))?;
     if !meta.is_file() {
         return Err(format!("`{path}` is not a regular file"));
     }
@@ -145,10 +312,7 @@ pub fn parts_present(row: &mut db::Row) -> bool {
     if expires <= db::now() {
         let _ = std::fs::remove_dir_all(&dir);
         let _ = db::parts_gone(&row.kind, &row.sha256);
-        journal::info!(
-            "parts expired kind={} sha256={}",
-            row.kind, row.sha256
-        );
+        journal::info!("parts expired kind={} sha256={}", row.kind, row.sha256);
         row.expires = None;
         return false;
     }
@@ -159,6 +323,8 @@ pub fn parts_present(row: &mut db::Row) -> bool {
     }
     true
 }
+
+// ---- the reply for one item ------------------------------------------------------------------------
 
 /// Build the reply for one item from its row, echoing the path the request gave.
 pub fn reply(row: Option<&mut db::Row>, kind: &str, sha256: &str, path: Option<&str>) -> Value {
@@ -194,6 +360,15 @@ pub fn reply(row: Option<&mut db::Row>, kind: &str, sha256: &str, path: Option<&
                     out["expires"] = wire_time(expires);
                 }
             }
+            // The last poll of its batch may have failed; the item carries that, so a person sees
+            // a bad key instead of an item stuck for no reason.
+            if let Some(batch) = &row.batch {
+                if let Ok(Some(brow)) = db::batch_row(batch) {
+                    if let Some(problem) = brow.problem {
+                        out["problem"] = json!(problem);
+                    }
+                }
+            }
         }
         "failed" => {
             out["state"] = json!("failed");
@@ -210,17 +385,22 @@ pub fn reply(row: Option<&mut db::Row>, kind: &str, sha256: &str, path: Option<&
                 }
             }
         }
-        // A `prepared` row whose call is gone reads as a stopped call. The registry of live batch
-        // calls arrives with the batching step; until then every reservation on disk is dead.
+        // A `prepared` row: reserved by a live call means a submit is coming; a dead reservation
+        // means the call that prepared it ended without sending.
         _ => {
-            out["state"] = json!("failed");
-            out["needs_original"] = json!(!parts);
-            out["class"] = json!("transient");
-            out["step"] = json!("submit");
-            out["error"] = json!("the call that prepared it ended before sending");
-            if parts {
-                if let Some(expires) = &row.expires {
-                    out["expires"] = wire_time(expires);
+            if row.reserved.as_deref().is_some_and(reservation_live) {
+                out["state"] = json!("working");
+                out["needs_original"] = json!(true);
+            } else {
+                out["state"] = json!("failed");
+                out["needs_original"] = json!(!parts);
+                out["class"] = json!("transient");
+                out["step"] = json!("submit");
+                out["error"] = json!("the call that prepared it ended before sending");
+                if parts {
+                    if let Some(expires) = &row.expires {
+                        out["expires"] = wire_time(expires);
+                    }
                 }
             }
         }
@@ -266,12 +446,17 @@ fn counted(items: Vec<Value>) -> Value {
     out
 }
 
+// ---- preparing -------------------------------------------------------------------------------------
+
 /// Prepare `path` into the item's parts directory and write the `prepared` row. A `Fault` is
-/// recorded on the row and handed back; a broken table is the call's error.
+/// recorded on the row and handed back; a broken table is the call's error. `watched` is the
+/// file's size and mtime from before it was hashed: a file that changed in between would give
+/// parts that do not match the hash.
 pub fn prepare_parts(
     kind: &'static prepare::Kind,
     sha256: &str,
     path: &str,
+    watched: Option<(u64, std::time::SystemTime)>,
 ) -> Result<Option<(String, String)>, String> {
     let name = Path::new(path)
         .file_name()
@@ -283,7 +468,28 @@ pub fn prepare_parts(
     let dir = parts_dir(kind.name, sha256)?;
     journal::debug!("prepare kind={} sha256={sha256} path={path}", kind.name);
     let began = std::time::Instant::now();
-    match prepare::prepare(kind, Path::new(path), &effective.values, &dir) {
+    let made = prepare::prepare(kind, Path::new(path), &effective.values, &dir);
+
+    // The changed-file check: what the file is now must be what was hashed.
+    let made = match (made, watched) {
+        (Ok(parts), Some((size, mtime))) => {
+            let same = std::fs::metadata(path)
+                .ok()
+                .and_then(|m| Some((m.len(), m.modified().ok()?)))
+                .is_some_and(|now| now == (size, mtime));
+            if same {
+                Ok(parts)
+            } else {
+                let _ = std::fs::remove_dir_all(&dir);
+                Err(prepare::Fault::Rejected(
+                    "the file changed while it was read".to_owned(),
+                ))
+            }
+        }
+        (made, _) => made,
+    };
+
+    match made {
         Ok(parts) => {
             let mut chosen = json!({});
             for (field, value) in &effective.values {
@@ -321,17 +527,306 @@ pub fn prepare_parts(
     }
 }
 
-/// What stops the model being asked today: the dialects arrive with the next step of the build.
-/// Until they land, an item that would be asked fails at its step with the slot's own error when
-/// no slot is filled, which is the honest half of the flow.
-fn not_yet() -> String {
-    "this build cannot reach a model yet; the dialects arrive in a later commit".to_owned()
+/// The parts as the row records them, rebuilt for a request: the name, the mime, and the label
+/// are what building a request needs, and all three are in the record.
+fn parts_from_record(row: &db::Row) -> Result<Vec<prepare::Part>, String> {
+    let recorded: Value = row
+        .parts
+        .as_deref()
+        .and_then(|text| mcp::serde_json::from_str(text).ok())
+        .ok_or("the row records no parts")?;
+    let list = recorded.as_array().ok_or("the parts record is not a list")?;
+    let mut parts = Vec::new();
+    for entry in list {
+        let name = entry["name"]
+            .as_str()
+            .ok_or("a recorded part has no name")?
+            .to_owned();
+        let mime = match entry["mime"].as_str() {
+            Some("audio/mpeg") => "audio/mpeg",
+            Some("application/pdf") => "application/pdf",
+            Some("image/jpeg") => "image/jpeg",
+            // A record without a mime: the name says what it is.
+            _ if name.ends_with(".mp3") => "audio/mpeg",
+            _ if name.ends_with(".pdf") => "application/pdf",
+            _ => "image/jpeg",
+        };
+        parts.push(prepare::Part {
+            name,
+            bytes: entry["bytes"].as_u64().unwrap_or(0),
+            mime,
+            label: entry["label"].as_str().map(str::to_owned),
+            width: entry["width"].as_i64(),
+            height: entry["height"].as_i64(),
+            duration: entry["duration"].as_f64(),
+            sample_rate: entry["sample_rate"].as_i64(),
+            channels: entry["channels"].as_i64(),
+            bitrate: entry["bitrate"].as_i64(),
+        });
+    }
+    Ok(parts)
+}
+
+// ---- asking the interactive model ------------------------------------------------------------------
+
+/// Ask the `now` model for one item whose parts are on disk, with the item's claim held by the
+/// caller. Records the attempt, stores the outcome, answers the fresh row, and deletes the parts
+/// right after a caption lands.
+fn ask_now(kind: &'static prepare::Kind, sha256: &str, path: Option<&str>) -> Result<Value, String> {
+    let (provider, model) = match settings::slot("now") {
+        Ok(chosen) => chosen,
+        Err(e) => {
+            journal::info!("ask kind={} sha256={sha256} blocked: {e}", kind.name);
+            db::record_failure(kind.name, sha256, "", "ask", "blocked", &e)?;
+            mcp::changed(mcp::STATUS);
+            let mut row = db::item(kind.name, sha256)?;
+            return Ok(reply(row.as_mut(), kind.name, sha256, path));
+        }
+    };
+    let full = format!("{}/{model}", provider.provider);
+    let began = std::time::Instant::now();
+    let outcome = (|| -> Result<(), Failure> {
+        let wire = Wire::open(&provider)?;
+        let row = db::item(kind.name, sha256)
+            .map_err(Failure::transient)?
+            .ok_or_else(|| Failure::transient("the row vanished"))?;
+        let parts = parts_from_record(&row).map_err(Failure::transient)?;
+        let dir = parts_dir(kind.name, sha256).map_err(Failure::transient)?;
+        // The prompt in force now: a prompt change applies to items asked after it.
+        let all = settings::all().map_err(Failure::transient)?;
+        let mut problems = Vec::new();
+        let prompt = settings::effective(kind, &all, &mut problems).prompt;
+
+        journal::info!("ask kind={} sha256={sha256} model={full}", kind.name);
+        let answer = match wire.dialect {
+            dialect::Dialect::Gemini => {
+                let (_, scrubbed) = gemini::request(&dir, &parts, &prompt)?;
+                db::asked(
+                    kind.name, sha256, &provider.provider, &provider.dialect, &full, &prompt,
+                    &scrubbed.to_string(),
+                )
+                .map_err(Failure::transient)?;
+                gemini::ask(&wire, &model, &dir, &parts, &prompt)?.0
+            }
+            dialect::Dialect::OpenAi => {
+                let (_, scrubbed) = openai::request(&dir, &parts, &prompt, &model)?;
+                db::asked(
+                    kind.name, sha256, &provider.provider, &provider.dialect, &full, &prompt,
+                    &scrubbed.to_string(),
+                )
+                .map_err(Failure::transient)?;
+                openai::ask(&wire, &model, &dir, &parts, &prompt)?.0
+            }
+        };
+        db::done_item(
+            kind.name,
+            sha256,
+            &answer.caption,
+            answer.model_version.as_deref(),
+            &scrub_nulls(answer.response).to_string(),
+        )
+        .map_err(Failure::transient)?;
+        let _ = std::fs::remove_dir_all(&dir);
+        journal::info!(
+            "done kind={} sha256={sha256} model={full} ms={}",
+            kind.name,
+            began.elapsed().as_millis()
+        );
+        Ok(())
+    })();
+    if let Err(failure) = outcome {
+        journal::warn!(
+            "ask failed kind={} sha256={sha256} class={} error={}",
+            kind.name,
+            failure.class,
+            failure.message
+        );
+        db::ask_failed(kind.name, sha256, failure.class, &failure.message)?;
+    }
+    mcp::changed(mcp::STATUS);
+    let mut row = db::item(kind.name, sha256)?;
+    Ok(reply(row.as_mut(), kind.name, sha256, path))
+}
+
+// ---- polling ---------------------------------------------------------------------------------------
+
+/// Start a poll of each named provider, behind the caller's answer: one thread per provider, each
+/// giving up at once if another poll of that provider is already running.
+pub fn poll_providers(providers: Vec<String>) {
+    for provider in providers {
+        std::thread::spawn(move || {
+            if let Some(held) = try_claim(&poll_key(&provider)) {
+                poll_one(&provider);
+                drop(held);
+            }
+        });
+    }
+}
+
+/// Poll one provider: one listing, then results only for what ended. The caller holds the poll
+/// claim.
+fn poll_one(name: &str) {
+    let outcome = (|| -> Result<bool, String> {
+        let all = settings::all()?;
+        let Some(provider) = settings::find_provider(&all, name) else {
+            journal::warn!("poll provider={name}: not a provider any more");
+            return Ok(false);
+        };
+        let ours = db::open_of(&provider.provider)?;
+        if ours.is_empty() {
+            return Ok(false);
+        }
+        let ids: Vec<String> = ours.iter().map(|b| b.id.clone()).collect();
+        journal::debug!("poll provider={name} batches={}", ids.len());
+        let wire = match Wire::open(provider) {
+            Ok(wire) => wire,
+            Err(f) => {
+                db::poll_problem_all(&provider.provider, &format!("{}: {}", f.class, f.message))?;
+                journal::warn!("poll provider={name} failed: {}", f.message);
+                return Ok(true);
+            }
+        };
+        let news = match wire.dialect {
+            dialect::Dialect::Gemini => gemini::list(&wire, &ids),
+            dialect::Dialect::OpenAi => openai::list(&wire, &ids),
+        };
+        let news = match news {
+            Ok(news) => news,
+            Err(f) => {
+                db::poll_problem_all(&provider.provider, &format!("{}: {}", f.class, f.message))?;
+                journal::warn!("poll provider={name} listing failed: {}", f.message);
+                return Ok(true);
+            }
+        };
+        let mut moved = false;
+        for (id, word) in news {
+            match word {
+                News::Running => db::polled_fine(&id)?,
+                News::Puzzling(status) => db::poll_problem(
+                    &id,
+                    &format!("status `{status}` is not one the documentation has"),
+                )?,
+                News::Gone => {
+                    journal::warn!("batch={id} provider={name} gone: closing");
+                    db::close_batch_failing_items(
+                        &id,
+                        "collect",
+                        "transient",
+                        "the provider no longer knows this batch",
+                    )?;
+                    moved = true;
+                }
+                News::Ended => {
+                    journal::info!("batch={id} provider={name} ended: collecting");
+                    collect_one(&wire, &id)?;
+                    moved = true;
+                }
+            }
+        }
+        Ok(moved)
+    })();
+    match outcome {
+        Ok(true) => mcp::changed(mcp::STATUS),
+        Ok(false) => {}
+        Err(e) => journal::error!("poll provider={name}: {e}"),
+    }
+}
+
+/// Fetch one ended batch and land it: one transaction, then the parts of the finished items go.
+fn collect_one(wire: &Wire, id: &str) -> Result<(), String> {
+    let fetched = match wire.dialect {
+        dialect::Dialect::Gemini => gemini::results(wire, id),
+        dialect::Dialect::OpenAi => openai::results(wire, id),
+    };
+    match fetched {
+        Err(f) if f.message.starts_with("HTTP 404") => {
+            journal::warn!("batch={id} answers 404: closing");
+            db::close_batch_failing_items(
+                id,
+                "collect",
+                "transient",
+                "the provider no longer knows this batch",
+            )?;
+        }
+        Err(f) => {
+            db::poll_problem(id, &format!("{}: {}", f.class, f.message))?;
+            journal::warn!("collect batch={id} failed: {}", f.message);
+        }
+        Ok(Collected::Refused(said)) => {
+            journal::warn!("batch={id} refused by the provider: {said}");
+            db::close_batch_failing_items(id, "submit", "rejected", &said)?;
+        }
+        Ok(Collected::Items(results)) => {
+            let mut done = Vec::new();
+            let mut failed = Vec::new();
+            for result in results {
+                let Some((kind, sha256)) = result.key.split_once('/') else {
+                    continue;
+                };
+                match result.outcome {
+                    Ok(answer) => done.push((
+                        kind.to_owned(),
+                        sha256.to_owned(),
+                        answer.caption,
+                        answer.model_version,
+                        scrub_nulls(answer.response).to_string(),
+                    )),
+                    Err(f) => failed.push((kind.to_owned(), sha256.to_owned(), f.class, f.message)),
+                }
+            }
+            let finished = db::collect(id, &done, &failed)?;
+            journal::info!(
+                "collected batch={id} done={} failed={}",
+                done.len(),
+                failed.len()
+            );
+            for (kind, sha256) in finished {
+                if let Ok(dir) = parts_dir(&kind, &sha256) {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The providers with a batch polled before `last_poll_before`, one name each.
+fn due_providers(rows: &[db::BatchRow], last_poll_before: &str) -> Vec<String> {
+    let mut providers: Vec<String> = Vec::new();
+    for row in rows {
+        if row.polled.as_str() < last_poll_before
+            && !providers
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(&row.provider))
+        {
+            providers.push(row.provider.clone());
+        }
+    }
+    providers
+}
+
+/// The piggyback rule: on any request, a batch submitted over an hour ago and not polled in the
+/// last hour is polled behind the answer, so a batch whose submitter never came back is still
+/// collected the next time anybody uses the daemon for anything.
+pub fn piggyback() {
+    let Ok(rows) = db::open_batch_rows() else {
+        return;
+    };
+    let hour_ago = ago(PIGGYBACK_SECONDS);
+    let stale: Vec<db::BatchRow> = rows
+        .into_iter()
+        .filter(|row| row.submitted < hour_ago && row.polled < hour_ago)
+        .collect();
+    if !stale.is_empty() {
+        poll_providers(due_providers(&stale, &db::now()));
+    }
 }
 
 // ---- the bare-door tools ---------------------------------------------------------------------------
 
 /// The five kinds, their settings in force, their prompts, and the tables a setting must come from.
 pub fn list_kinds(_: &Ctx) -> Result<Out, String> {
+    piggyback();
     let all = settings::all()?;
     let mut problems = Vec::new();
     let kinds: Vec<Value> = prepare::KINDS
@@ -358,25 +853,48 @@ pub fn list_kinds(_: &Ctx) -> Result<Out, String> {
     .into())
 }
 
-/// The state of each named item, from the table, at once.
+/// The state of each named item, from the table, at once. What it does beyond reading: a poll of
+/// each batch among the items whose last poll is over 60 s old starts behind the answer.
 pub fn lookup(ctx: &Ctx) -> Result<Out, String> {
+    piggyback();
     let items = items_of(ctx, false)?;
     let mut replies = Vec::new();
+    let mut batches: Vec<db::BatchRow> = Vec::new();
     for (named, well) in items {
         if let Err(e) = well {
             replies.push(refused(&named, "hash", e));
             continue;
         }
         let sha256 = named.sha256.as_deref().expect("lookup items carry a hash");
+        // A claimed item is being worked on right now, and a read never waits on work in flight.
+        if item_claimed(named.kind.name, sha256) {
+            replies.push(json!({
+                "kind": named.kind.name, "sha256": sha256,
+                "state": "working", "needs_original": true,
+            }));
+            continue;
+        }
         let mut row = db::item(named.kind.name, sha256)?;
+        if let Some(row) = &row {
+            if row.state == "batched" {
+                if let Some(id) = &row.batch {
+                    if let Some(brow) = db::batch_row(id)? {
+                        if brow.closed.is_none() && !batches.iter().any(|b| b.id == brow.id) {
+                            batches.push(brow);
+                        }
+                    }
+                }
+            }
+        }
         replies.push(reply(row.as_mut(), named.kind.name, sha256, None));
     }
+    poll_providers(due_providers(&batches, &ago(POLL_SECONDS)));
     Ok(counted(replies).into())
 }
 
-/// Everything recorded about each item: the record behind the caption, for a caller that wants
-/// more than the caption.
+/// Everything recorded about each named item.
 pub fn inspect(ctx: &Ctx) -> Result<Out, String> {
+    piggyback();
     let items = items_of(ctx, false)?;
     let mut replies = Vec::new();
     for (named, well) in items {
@@ -425,6 +943,14 @@ pub fn inspect(ctx: &Ctx) -> Result<Out, String> {
                 out[key] = wire_time(time);
             }
         }
+        if let Some(batch) = &row.batch {
+            if let Some(brow) = db::batch_row(batch)? {
+                out["submitted"] = wire_time(&brow.submitted);
+                if let Some(closed) = &brow.closed {
+                    out["collected"] = wire_time(closed);
+                }
+            }
+        }
         replies.push(out);
     }
     Ok(json!({ "items": replies }).into())
@@ -432,6 +958,7 @@ pub fn inspect(ctx: &Ctx) -> Result<Out, String> {
 
 /// Drop the kept parts now; with `drop_caption`, the row and its caption too.
 pub fn discard(ctx: &Ctx) -> Result<Out, String> {
+    piggyback();
     let drop_caption = ctx
         .args
         .get("drop_caption")
@@ -446,6 +973,9 @@ pub fn discard(ctx: &Ctx) -> Result<Out, String> {
         }
         let sha256 = named.sha256.as_deref().expect("discard items carry a hash");
         let kind = named.kind.name;
+        let Some(_held) = claim(&item_key(kind, sha256), &|| ctx.cancelled()) else {
+            return Err("cancelled".to_owned());
+        };
         if let Ok(dir) = parts_dir(kind, sha256) {
             let _ = std::fs::remove_dir_all(dir);
         }
@@ -463,145 +993,557 @@ pub fn discard(ctx: &Ctx) -> Result<Out, String> {
     Ok(counted(replies).into())
 }
 
-/// One item, now. The model call itself arrives with the dialect step of the build; what is here
-/// already answers hits, refuses bad requests, and reports what a person must act on.
+/// One item, now: from the table if it is there, else prepared and asked of the `now` model,
+/// blocking until the caption is here.
 pub fn caption(ctx: &Ctx) -> Result<Out, String> {
+    piggyback();
     let named = named(ctx.args, true)?;
-    let kind = named.kind.name;
+    let kind = named.kind;
+    let stop = || ctx.cancelled();
 
     // A hash is trusted for a hit: the row is looked up before any file is opened.
     if let Some(sha256) = &named.sha256 {
-        let mut row = db::item(kind, sha256)?;
-        if row.as_ref().is_some_and(|r| r.state == "done") {
-            journal::info!("caption kind={kind} sha256={sha256} hit");
-            return Ok(reply(row.as_mut(), kind, sha256, named.path.as_deref()).into());
-        }
-        if named.path.is_none() {
-            // By hash alone: with kept parts the item could be asked from them; with nothing, the
-            // row as it is tells the client what to do next.
-            let held = row.as_mut().map(|r| parts_present(r)).unwrap_or(false);
-            if !held {
-                return Ok(reply(row.as_mut(), kind, sha256, None).into());
+        if let Some(mut row) = db::item(kind.name, sha256)? {
+            if row.state == "done" {
+                journal::info!("caption kind={} sha256={sha256} hit", kind.name);
+                return Ok(reply(Some(&mut row), kind.name, sha256, named.path.as_deref()).into());
             }
-            return match settings::slot("now") {
-                Err(e) => {
-                    db::record_failure(kind, sha256, "", "ask", "blocked", &e)?;
-                    let mut row = db::item(kind, sha256)?;
-                    Ok(reply(row.as_mut(), kind, sha256, None).into())
-                }
-                Ok(_) => Err(not_yet()),
-            };
         }
-    }
-    let path = named.path.as_deref().expect("checked above");
-    let computed = hash_file(path, || ctx.cancelled())?;
-    if let Some(given) = &named.sha256 {
-        if *given != computed {
-            return Err(format!(
-                "the file at {path} hashes to {computed}, not {given}: the wrong file, or it changed"
-            ));
-        }
-    }
-    let mut row = db::item(kind, &computed)?;
-    if row.as_ref().is_some_and(|r| r.state == "done") {
-        journal::info!("caption kind={kind} sha256={computed} hit");
-        return Ok(reply(row.as_mut(), kind, &computed, Some(path)).into());
     }
 
-    // Prepare, unless the kept parts are still here. Then ask - and a slot nobody filled is the
-    // person's to fix, recorded at step `ask` with the parts kept, so the retry is by hash.
-    let held = row.as_mut().map(|r| parts_present(r)).unwrap_or(false);
-    if !held && prepare_parts(named.kind, &computed, path)?.is_some() {
-        let mut row = db::item(kind, &computed)?;
-        mcp::changed(mcp::STATUS);
-        return Ok(reply(row.as_mut(), kind, &computed, Some(path)).into());
-    }
-    match settings::slot("now") {
-        Err(e) => {
-            journal::info!("caption kind={kind} sha256={computed} blocked at ask: no slot");
-            db::record_failure(kind, &computed, "", "ask", "blocked", &e)?;
-            mcp::changed(mcp::STATUS);
-            let mut row = db::item(kind, &computed)?;
-            Ok(reply(row.as_mut(), kind, &computed, Some(path)).into())
+    // Resolve the hash, checking a given one against the file, and remembering the file's shape
+    // so preparation can see it change.
+    let (sha256, watched) = match &named.path {
+        Some(path) => {
+            let watched = std::fs::metadata(path)
+                .ok()
+                .and_then(|m| Some((m.len(), m.modified().ok()?)));
+            let computed = hash_file(path, stop)?;
+            if let Some(given) = &named.sha256 {
+                if *given != computed {
+                    return Err(format!(
+                        "the file at {path} hashes to {computed}, not {given}: the wrong file, or it changed"
+                    ));
+                }
+            }
+            (computed, watched)
         }
-        Ok(_) => Err(not_yet()),
+        None => (named.sha256.clone().expect("named() requires one"), None),
+    };
+    let path = named.path.as_deref();
+
+    loop {
+        let Some(held) = claim(&item_key(kind.name, &sha256), &stop) else {
+            return Err("cancelled".to_owned());
+        };
+        let mut row = db::item(kind.name, &sha256)?;
+        match row.as_ref().map(|r| r.state.as_str()) {
+            Some("done") => {
+                journal::info!("caption kind={} sha256={sha256} hit", kind.name);
+                return Ok(reply(row.as_mut(), kind.name, &sha256, path).into());
+            }
+            Some("batched") => {
+                let batch = row.as_ref().and_then(|r| r.batch.clone());
+                let brow = match &batch {
+                    Some(id) => db::batch_row(id)?.filter(|b| b.closed.is_none()),
+                    None => None,
+                };
+                // One check before the money is spent twice: unless the batch was polled in the
+                // last 60 s, poll it in line; a finished batch is collected and its caption
+                // reported, paid for once. A batch another call is polling is about to be stored:
+                // release the claim, wait for that poll, and read the row again.
+                if let Some(brow) = brow {
+                    if brow.polled < ago(POLL_SECONDS) {
+                        match try_claim(&poll_key(&brow.provider)) {
+                            Some(polling) => {
+                                journal::debug!("caption polls batch={} in line", brow.id);
+                                poll_one(&brow.provider);
+                                drop(polling);
+                                let mut fresh = db::item(kind.name, &sha256)?;
+                                if fresh.as_ref().is_some_and(|r| r.state == "done") {
+                                    return Ok(
+                                        reply(fresh.as_mut(), kind.name, &sha256, path).into()
+                                    );
+                                }
+                                row = fresh;
+                            }
+                            None => {
+                                drop(held);
+                                wait_free(&poll_key(&brow.provider), &stop);
+                                continue;
+                            }
+                        }
+                    }
+                }
+                // Still batched: `caption` means now. Ask from the parts, or from the file when
+                // the parts are gone and a path was given; with neither, the row as it is. The
+                // open batch keeps running, and its answer is skipped later because the row is
+                // done.
+                let held_parts = row.as_mut().map(|r| parts_present(r)).unwrap_or(false);
+                if !held_parts {
+                    match path {
+                        Some(path) => {
+                            if prepare_parts(kind, &sha256, path, watched)?.is_some() {
+                                let mut fresh = db::item(kind.name, &sha256)?;
+                                return Ok(
+                                    reply(fresh.as_mut(), kind.name, &sha256, Some(path)).into()
+                                );
+                            }
+                        }
+                        None => {
+                            return Ok(reply(row.as_mut(), kind.name, &sha256, path).into());
+                        }
+                    }
+                }
+                return Ok(ask_now(kind, &sha256, path)?.into());
+            }
+            other => {
+                // `none`, `failed`, or `prepared`: the ask path. A live reservation is taken away;
+                // the batch call that holds it finds it gone at submit time and skips it.
+                if other == Some("prepared") {
+                    journal::debug!(
+                        "caption kind={} sha256={sha256} takes the reservation",
+                        kind.name
+                    );
+                    db::take_reservation(kind.name, &sha256)?;
+                }
+                let held_parts = row.as_mut().map(|r| parts_present(r)).unwrap_or(false);
+                if !held_parts {
+                    let Some(path) = path else {
+                        // By hash alone with nothing behind it: the row as it is says what to do.
+                        return Ok(reply(row.as_mut(), kind.name, &sha256, None).into());
+                    };
+                    if prepare_parts(kind, &sha256, path, watched)?.is_some() {
+                        let mut fresh = db::item(kind.name, &sha256)?;
+                        mcp::changed(mcp::STATUS);
+                        return Ok(reply(fresh.as_mut(), kind.name, &sha256, Some(path)).into());
+                    }
+                }
+                return Ok(ask_now(kind, &sha256, path)?.into());
+            }
+        }
     }
 }
 
-/// Many items toward the batch model. The submission itself arrives with the dialect step; what is
-/// here already answers hits and names what a person must fix.
+/// Many items toward the batch model: look up, prepare what is new, submit everything held in as
+/// few provider batches as the size limit allows, and answer once, at the end.
 pub fn batch(ctx: &Ctx) -> Result<Out, String> {
+    piggyback();
+    let call = BatchCall::begin();
     let items = items_of(ctx, true)?;
-    let mut replies = Vec::new();
-    for (named, well) in items {
-        if let Err(e) = well {
-            replies.push(refused(&named, "hash", e));
-            continue;
+    let total = items.len();
+    let mut replies: Vec<Option<Value>> = vec![None; total];
+    // The items this call means to submit: reply index, kind, hash.
+    let mut pending: Vec<(usize, &'static prepare::Kind, String)> = Vec::new();
+
+    for (i, (named, well)) in items.into_iter().enumerate() {
+        if ctx.cancelled() {
+            return Err("cancelled".to_owned());
         }
-        let kind = named.kind.name;
-        // Resolve the hash: given, or computed from the file; an unreadable file fails this item
-        // and the call goes on with the others.
-        let (sha256, hashed) = match (&named.sha256, &named.path) {
-            (Some(sha256), _) => (sha256.clone(), false),
-            (None, Some(path)) => match hash_file(path, || ctx.cancelled()) {
-                Ok(computed) => (computed, true),
-                Err(e) => {
-                    replies.push(refused(&named, "hash", e));
-                    continue;
-                }
-            },
-            (None, None) => unreachable!("named() requires one of the two"),
+        let kind = named.kind;
+        let step = |message: &str| {
+            ctx.progress((i + 1) as f64, Some(total as f64), message);
         };
-        if hashed {
-            // nothing: the computed hash is authoritative
-        } else if let Some(path) = &named.path {
-            match hash_file(path, || ctx.cancelled()) {
-                Ok(computed) if computed != sha256 => {
-                    replies.push(refused(
-                        &named,
-                        "hash",
-                        format!(
-                            "the file at {path} hashes to {computed}, not {sha256}: the wrong file, or it changed"
-                        ),
-                    ));
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        let mut row = db::item(kind, &sha256)?;
-        match row.as_ref().map(|r| r.state.as_str()) {
-            Some("done") | Some("batched") => {
-                replies.push(reply(row.as_mut(), kind, &sha256, named.path.as_deref()));
-                continue;
-            }
-            _ => {}
-        }
-        let mut held = row.as_mut().map(|r| parts_present(r)).unwrap_or(false);
-        if named.path.is_none() && !held {
-            // By hash alone: submitted only when the daemon holds the parts.
-            replies.push(reply(row.as_mut(), kind, &sha256, None));
+        if let Err(e) = well {
+            step(&e);
+            replies[i] = Some(refused(&named, "hash", e));
             continue;
         }
-        if !held {
-            let path = named.path.as_deref().expect("held or a path");
-            if prepare_parts(named.kind, &sha256, path)?.is_some() {
-                let mut row = db::item(kind, &sha256)?;
-                replies.push(reply(row.as_mut(), kind, &sha256, Some(path)));
-                continue;
+
+        let stop = || ctx.cancelled();
+        let (sha256, watched) = match &named.path {
+            Some(path) => {
+                let watched = std::fs::metadata(path)
+                    .ok()
+                    .and_then(|m| Some((m.len(), m.modified().ok()?)));
+                match hash_file(path, stop) {
+                    Ok(computed) => {
+                        if let Some(given) = &named.sha256 {
+                            if *given != computed {
+                                replies[i] = Some(refused(
+                                    &named,
+                                    "hash",
+                                    format!(
+                                        "the file at {path} hashes to {computed}, not {given}: the wrong file, or it changed"
+                                    ),
+                                ));
+                                continue;
+                            }
+                        }
+                        (computed, watched)
+                    }
+                    Err(e) => {
+                        step(&e);
+                        replies[i] = Some(refused(&named, "hash", e));
+                        continue;
+                    }
+                }
             }
-            held = true;
+            None => (named.sha256.clone().expect("named() requires one"), None),
+        };
+        // A duplicate within one call is answered twice with the same result, filled in at the
+        // end from wherever its first appearance landed.
+        if let Some((first, _, _)) = pending
+            .iter()
+            .find(|(_, k, s)| k.name == kind.name && *s == sha256)
+        {
+            replies[i] = Some(json!({ "duplicate_of": first }));
+            step("duplicate");
+            continue;
         }
-        let _ = held;
-        match settings::slot("batch") {
-            Err(e) => {
-                db::record_failure(kind, &sha256, "", "submit", "blocked", &e)?;
-                let mut row = db::item(kind, &sha256)?;
-                replies.push(reply(row.as_mut(), kind, &sha256, named.path.as_deref()));
+
+        let shown = named
+            .path
+            .as_deref()
+            .and_then(|p| Path::new(p).file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| sha256.chars().take(12).collect());
+
+        let Some(_held) = claim(&item_key(kind.name, &sha256), &stop) else {
+            return Err("cancelled".to_owned());
+        };
+        let mut row = db::item(kind.name, &sha256)?;
+        match row.as_ref().map(|r| r.state.as_str()) {
+            Some("done") => {
+                step(&format!("{shown}: hit"));
+                replies[i] = Some(reply(row.as_mut(), kind.name, &sha256, named.path.as_deref()));
             }
-            Ok(_) => return Err(not_yet()),
+            Some("batched") => {
+                step(&format!("{shown}: already batched"));
+                replies[i] = Some(reply(row.as_mut(), kind.name, &sha256, named.path.as_deref()));
+            }
+            _ => {
+                // Prepared (live or dead), failed with parts, or new with a path: reserve it for
+                // this call. Without parts and without a path, the row as it is.
+                let held_parts = row.as_mut().map(|r| parts_present(r)).unwrap_or(false);
+                if !held_parts {
+                    let Some(path) = named.path.as_deref() else {
+                        replies[i] = Some(reply(row.as_mut(), kind.name, &sha256, None));
+                        continue;
+                    };
+                    step(&format!("{shown}: preparing"));
+                    if prepare_parts(kind, &sha256, path, watched)?.is_some() {
+                        let mut fresh = db::item(kind.name, &sha256)?;
+                        replies[i] = Some(reply(fresh.as_mut(), kind.name, &sha256, Some(path)));
+                        continue;
+                    }
+                }
+                db::reserve(kind.name, &sha256, &call.id)?;
+                pending.push((i, kind, sha256.clone()));
+                step(&format!("{shown}: ready to submit"));
+            }
         }
     }
+
+    // Polls before the submit, so a client that only ever calls `batch` still sees its earlier
+    // batches collected on the next lookup.
+    if let Ok(rows) = db::open_batch_rows() {
+        poll_providers(due_providers(&rows, &ago(POLL_SECONDS)));
+    }
+
+    if !pending.is_empty() {
+        submit_pending(ctx, &call, &mut replies, pending)?;
+    }
+
+    // Fill the duplicates from their first appearance.
+    for i in 0..replies.len() {
+        if let Some(first) = replies[i].as_ref().and_then(|r| r["duplicate_of"].as_u64()) {
+            replies[i] = replies[first as usize].clone();
+        }
+    }
+    let replies: Vec<Value> = replies
+        .into_iter()
+        .map(|r| r.expect("every item answered"))
+        .collect();
     mcp::changed(mcp::STATUS);
     Ok(counted(replies).into())
+}
+
+/// Submit this call's reserved rows. The claims are taken in sorted order, so no cycle of waiters
+/// can form, and the reservation is re-read under each claim: a row a `caption` call took over in
+/// the meantime is skipped and reported as its work.
+fn submit_pending(
+    ctx: &Ctx,
+    call: &BatchCall,
+    replies: &mut [Option<Value>],
+    mut pending: Vec<(usize, &'static prepare::Kind, String)>,
+) -> Result<(), String> {
+    pending.sort_by(|a, b| (a.1.name, &a.2).cmp(&(b.1.name, &b.2)));
+    let stop = || ctx.cancelled();
+
+    // A slot nobody filled, or a keyring that will not answer, fails every pending item at the
+    // submit step, parts kept, so the retry is by hash once the person has acted.
+    let fail_all = |replies: &mut [Option<Value>],
+                    pending: &[(usize, &'static prepare::Kind, String)],
+                    class: &str,
+                    error: &str|
+     -> Result<(), String> {
+        for (i, kind, sha256) in pending {
+            let Some(_held) = claim(&item_key(kind.name, sha256), &stop) else {
+                return Err("cancelled".to_owned());
+            };
+            db::record_failure(kind.name, sha256, "", "submit", class, error)?;
+            let mut row = db::item(kind.name, sha256)?;
+            replies[*i] = Some(reply(row.as_mut(), kind.name, sha256, None));
+        }
+        Ok(())
+    };
+    let (provider, model) = match settings::slot("batch") {
+        Ok(chosen) => chosen,
+        Err(e) => return fail_all(replies, &pending, "blocked", &e),
+    };
+    let wire = match Wire::open(&provider) {
+        Ok(wire) => wire,
+        Err(f) => return fail_all(replies, &pending, f.class, &f.message),
+    };
+
+    // Claim and re-read each row, and build the request for what is still ours.
+    let mut claims = Vec::new();
+    let mut outgoing: Vec<(usize, &'static prepare::Kind, String, String, Value, Value, usize)> =
+        Vec::new();
+    let all = settings::all()?;
+    for (i, kind, sha256) in pending {
+        let Some(held) = claim(&item_key(kind.name, &sha256), &stop) else {
+            return Err("cancelled".to_owned());
+        };
+        let mut row = db::item(kind.name, &sha256)?;
+        let ours = row
+            .as_ref()
+            .is_some_and(|r| r.reserved.as_deref() == Some(call.id.as_str()));
+        if !ours {
+            journal::debug!(
+                "submit kind={} sha256={sha256}: the reservation was taken",
+                kind.name
+            );
+            replies[i] = Some(reply(row.as_mut(), kind.name, &sha256, None));
+            continue;
+        }
+        let row = row.expect("reserved rows exist");
+        let build = || -> Result<(Value, Value), Failure> {
+            let parts = parts_from_record(&row).map_err(Failure::transient)?;
+            let dir = parts_dir(kind.name, &sha256).map_err(Failure::transient)?;
+            let mut problems = Vec::new();
+            let prompt = settings::effective(kind, &all, &mut problems).prompt;
+            let (body, scrubbed) = match wire.dialect {
+                dialect::Dialect::Gemini => gemini::request(&dir, &parts, &prompt)?,
+                dialect::Dialect::OpenAi => openai::request(&dir, &parts, &prompt, &model)?,
+            };
+            Ok((json!([prompt, scrubbed]), body))
+        };
+        match build() {
+            Ok((keep, body)) => {
+                let size = body.to_string().len();
+                let prompt = keep[0].as_str().expect("just built").to_owned();
+                let scrubbed = keep[1].clone();
+                claims.push(held);
+                outgoing.push((i, kind, sha256, prompt, scrubbed, body, size));
+            }
+            Err(f) => {
+                db::record_failure(kind.name, &sha256, "", "submit", f.class, &f.message)?;
+                let mut fresh = db::item(kind.name, &sha256)?;
+                replies[i] = Some(reply(fresh.as_mut(), kind.name, &sha256, None));
+            }
+        }
+    }
+
+    // Group by size under the provider's cap, in order, and send each group. The caps leave room
+    // for the base64 growth and the envelope under each API's stated limit.
+    let cap: usize = match wire.dialect {
+        dialect::Dialect::Gemini => 19_000_000,
+        dialect::Dialect::OpenAi => 190_000_000,
+    };
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut group: Vec<usize> = Vec::new();
+    let mut group_size = 0usize;
+    for (at, entry) in outgoing.iter().enumerate() {
+        if !group.is_empty() && group_size + entry.6 > cap {
+            groups.push(std::mem::take(&mut group));
+            group_size = 0;
+        }
+        group_size += entry.6;
+        group.push(at);
+    }
+    if !group.is_empty() {
+        groups.push(group);
+    }
+
+    for group in groups {
+        let wire_items: Vec<(String, Value)> = group
+            .iter()
+            .map(|at| {
+                let (_, kind, sha256, _, _, body, _) = &outgoing[*at];
+                (format!("{}/{sha256}", kind.name), body.clone())
+            })
+            .collect();
+        journal::info!(
+            "submit provider={} model={model} items={}",
+            provider.provider,
+            wire_items.len()
+        );
+        let sent = match wire.dialect {
+            dialect::Dialect::Gemini => gemini::submit(&wire, &model, &wire_items),
+            dialect::Dialect::OpenAi => openai::submit(&wire, &wire_items),
+        };
+        match sent {
+            Ok(id) => {
+                let rows: Vec<(String, String, String, String)> = group
+                    .iter()
+                    .map(|at| {
+                        let (_, kind, sha256, prompt, scrubbed, _, _) = &outgoing[*at];
+                        (
+                            kind.name.to_owned(),
+                            sha256.clone(),
+                            prompt.clone(),
+                            scrubbed.to_string(),
+                        )
+                    })
+                    .collect();
+                db::submitted(&id, &provider.provider, &model, &provider.dialect, &rows)?;
+                journal::info!("submitted batch={id} items={}", rows.len());
+                for at in group {
+                    let (i, kind, sha256, ..) = &outgoing[at];
+                    let mut fresh = db::item(kind.name, sha256)?;
+                    replies[*i] = Some(reply(fresh.as_mut(), kind.name, sha256, None));
+                }
+            }
+            Err(f) => {
+                journal::warn!(
+                    "submit provider={} failed class={} error={}",
+                    provider.provider,
+                    f.class,
+                    f.message
+                );
+                for at in group {
+                    let (i, kind, sha256, ..) = &outgoing[at];
+                    db::record_failure(kind.name, sha256, "", "submit", f.class, &f.message)?;
+                    let mut fresh = db::item(kind.name, sha256)?;
+                    replies[*i] = Some(reply(fresh.as_mut(), kind.name, sha256, None));
+                }
+            }
+        }
+    }
+    drop(claims);
+    Ok(())
+}
+
+// ---- what main and the admin door need -------------------------------------------------------------
+
+/// The start-up walk, run once before the first connection: remove a `.new` left by a crash, a
+/// parts directory with no row, and one whose row is done or past its expiry. Reservations need
+/// no marking: liveness is in memory, and a fresh daemon has no live calls.
+pub fn startup_walk() {
+    let Ok(data) = xdg::data("mediacaption") else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(data.join("parts")) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        if name.ends_with(".new") {
+            journal::info!("startup: removing the incomplete {name}");
+            let _ = std::fs::remove_dir_all(&path);
+            continue;
+        }
+        // The directory is `<sha256>-<kind>`: 64 hex digits, a dash, the kind.
+        let (sha256, kind) = match name.split_at_checked(64) {
+            Some((sha, rest)) if rest.starts_with('-') => (sha, &rest[1..]),
+            _ => {
+                journal::warn!("startup: {name} is not a parts directory; removing it");
+                let _ = std::fs::remove_dir_all(&path);
+                continue;
+            }
+        };
+        let keep = match db::item(kind, sha256) {
+            Ok(Some(row)) => {
+                row.state != "done"
+                    && row.expires.as_deref().is_some_and(|e| e > db::now().as_str())
+            }
+            Ok(None) => false,
+            // A table that will not answer is no reason to delete somebody's parts.
+            Err(_) => true,
+        };
+        if !keep {
+            journal::info!("startup: removing the leftover parts of {name}");
+            let _ = std::fs::remove_dir_all(&path);
+            let _ = db::parts_gone(kind, sha256);
+        }
+    }
+}
+
+/// A short text question to one provider and model, for `test_provider`: proof that the URL, the
+/// key, and the model name work together, within 20 s.
+pub fn probe(provider: &settings::Provider, model: &str) -> Result<String, Failure> {
+    let wire = Wire::open(provider)?;
+    let no_parts: Vec<prepare::Part> = Vec::new();
+    let dir = std::env::temp_dir();
+    let twenty = Duration::from_secs(20);
+    let answered = match wire.dialect {
+        dialect::Dialect::Gemini => {
+            let (body, _) = gemini::request(&dir, &no_parts, "Answer with the single word OK.")?;
+            wire.send(
+                "POST",
+                &format!("/models/{model}:generateContent"),
+                &[("Content-Type", "application/json")],
+                Some(&body.to_string()),
+                twenty,
+            )?
+        }
+        dialect::Dialect::OpenAi => {
+            let (body, _) =
+                openai::request(&dir, &no_parts, "Answer with the single word OK.", model)?;
+            wire.send(
+                "POST",
+                "/chat/completions",
+                &[("Content-Type", "application/json")],
+                Some(&body.to_string()),
+                twenty,
+            )?
+        }
+    };
+    let said = match wire.dialect {
+        dialect::Dialect::Gemini => answered["candidates"][0]["content"]["parts"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned(),
+        dialect::Dialect::OpenAi => answered["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned(),
+    };
+    if said.trim().is_empty() {
+        return Err(Failure::rejected("the model answered nothing"));
+    }
+    Ok(said.trim().to_owned())
+}
+
+/// The forget flow, shared with the admin door: wait for whoever works on the item, then delete
+/// the row and the parts.
+pub fn forget_item(ctx: &Ctx, kind: &'static prepare::Kind, sha256: &str) -> Result<bool, String> {
+    let Some(_held) = claim(&item_key(kind.name, sha256), &|| ctx.cancelled()) else {
+        return Err("cancelled".to_owned());
+    };
+    if let Ok(dir) = parts_dir(kind.name, sha256) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    db::delete_item(kind.name, sha256)
+}
+
+/// Start a poll of every open batch, for `collect`: every provider with one, due or not. Answers
+/// the counts at once; what the polls find lands on the status card.
+pub fn poll_everything() -> Result<(usize, i64), String> {
+    let rows = db::open_batch_rows()?;
+    let mut providers: Vec<String> = Vec::new();
+    for row in &rows {
+        if !providers
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(&row.provider))
+        {
+            providers.push(row.provider.clone());
+        }
+    }
+    let count = (providers.len(), rows.len() as i64);
+    poll_providers(providers);
+    Ok(count)
 }
