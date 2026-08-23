@@ -1,9 +1,6 @@
 [workspace]
 resolver = "3"
 members = ["mcpcat", "mcps/*", "examples/*", "net", "xtask"]
-# mediacaption is a specification so far (mcps/mediacaption/README.md). The glob would try to load
-# a crate there; remove this line when its Cargo.toml exists.
-exclude = ["mcps/mediacaption"]
 # xtask is dev tooling, not a deliverable - keep it out of a plain `cargo build`.
 default-members = ["mcpcat", "mcps/*", "examples/*"]
 
