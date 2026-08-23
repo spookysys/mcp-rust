@@ -11,9 +11,14 @@
 //
 // Every other tool goes in a card under the heading the backend gave it with `Tool::grouped`, in the
 // order the backend declares them, and a tool with no heading goes under "Tools".
+//
+// Last, folded shut, one card per door with what an agent is offered there, as the bytes it gets. A
+// person at this page came for the settings, so the listing stays out of the way and the doors are
+// opened only when somebody opens the fold. The status names the doors, and `doors.ts` lists them.
 
 import { STATUS, statusCard } from "./card.ts";
 import { el, fill, label, shell } from "./dom.ts";
+import { doorCards } from "./doors.ts";
 import { type Under, recordsKeyedBy, toolForm } from "./form.ts";
 import { Mcp, type Tool } from "./mcp.ts";
 import { openDoor } from "./transport.ts";
@@ -53,10 +58,15 @@ export async function page(
         if (extra) main.append(await extra({ mcp, main }));
 
         const tools = await listing;
-        // The card's own three fields are about the daemon, never a setting, so they preset nothing:
-        // a form with a `name` box would otherwise start at the daemon's name.
-        const { name: _name, version: _version, connections: _connections, ...status } =
-            (await mcp.resource(STATUS)) ?? {};
+        // The card's own fields are about the daemon, never a setting, so they preset nothing: a form
+        // with a `name` box would otherwise start at the daemon's name.
+        const {
+            name: _name,
+            version: _version,
+            connections: _connections,
+            doors = [],
+            ...status
+        } = (await mcp.resource(STATUS)) ?? {};
 
         // Every tool named `<verb>_<key>` for a kind of record goes on that kind's panel.
         let rest = tools;
@@ -80,6 +90,28 @@ export async function page(
                         .map((tool) => toolForm(mcp, tool, status)),
                 ),
             );
+        }
+
+        if (doors.length) {
+            const inside = el("div");
+            const fold = el(
+                "details",
+                { class: "part" },
+                el("summary", {}, "Information for developers"),
+                inside,
+            );
+            fold.addEventListener(
+                "toggle",
+                () => {
+                    if (!fold.open) return;
+                    fill(inside, el("p", { class: "muted" }, "Asking each door..."));
+                    doorCards(backend, doors)
+                        .then((cards) => fill(inside, ...cards))
+                        .catch((e) => fill(inside, el("p", { class: "answer failed" }, String(e))));
+                },
+                { once: true },
+            );
+            main.append(fold);
         }
     } catch (e) {
         fail(e);

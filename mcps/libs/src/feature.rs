@@ -517,8 +517,12 @@ pub(crate) fn complete(door: &Door, params: &Value, wire: &Wire) -> Result<Value
 
 // ---- status, and the parts every list shares ---------------------------------------------------------
 
-/// Merge the three fields only the lib can know - name, version, and the number of open connections -
-/// into the backend's own `status()`.
+/// Merge the fields only the lib can know - name, version, the number of open connections, and the
+/// doors - into the backend's own `status()`.
+///
+/// `doors` is what lets the Cockpit page show what an agent is offered at each door without a line of
+/// page code per backend: it opens each one by name and lists what it serves. The bare door is named
+/// `main`, the name its socket descriptor has.
 pub(crate) fn status_json<T: Mcp>() -> Value {
     let mut v = T::status();
     // `status()` returns a `Value`, so a backend may hand back a list or a string. Merging into that is
@@ -532,6 +536,22 @@ pub(crate) fn status_json<T: Mcp>() -> Value {
     obj.insert("name".into(), json!(T::NAME));
     obj.insert("version".into(), json!(T::VERSION));
     obj.insert("connections".into(), json!(subs::connections()));
+    obj.insert(
+        "doors".into(),
+        json!(
+            T::doors()
+                .iter()
+                .map(|door| {
+                    json!({
+                        "door": door.suffix.unwrap_or("main"),
+                        "socket": format!("{}.sock", door.stem(T::NAME)),
+                        "unit": format!("{}.socket", door.stem(T::NAME)),
+                        "description": door.describes(T::NAME),
+                    })
+                })
+                .collect::<Vec<_>>()
+        ),
+    );
     v
 }
 

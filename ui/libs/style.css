@@ -73,6 +73,21 @@ input[type="checkbox"] { height: 1rem; margin: 0; width: 1rem; }
 .secret .eye:hover { background: var(--hover); color: var(--text); }
 label.check { align-items: center; display: flex; gap: .5rem; }
 
+/* The fold at the foot of a page, shut until somebody wants what is in it. */
+details.part { margin: 2rem 0 1rem; }
+details.part > summary { color: var(--brand); cursor: pointer; font-weight: 500; }
+details.part[open] > summary { margin-bottom: 1rem; }
+/* A door's listing: one table per list method, a tool a row and each of its arguments a row under it. */
+.scroll { overflow-x: auto; }
+table.facts { border-collapse: collapse; font-size: .9rem; width: 100%; }
+table.facts th { color: var(--subtle); font-weight: 500; padding: .35rem .6rem .35rem 0; text-align: left; }
+table.facts td { border-top: 1px solid var(--border); padding: .35rem .6rem .35rem 0; vertical-align: top; }
+table.facts tr.item td { border-top: 2px solid var(--border-strong); }
+table.facts tr:not(.item) td { border-top: 0; padding-top: 0; }
+table.facts td:last-child { width: 55%; }
+.prose { white-space: pre-wrap; }
+code { font-family: ui-monospace, monospace; font-size: .9em; }
+
 /* A tool folded under its title, one of several in a card. */
 details.tool > summary { cursor: pointer; font-size: 1.125rem; font-weight: 500; padding: .5rem 0; }
 details.tool[open] > summary { margin-bottom: .5rem; }

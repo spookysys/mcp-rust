@@ -65,6 +65,8 @@ export class Mcp {
     private watching = new Map<string, (() => void)[]>();
     /** Which protocol the daemon serves. Set once, by `probe`. */
     private modern = true;
+    /** The handshake's result as it came: server info, capabilities, instructions. */
+    handshake: any = {};
 
     constructor(private wire: Wire) {
         wire.onMessage((msg) => this.receive(msg));
@@ -89,7 +91,7 @@ export class Mcp {
      */
     private async probe(): Promise<void> {
         try {
-            await this.request("server/discover", {});
+            this.handshake = await this.request("server/discover", {});
             return;
         } catch (e) {
             // Only the daemon answering means the older build. A closed or timed-out connection has to
@@ -98,7 +100,7 @@ export class Mcp {
             if (!(e instanceof Fault)) throw e;
             this.modern = false;
         }
-        await this.request("initialize", {
+        this.handshake = await this.request("initialize", {
             protocolVersion: OLDER,
             capabilities: {},
             clientInfo: { name: "cockpit", version: "0" },
@@ -106,20 +108,32 @@ export class Mcp {
         this.wire.send({ jsonrpc: "2.0", method: "notifications/initialized" });
     }
 
+    /** Every tool on the door. */
+    tools(): Promise<Tool[]> {
+        return this.list("tools/list", "tools");
+    }
+
     /**
-     * Every tool on the door. The daemon pages its lists, three items to a page, so this follows
-     * `nextCursor` until the daemon stops sending one. Reading only the first page looks correct on a
-     * door with three tools and silently drops the rest on every other door.
+     * Everything of one kind on the door: `tools/list` under `tools`, `resources/list` under
+     * `resources`, `resources/templates/list` under `resourceTemplates`, `prompts/list` under
+     * `prompts`. The daemon pages its lists, three items to a page, so this follows `nextCursor` until
+     * the daemon stops sending one. Reading only the first page looks correct on a door with three
+     * tools and silently drops the rest on every other door.
      */
-    async tools(): Promise<Tool[]> {
-        const tools: Tool[] = [];
+    async list(method: string, key: string): Promise<any[]> {
+        const items: any[] = [];
         let cursor: string | undefined;
         do {
-            const result = await this.request("tools/list", cursor ? { cursor } : {});
-            tools.push(...(result.tools ?? []));
+            const result = await this.request(method, cursor ? { cursor } : {});
+            items.push(...(result[key] ?? []));
             cursor = result.nextCursor;
         } while (cursor);
-        return tools;
+        return items;
+    }
+
+    /** Hang up. A listing that is done has no reason to stay counted as a connection. */
+    close(): void {
+        this.wire.close();
     }
 
     /** Call a tool, and return its text and whether the tool itself counted the call a failure. */
