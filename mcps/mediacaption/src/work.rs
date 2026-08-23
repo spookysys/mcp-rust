@@ -266,6 +266,68 @@ fn counted(items: Vec<Value>) -> Value {
     out
 }
 
+/// Prepare `path` into the item's parts directory and write the `prepared` row. A `Fault` is
+/// recorded on the row and handed back; a broken table is the call's error.
+pub fn prepare_parts(
+    kind: &'static prepare::Kind,
+    sha256: &str,
+    path: &str,
+) -> Result<Option<(String, String)>, String> {
+    let name = Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_owned());
+    let all = settings::all()?;
+    let mut problems = Vec::new();
+    let effective = settings::effective(kind, &all, &mut problems);
+    let dir = parts_dir(kind.name, sha256)?;
+    journal::debug!("prepare kind={} sha256={sha256} path={path}", kind.name);
+    let began = std::time::Instant::now();
+    match prepare::prepare(kind, Path::new(path), &effective.values, &dir) {
+        Ok(parts) => {
+            let mut chosen = json!({});
+            for (field, value) in &effective.values {
+                chosen[*field] = json!(value);
+            }
+            let described: Vec<Value> = parts.iter().map(prepare::Part::describe).collect();
+            let expires = db::insert_prepared(
+                kind.name,
+                sha256,
+                &name,
+                &effective.prompt,
+                &chosen.to_string(),
+                &json!(described).to_string(),
+            )?;
+            journal::info!(
+                "prepared kind={} sha256={sha256} parts={} ms={} expires={expires}",
+                kind.name,
+                parts.len(),
+                began.elapsed().as_millis()
+            );
+            Ok(None)
+        }
+        Err(fault) => {
+            let (class, error) = match fault {
+                prepare::Fault::Rejected(e) => ("rejected", e),
+                prepare::Fault::Blocked(e) => ("blocked", e),
+            };
+            db::record_failure(kind.name, sha256, &name, "prepare", class, &error)?;
+            journal::info!(
+                "prepare failed kind={} sha256={sha256} class={class} error={error}",
+                kind.name
+            );
+            Ok(Some((class.to_owned(), error)))
+        }
+    }
+}
+
+/// What stops the model being asked today: the dialects arrive with the next step of the build.
+/// Until they land, an item that would be asked fails at its step with the slot's own error when
+/// no slot is filled, which is the honest half of the flow.
+fn not_yet() -> String {
+    "this build cannot reach a model yet; the dialects arrive in a later commit".to_owned()
+}
+
 // ---- the bare-door tools ---------------------------------------------------------------------------
 
 /// The five kinds, their settings in force, their prompts, and the tables a setting must come from.
@@ -415,7 +477,20 @@ pub fn caption(ctx: &Ctx) -> Result<Out, String> {
             return Ok(reply(row.as_mut(), kind, sha256, named.path.as_deref()).into());
         }
         if named.path.is_none() {
-            return Ok(reply(row.as_mut(), kind, sha256, None).into());
+            // By hash alone: with kept parts the item could be asked from them; with nothing, the
+            // row as it is tells the client what to do next.
+            let held = row.as_mut().map(|r| parts_present(r)).unwrap_or(false);
+            if !held {
+                return Ok(reply(row.as_mut(), kind, sha256, None).into());
+            }
+            return match settings::slot("now") {
+                Err(e) => {
+                    db::record_failure(kind, sha256, "", "ask", "blocked", &e)?;
+                    let mut row = db::item(kind, sha256)?;
+                    Ok(reply(row.as_mut(), kind, sha256, None).into())
+                }
+                Ok(_) => Err(not_yet()),
+            };
         }
     }
     let path = named.path.as_deref().expect("checked above");
@@ -433,19 +508,24 @@ pub fn caption(ctx: &Ctx) -> Result<Out, String> {
         return Ok(reply(row.as_mut(), kind, &computed, Some(path)).into());
     }
 
-    // From here the call would prepare and ask. A slot nobody filled is the person's to fix, so it
-    // is a failed item, not a refused request.
-    if let Err(e) = settings::slot("now") {
-        journal::info!("caption kind={kind} sha256={computed} blocked: no slot");
-        let mut out = json!({
-            "kind": kind, "sha256": computed, "path": path, "state": "failed",
-            "class": "blocked", "step": "ask", "error": e,
-        });
-        out["needs_original"] =
-            json!(!row.as_mut().map(|r| parts_present(r)).unwrap_or(false));
-        return Ok(out.into());
+    // Prepare, unless the kept parts are still here. Then ask - and a slot nobody filled is the
+    // person's to fix, recorded at step `ask` with the parts kept, so the retry is by hash.
+    let held = row.as_mut().map(|r| parts_present(r)).unwrap_or(false);
+    if !held && prepare_parts(named.kind, &computed, path)?.is_some() {
+        let mut row = db::item(kind, &computed)?;
+        mcp::changed(mcp::STATUS);
+        return Ok(reply(row.as_mut(), kind, &computed, Some(path)).into());
     }
-    Err("this build cannot prepare or ask yet; preparation and the dialects arrive in the next steps".to_owned())
+    match settings::slot("now") {
+        Err(e) => {
+            journal::info!("caption kind={kind} sha256={computed} blocked at ask: no slot");
+            db::record_failure(kind, &computed, "", "ask", "blocked", &e)?;
+            mcp::changed(mcp::STATUS);
+            let mut row = db::item(kind, &computed)?;
+            Ok(reply(row.as_mut(), kind, &computed, Some(path)).into())
+        }
+        Ok(_) => Err(not_yet()),
+    }
 }
 
 /// Many items toward the batch model. The submission itself arrives with the dialect step; what is
@@ -497,33 +577,29 @@ pub fn batch(ctx: &Ctx) -> Result<Out, String> {
             }
             _ => {}
         }
-        if named.path.is_none() {
+        let mut held = row.as_mut().map(|r| parts_present(r)).unwrap_or(false);
+        if named.path.is_none() && !held {
             // By hash alone: submitted only when the daemon holds the parts.
-            let parts = row.as_mut().map(|r| parts_present(r)).unwrap_or(false);
-            if !parts {
-                replies.push(reply(row.as_mut(), kind, &sha256, None));
+            replies.push(reply(row.as_mut(), kind, &sha256, None));
+            continue;
+        }
+        if !held {
+            let path = named.path.as_deref().expect("held or a path");
+            if prepare_parts(named.kind, &sha256, path)?.is_some() {
+                let mut row = db::item(kind, &sha256)?;
+                replies.push(reply(row.as_mut(), kind, &sha256, Some(path)));
                 continue;
             }
+            held = true;
         }
+        let _ = held;
         match settings::slot("batch") {
             Err(e) => {
-                let mut out = json!({
-                    "kind": kind, "sha256": sha256, "state": "failed",
-                    "class": "blocked", "step": "submit", "error": e,
-                });
-                if let Some(path) = &named.path {
-                    out["path"] = json!(path);
-                }
-                out["needs_original"] =
-                    json!(!row.as_mut().map(|r| parts_present(r)).unwrap_or(false));
-                replies.push(out);
+                db::record_failure(kind, &sha256, "", "submit", "blocked", &e)?;
+                let mut row = db::item(kind, &sha256)?;
+                replies.push(reply(row.as_mut(), kind, &sha256, named.path.as_deref()));
             }
-            Ok(_) => {
-                return Err(
-                    "this build cannot prepare or submit yet; preparation and the dialects arrive in the next steps"
-                        .to_owned(),
-                );
-            }
+            Ok(_) => return Err(not_yet()),
         }
     }
     mcp::changed(mcp::STATUS);

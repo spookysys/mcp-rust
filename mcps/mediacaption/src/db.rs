@@ -71,6 +71,14 @@ pub fn now() -> String {
     Stamp::now().iso()
 }
 
+/// How long the parts of one item live, from the moment they are made.
+pub const PARTS_HOURS: i64 = 72;
+
+/// When parts made now run out.
+pub fn expiry() -> String {
+    Stamp::from_unix(Stamp::now().unix() + PARTS_HOURS * 3600).iso()
+}
+
 /// One item row, as stored. Absent columns are `None`, never empty text. The whole schema is
 /// mapped although the reservation and the times are read only from the batching step on, so the
 /// mapping is written once.
@@ -193,6 +201,58 @@ pub fn open_by_provider() -> Result<Vec<(String, i64)>, String> {
             .prepare("SELECT provider, COUNT(*) FROM batch WHERE closed IS NULL GROUP BY provider")?;
         let rows = ask.query_map((), |row| Ok((row.get(0)?, row.get(1)?)))?;
         rows.collect()
+    })
+}
+
+/// The parts directory is complete: write the row that says so. An earlier row for the same item
+/// starts over, its failure and record columns cleared, but its `created` kept.
+pub fn insert_prepared(
+    kind: &str,
+    sha256: &str,
+    name: &str,
+    prompt: &str,
+    settings: &str,
+    parts: &str,
+) -> Result<String, String> {
+    let expires = expiry();
+    with(|conn| {
+        conn.execute(
+            "INSERT INTO item (kind, sha256, name, state, expires, prompt, settings, parts, created, updated)
+             VALUES (?1, ?2, ?3, 'prepared', ?4, ?5, ?6, ?7, ?8, ?8)
+             ON CONFLICT (kind, sha256) DO UPDATE SET
+               name = excluded.name, state = 'prepared', reserved = NULL, batch = NULL,
+               expires = excluded.expires, model = NULL, caption = NULL,
+               step = NULL, class = NULL, error = NULL,
+               prompt = excluded.prompt, settings = excluded.settings, parts = excluded.parts,
+               provider = NULL, dialect = NULL, model_version = NULL,
+               request = NULL, response = NULL, asked = NULL, answered = NULL,
+               updated = excluded.updated",
+            (kind, sha256, name, &expires, prompt, settings, parts, now()),
+        )?;
+        Ok(expires.clone())
+    })
+}
+
+/// Record a failure on an item, making the row when there is none. What the row already holds -
+/// the parts, the expiry, the record columns - stays, because a failure never deletes parts.
+pub fn record_failure(
+    kind: &str,
+    sha256: &str,
+    name: &str,
+    step: &str,
+    class: &str,
+    error: &str,
+) -> Result<(), String> {
+    with(|conn| {
+        conn.execute(
+            "INSERT INTO item (kind, sha256, name, state, step, class, error, created, updated)
+             VALUES (?1, ?2, ?3, 'failed', ?4, ?5, ?6, ?7, ?7)
+             ON CONFLICT (kind, sha256) DO UPDATE SET
+               state = 'failed', step = excluded.step, class = excluded.class,
+               error = excluded.error, updated = excluded.updated",
+            (kind, sha256, name, step, class, error, now()),
+        )?;
+        Ok(())
     })
 }
 

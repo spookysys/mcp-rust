@@ -5,7 +5,9 @@
 //! prompt - is a setting, kept in `settings.json` as an override on the defaults here, so a better
 //! default in a later release reaches everybody who did not override it.
 //!
-//! The ffmpeg work itself lands in this file with the preparation step of the build.
+//! Everything goes through `ffmpeg` and `ffprobe`, spawned the way `mcp::secret` spawns
+//! `secret-tool`: arguments as a list, never a shell, stderr in the error message. The parts are
+//! written into `<dir>.new` and renamed, so a parts directory that exists is complete.
 
 /// One kind: a name, what it accepts, the settings it has with their defaults, and its prompt.
 pub struct Kind {
@@ -149,9 +151,7 @@ pub fn check(field: &str, value: i64, sample_rate: i64) -> Result<(), String> {
 }
 
 /// A person's 1-to-100 quality mapped to mjpeg's `-q:v`, where 2 is best and 31 worst. Stated
-/// because a value passed straight through would mean the opposite. The ffmpeg commands of the
-/// preparation step are its caller; until they land, only the tests read it.
-#[allow(dead_code)]
+/// because a value passed straight through would mean the opposite.
 pub fn jpeg_q(quality: i64) -> i64 {
     2 + ((100 - quality) * 29 + 49) / 99
 }
@@ -175,5 +175,603 @@ mod tests {
         assert!(check("bitrate", 8, 44100).is_err());
         assert!(check("bitrate", 320, 44100).is_ok());
         assert!(check("bitrate", 320, 16000).is_err());
+    }
+
+    // ---- test 9: preparation, against media that ffmpeg itself generates -------------------------
+
+    /// A scratch directory of this test's own, removed when it drops.
+    struct Scratch(std::path::PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Scratch {
+            let dir = std::env::temp_dir().join(format!(
+                "mcp-mediacaption-prepare-{}-{name}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("a scratch dir");
+            Scratch(dir)
+        }
+
+        fn path(&self, name: &str) -> std::path::PathBuf {
+            self.0.join(name)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Generate a piece of media with ffmpeg. The tests need ffmpeg anyway, and a failure here
+    /// names the package.
+    fn media(scratch: &Scratch, name: &str, args: &[&str]) -> std::path::PathBuf {
+        let out = scratch.path(name);
+        let mut all = vec!["-nostdin", "-hide_banner", "-loglevel", "error", "-y"];
+        all.extend_from_slice(args);
+        all.push(out.to_str().expect("UTF-8"));
+        let ran = std::process::Command::new("ffmpeg")
+            .args(&all)
+            .output()
+            .expect("ffmpeg runs; install the ffmpeg package");
+        assert!(
+            ran.status.success(),
+            "ffmpeg could not make {name}: {}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+        out
+    }
+
+    fn kind_named(name: &str) -> &'static Kind {
+        find(name).expect("a kind")
+    }
+
+    /// A two-second clip with sound gives the five frames, inside the clip, and the audio track.
+    #[test]
+    fn a_clip_with_sound_yields_frames_and_audio() {
+        let scratch = Scratch::new("clip");
+        let clip = media(
+            &scratch,
+            "clip.mkv",
+            &[
+                "-f", "lavfi", "-i", "testsrc=d=2:s=320x240", "-f", "lavfi", "-i", "sine=d=2",
+                "-c:v", "mpeg4", "-c:a", "libmp3lame", "-shortest",
+            ],
+        );
+        let kind = kind_named("video");
+        let dir = scratch.path("parts");
+        let parts = prepare(kind, &clip, kind.fields, &dir).expect("prepared");
+        let names: Vec<&str> = parts.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["frame-1.jpg", "frame-2.jpg", "frame-3.jpg", "frame-4.jpg", "frame-5.jpg", "audio.mp3"]
+        );
+        for part in &parts[..5] {
+            assert!(part.width.expect("a width") <= 640, "{part:?}");
+            assert!(dir.join(&part.name).is_file(), "{part:?} is on disk");
+            let label = part.label.as_deref().expect("a label");
+            assert!(label.starts_with("Frame "), "{label}");
+        }
+        assert!(
+            parts[4].label.as_deref().expect("a label").contains("0:02"),
+            "the last frame sits at 1.8 s, inside the clip: {:?}",
+            parts[4].label
+        );
+        assert!(!dir.with_extension("new").exists(), "the .new was renamed away");
+    }
+
+    /// A clip shorter than a second is one frame, because five would land on the same picture.
+    #[test]
+    fn a_sub_second_clip_is_one_frame() {
+        let scratch = Scratch::new("short");
+        let clip = media(
+            &scratch,
+            "short.mkv",
+            &["-f", "lavfi", "-i", "testsrc=d=0.2:s=320x240", "-c:v", "mpeg4"],
+        );
+        let kind = kind_named("video");
+        let parts = prepare(kind, &clip, kind.fields, &scratch.path("parts")).expect("prepared");
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].name, "frame-1.jpg");
+    }
+
+    /// A cover picture attached to an audio file is not a moving picture.
+    #[test]
+    fn an_mp3_with_a_cover_is_not_a_video() {
+        let scratch = Scratch::new("cover");
+        let sound = media(&scratch, "sound.mp3", &["-f", "lavfi", "-i", "sine=d=2"]);
+        let cover = media(
+            &scratch,
+            "cover.png",
+            &["-f", "lavfi", "-i", "color=c=blue:s=64x64", "-frames:v", "1"],
+        );
+        let tagged = scratch.path("tagged.mp3");
+        let ran = std::process::Command::new("ffmpeg")
+            .args([
+                "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                "-i", sound.to_str().expect("UTF-8"), "-i", cover.to_str().expect("UTF-8"),
+                "-map", "0:a", "-map", "1:v", "-c:a", "copy", "-c:v", "png",
+                "-disposition:v:0", "attached_pic", "-id3v2_version", "3",
+                tagged.to_str().expect("UTF-8"),
+            ])
+            .output()
+            .expect("ffmpeg runs");
+        assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
+
+        let kind = kind_named("video");
+        let fault = prepare(kind, &tagged, kind.fields, &scratch.path("parts"))
+            .expect_err("a cover is not a video");
+        match fault {
+            Fault::Rejected(said) => assert!(said.contains("moving"), "{said}"),
+            Fault::Blocked(said) => panic!("wrong class: {said}"),
+        }
+        // The same file under `music` is fine: the audio is real.
+        let music = kind_named("music");
+        let parts = prepare(music, &tagged, music.fields, &scratch.path("music")).expect("audio");
+        assert_eq!(parts[0].name, "audio.mp3");
+    }
+
+    /// A picture under `document` becomes a page, scaled to the document's larger edge.
+    #[test]
+    fn a_picture_under_document_scales_to_a_page() {
+        let scratch = Scratch::new("page");
+        let picture = media(
+            &scratch,
+            "big.png",
+            &["-f", "lavfi", "-i", "color=c=red:s=2560x1440", "-frames:v", "1"],
+        );
+        let kind = kind_named("document");
+        let parts = prepare(kind, &picture, kind.fields, &scratch.path("parts")).expect("a page");
+        assert_eq!(parts[0].name, "page.jpg");
+        assert_eq!(parts[0].width, Some(2048), "{:?}", parts[0]);
+        assert_eq!(parts[0].height, Some(1152), "{:?}", parts[0]);
+    }
+
+    /// A file ffmpeg cannot decode is rejected, and the failed attempt leaves no directory.
+    #[test]
+    fn a_text_file_under_image_is_rejected() {
+        let scratch = Scratch::new("text");
+        let text = scratch.path("notes.txt");
+        std::fs::write(&text, "not a picture").expect("written");
+        let kind = kind_named("image");
+        let dir = scratch.path("parts");
+        let fault = prepare(kind, &text, kind.fields, &dir).expect_err("text is not a picture");
+        assert!(matches!(fault, Fault::Rejected(_)), "{fault:?}");
+        assert!(!dir.exists() && !dir.with_extension("new").exists());
+    }
+}
+
+// ---- the preparation itself ------------------------------------------------------------------------
+
+/// The parts of one item must fit this many bytes together, which is 19 MB after base64, under
+/// Gemini's 20 MB per inline request. The audio bitrate is lowered to fit; see [`fitted_bitrate`].
+pub const SIZE_CAP: u64 = 14 * 1000 * 1000;
+
+/// Why preparation did not happen. `Rejected` is this file with these settings; `Blocked` is
+/// something a person must fix, such as ffmpeg not being installed.
+#[derive(Debug)]
+pub enum Fault {
+    Rejected(String),
+    Blocked(String),
+}
+
+/// One prepared part: what the model will be given, and what `inspect` reports about it.
+#[derive(Debug)]
+pub struct Part {
+    /// The file name inside the parts directory: `image.jpg`, `frame-3.jpg`, `audio.mp3`, ...
+    pub name: String,
+    pub bytes: u64,
+    /// What the wire calls this part. The dialects, next step of the build, are its reader.
+    #[allow(dead_code)]
+    pub mime: &'static str,
+    /// What the model is told this part is, such as `Frame 1 of 5 at 0:12`. `None` for a lone
+    /// part that needs no introduction.
+    pub label: Option<String>,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub duration: Option<f64>,
+    pub sample_rate: Option<i64>,
+    pub channels: Option<i64>,
+    pub bitrate: Option<i64>,
+}
+
+impl Part {
+    /// The entry `inspect` shows for this part.
+    pub fn describe(&self) -> serde_json::Value {
+        let mut out = mcp::json!({ "name": self.name, "bytes": self.bytes });
+        for (key, value) in [("width", self.width), ("height", self.height)] {
+            if let Some(value) = value {
+                out[key] = mcp::json!(value);
+            }
+        }
+        if let Some(duration) = self.duration {
+            out["duration"] = mcp::json!((duration * 10.0).round() / 10.0);
+        }
+        for (key, value) in [
+            ("sample_rate", self.sample_rate),
+            ("channels", self.channels),
+            ("bitrate", self.bitrate),
+        ] {
+            if let Some(value) = value {
+                out[key] = mcp::json!(value);
+            }
+        }
+        out
+    }
+}
+
+/// Run one command, with stderr in the error. A binary that is not there is `Blocked` naming the
+/// package, because no retry can install ffmpeg.
+fn run(binary: &str, args: &[&str]) -> Result<Vec<u8>, Fault> {
+    let out = std::process::Command::new(binary)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                Fault::Blocked(format!("`{binary}` is not installed; install the ffmpeg package"))
+            } else {
+                Fault::Blocked(format!("cannot run {binary}: {e}"))
+            }
+        })?;
+    if !out.status.success() {
+        let said = String::from_utf8_lossy(&out.stderr);
+        return Err(Fault::Rejected(format!(
+            "{binary}: {}",
+            said.trim().lines().last().unwrap_or("failed with no message")
+        )));
+    }
+    Ok(out.stdout)
+}
+
+/// The flags every ffmpeg call carries: no stdin to stall on, no banner, errors only, overwrite.
+const FFMPEG: &[&str] = &["-nostdin", "-hide_banner", "-loglevel", "error", "-y"];
+
+fn ffmpeg(args: &[&str]) -> Result<(), Fault> {
+    let mut all: Vec<&str> = FFMPEG.to_vec();
+    all.extend_from_slice(args);
+    mcp::journal::trace!("ffmpeg {}", all.join(" "));
+    run("ffmpeg", &all).map(|_| ())
+}
+
+/// What ffprobe says about a file: the streams and the duration.
+struct Probed {
+    /// A video stream that is a moving picture; a cover picture (`attached_pic`) does not count.
+    video: bool,
+    /// Any picture at all, cover included, decodable as a frame.
+    picture: bool,
+    audio: bool,
+    duration: Option<f64>,
+}
+
+fn probe(path: &std::path::Path) -> Result<Probed, Fault> {
+    let text = path.to_str().ok_or_else(|| {
+        Fault::Rejected(format!("`{}` is not a UTF-8 path", path.display()))
+    })?;
+    let out = run(
+        "ffprobe",
+        &[
+            "-v", "error", "-print_format", "json", "-show_format", "-show_streams", text,
+        ],
+    )?;
+    let parsed: serde_json::Value = serde_json::from_slice(&out)
+        .map_err(|e| Fault::Rejected(format!("ffprobe answered something that is not JSON: {e}")))?;
+    let mut probed = Probed {
+        video: false,
+        picture: false,
+        audio: false,
+        duration: parsed["format"]["duration"]
+            .as_str()
+            .and_then(|d| d.parse().ok()),
+    };
+    for stream in parsed["streams"].as_array().map(Vec::as_slice).unwrap_or_default() {
+        match stream["codec_type"].as_str() {
+            Some("video") => {
+                probed.picture = true;
+                if stream["disposition"]["attached_pic"].as_i64().unwrap_or(0) == 0 {
+                    probed.video = true;
+                }
+                if probed.duration.is_none() {
+                    probed.duration = stream["duration"].as_str().and_then(|d| d.parse().ok());
+                }
+            }
+            Some("audio") => {
+                probed.audio = true;
+                if probed.duration.is_none() {
+                    probed.duration = stream["duration"].as_str().and_then(|d| d.parse().ok());
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(probed)
+}
+
+/// The width and height of a written picture, for the part's record.
+fn picture_size(path: &std::path::Path) -> (Option<i64>, Option<i64>) {
+    let Some(text) = path.to_str() else {
+        return (None, None);
+    };
+    let Ok(out) = run(
+        "ffprobe",
+        &[
+            "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
+            "-print_format", "json", text,
+        ],
+    ) else {
+        return (None, None);
+    };
+    let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap_or_default();
+    let stream = &parsed["streams"][0];
+    (stream["width"].as_i64(), stream["height"].as_i64())
+}
+
+/// The largest bitrate the table allows that still fits the budget, or `None` when even the floor
+/// does not fit. The floor is 16 kbit/s where the kind's default says speech, 32 where music.
+fn fitted_bitrate(wanted: i64, sample_rate: i64, floor: i64, budget: u64, duration: f64) -> Option<i64> {
+    let ceiling = (budget as f64 * 8.0 / duration.max(0.1) / 1000.0) as i64;
+    let fitted = bitrates(sample_rate)
+        .iter()
+        .rev()
+        .find(|&&rate| rate <= wanted.min(ceiling).max(0))
+        .copied()?;
+    (fitted >= floor).then_some(fitted)
+}
+
+/// A settings lookup for the values `prepare` was handed.
+fn setting(values: &[(&str, i64)], name: &str) -> i64 {
+    values
+        .iter()
+        .find(|(field, _)| *field == name)
+        .map(|(_, value)| *value)
+        .unwrap_or_else(|| panic!("`{name}` missing from the settings handed in"))
+}
+
+/// The scale filter: fit the longest edge under `long_edge`, and never upscale. The `min` against
+/// the input size is what stops a small picture from being blown up to the box.
+fn scaled(long_edge: i64) -> String {
+    format!("scale=min(iw\\,{long_edge}):min(ih\\,{long_edge}):force_original_aspect_ratio=decrease")
+}
+
+/// `mm:ss` for a frame's instant, the way its label says it.
+fn clock(seconds: f64) -> String {
+    let whole = seconds.round() as i64;
+    format!("{}:{:02}", whole / 60, whole % 60)
+}
+
+/// Prepare one file into `dir`: run the kind's routine into `<dir>.new`, then rename, so a parts
+/// directory that exists is complete. `values` is the kind's settings in force.
+pub fn prepare(
+    kind: &'static Kind,
+    path: &std::path::Path,
+    values: &[(&str, i64)],
+    dir: &std::path::Path,
+) -> Result<Vec<Part>, Fault> {
+    let fresh = dir.with_extension("new");
+    // A `.new` left by a crash is an incomplete attempt; preparation starts over.
+    let _ = std::fs::remove_dir_all(&fresh);
+    std::fs::create_dir_all(&fresh)
+        .map_err(|e| Fault::Blocked(format!("cannot make {}: {e}", fresh.display())))?;
+
+    let made = build(kind, path, values, &fresh);
+    if made.is_err() {
+        let _ = std::fs::remove_dir_all(&fresh);
+    }
+    let parts = made?;
+
+    let total: u64 = parts.iter().map(|part| part.bytes).sum();
+    if total > SIZE_CAP {
+        let _ = std::fs::remove_dir_all(&fresh);
+        return Err(Fault::Rejected(format!(
+            "the parts come to {total} bytes together, over the {SIZE_CAP} cap"
+        )));
+    }
+
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::rename(&fresh, dir)
+        .map_err(|e| Fault::Blocked(format!("cannot move the parts into place: {e}")))?;
+    Ok(parts)
+}
+
+/// The kind's routine, writing into `into`. Only [`prepare`] calls this; the rename is its job.
+fn build(
+    kind: &'static Kind,
+    path: &std::path::Path,
+    values: &[(&str, i64)],
+    into: &std::path::Path,
+) -> Result<Vec<Part>, Fault> {
+    let text = path
+        .to_str()
+        .ok_or_else(|| Fault::Rejected(format!("`{}` is not a UTF-8 path", path.display())))?;
+    let probed = probe(path)?;
+
+    match kind.name {
+        "image" => {
+            if !probed.picture {
+                return Err(Fault::Rejected("no picture in this file".to_owned()));
+            }
+            let out = into.join("image.jpg");
+            picture(text, &out, setting(values, "long_edge"), setting(values, "quality"))?;
+            Ok(vec![part_of_picture(&out, "image.jpg", None)])
+        }
+        "document" => {
+            // A PDF goes unchanged: the model reads its text, and re-rendering pages would only
+            // lose it. Anything else must decode as a picture of a page.
+            let mut head = [0u8; 5];
+            let is_pdf = std::fs::File::open(path)
+                .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head))
+                .is_ok()
+                && &head == b"%PDF-";
+            if is_pdf {
+                let out = into.join("document.pdf");
+                std::fs::copy(path, &out)
+                    .map_err(|e| Fault::Blocked(format!("cannot copy the PDF: {e}")))?;
+                let bytes = out.metadata().map(|m| m.len()).unwrap_or(0);
+                if bytes > SIZE_CAP {
+                    return Err(Fault::Rejected(format!(
+                        "the PDF is {bytes} bytes, over the {SIZE_CAP} cap"
+                    )));
+                }
+                return Ok(vec![Part {
+                    name: "document.pdf".to_owned(),
+                    bytes,
+                    mime: "application/pdf",
+                    label: None,
+                    width: None, height: None, duration: None,
+                    sample_rate: None, channels: None, bitrate: None,
+                }]);
+            }
+            if !probed.picture {
+                return Err(Fault::Rejected(
+                    "not a PDF and not a picture; a document is one of the two".to_owned(),
+                ));
+            }
+            let out = into.join("page.jpg");
+            picture(text, &out, setting(values, "long_edge"), setting(values, "quality"))?;
+            Ok(vec![part_of_picture(&out, "page.jpg", None)])
+        }
+        "speech" | "music" => {
+            if !probed.audio {
+                return Err(Fault::Rejected("no audio stream in this file".to_owned()));
+            }
+            let duration = probed.duration.ok_or_else(|| {
+                Fault::Rejected("this file does not say how long it is".to_owned())
+            })?;
+            let floor = if kind.name == "music" { 32 } else { 16 };
+            let audio = encode_audio(text, into, values, floor, SIZE_CAP, duration)?;
+            Ok(vec![audio])
+        }
+        "video" => {
+            if !probed.video {
+                return Err(Fault::Rejected(
+                    "no moving picture in this file, only a cover".to_owned(),
+                ));
+            }
+            let duration = duration_or_counted(text, probed.duration)?;
+            // A clip shorter than a second is one frame; nothing is taken at the very end, where
+            // a seek writes nothing.
+            let frames = if duration < 1.0 { 1 } else { setting(values, "frames") };
+            let long_edge = setting(values, "long_edge");
+            let quality = setting(values, "quality");
+            let mut parts = Vec::new();
+            for i in 0..frames {
+                let at = (i as f64 + 0.5) / frames as f64 * duration;
+                let name = format!("frame-{}.jpg", i + 1);
+                let out = into.join(&name);
+                ffmpeg(&[
+                    "-ss", &format!("{at:.3}"), "-i", text, "-frames:v", "1",
+                    "-vf", &scaled(long_edge), "-q:v", &jpeg_q(quality).to_string(),
+                    out.to_str().expect("made from UTF-8"),
+                ])?;
+                parts.push(part_of_picture(
+                    &out,
+                    &name,
+                    Some(format!("Frame {} of {frames} at {}", i + 1, clock(at))),
+                ));
+            }
+            if probed.audio {
+                let frames_bytes: u64 = parts.iter().map(|part| part.bytes).sum();
+                let budget = SIZE_CAP.saturating_sub(frames_bytes);
+                let mut audio = encode_audio(text, into, values, 16, budget, duration)?;
+                audio.label = Some("The audio track".to_owned());
+                parts.push(audio);
+            }
+            Ok(parts)
+        }
+        _ => unreachable!("the five kinds are fixed"),
+    }
+}
+
+/// Scale and encode one picture, first frame only, so an animation gives its first frame instead
+/// of an error.
+fn picture(from: &str, to: &std::path::Path, long_edge: i64, quality: i64) -> Result<(), Fault> {
+    ffmpeg(&[
+        "-i", from, "-frames:v", "1", "-vf", &scaled(long_edge),
+        "-q:v", &jpeg_q(quality).to_string(),
+        to.to_str().expect("made from UTF-8"),
+    ])
+}
+
+fn part_of_picture(path: &std::path::Path, name: &str, label: Option<String>) -> Part {
+    let (width, height) = picture_size(path);
+    Part {
+        name: name.to_owned(),
+        bytes: path.metadata().map(|m| m.len()).unwrap_or(0),
+        mime: "image/jpeg",
+        label,
+        width, height, duration: None,
+        sample_rate: None, channels: None, bitrate: None,
+    }
+}
+
+/// Encode the audio track as `audio.mp3`, lowering the bitrate to fit `budget` down to `floor`.
+fn encode_audio(
+    from: &str,
+    into: &std::path::Path,
+    values: &[(&str, i64)],
+    floor: i64,
+    budget: u64,
+    duration: f64,
+) -> Result<Part, Fault> {
+    let channels = setting(values, "channels");
+    let sample_rate = setting(values, "sample_rate");
+    let wanted = setting(values, "bitrate");
+    let bitrate = fitted_bitrate(wanted, sample_rate, floor, budget, duration).ok_or_else(|| {
+        Fault::Rejected(format!(
+            "{:.0} s of audio does not fit the {budget} byte budget even at {floor} kbit/s; \
+             this recording is too long",
+            duration
+        ))
+    })?;
+    let out = into.join("audio.mp3");
+    ffmpeg(&[
+        "-i", from, "-vn", "-ac", &channels.to_string(), "-ar", &sample_rate.to_string(),
+        "-b:a", &format!("{bitrate}k"), "-codec:a", "libmp3lame",
+        out.to_str().expect("made from UTF-8"),
+    ])?;
+    Ok(Part {
+        name: "audio.mp3".to_owned(),
+        bytes: out.metadata().map(|m| m.len()).unwrap_or(0),
+        mime: "audio/mpeg",
+        label: None,
+        width: None, height: None,
+        duration: Some(duration),
+        sample_rate: Some(sample_rate),
+        channels: Some(channels),
+        bitrate: Some(bitrate),
+    })
+}
+
+/// The duration, counted the slow way when the container does not say: a stream written by a live
+/// source reports none, and the frames are then counted once.
+fn duration_or_counted(text: &str, said: Option<f64>) -> Result<f64, Fault> {
+    if let Some(duration) = said {
+        return Ok(duration);
+    }
+    let out = run(
+        "ffprobe",
+        &[
+            "-v", "error", "-select_streams", "v:0", "-count_frames",
+            "-show_entries", "stream=nb_read_frames,avg_frame_rate",
+            "-print_format", "json", text,
+        ],
+    )?;
+    let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap_or_default();
+    let stream = &parsed["streams"][0];
+    let frames: f64 = stream["nb_read_frames"]
+        .as_str()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0.0);
+    let rate = stream["avg_frame_rate"]
+        .as_str()
+        .and_then(|r| r.split_once('/'))
+        .and_then(|(a, b)| Some(a.parse::<f64>().ok()? / b.parse::<f64>().ok()?))
+        .filter(|r| r.is_finite() && *r > 0.0);
+    match rate {
+        Some(rate) if frames > 0.0 => Ok(frames / rate),
+        _ => Err(Fault::Rejected(
+            "this file does not say how long it is, and its frames cannot be counted".to_owned(),
+        )),
     }
 }
