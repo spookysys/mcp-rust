@@ -909,7 +909,8 @@ and fail naming the package when it is missing. Where a test needs time to have 
    fake see one listing behind it. `caption` on a batched item whose batch the fake lists as ended
    answers the batch's caption, and the fake's `generateContent` endpoint is reached zero times; on
    a batch the fake lists as running, `caption` asks the `now` model, answers `done`, and the batch
-   stays open.
+   stays open; a batch polled within the last 60 s is not polled again: `caption` asks at once and
+   the fake sees no listing.
 8. Failures: the fake refuses the connection twice then answers, and `caption` returns `done`; the
    fake holds its answer past the daemon's limit (set short for the test), and the call returns
    `failed`, `transient`, with the fake reached once; the fake answers 401, the call returns
@@ -918,7 +919,8 @@ and fail naming the package when it is missing. Where a test needs time to have 
    alone, gets `batched`, and then `done` from `lookup` once the fake ends the batch. That is the
    client's whole reason to delete early. A poll that gets 503 leaves the items `batched` with a
    `problem` and the batch row's `problem` set; the next working poll clears it; a poll that gets
-   404 closes the batch and fails its items `transient` at `collect`. `discard` on a
+   404 closes the batch and fails its items `transient` at `collect`; a `caption` on a batched item
+   whose in-line poll gets 503 still asks the `now` model and answers `done`. `discard` on a
    failed item removes its parts and the row then says `needs_original: true`; `batch` with the hash
    alone then answers `failed` with `needs_original: true` rather than submitting; `discard` with
    `drop_caption` on a `done` item makes `lookup` say `missing`. A row whose `expires` is set into
@@ -935,8 +937,10 @@ and fail naming the package when it is missing. Where a test needs time to have 
     waits, answers `missing`, `working`, or `done` depending on when it read the row, and never
     anything else. A second case: `batch` prepares an item and, before it submits (the fake holds
     the submit), `caption` takes the reservation and asks the fake; the batch then submits nothing
-    for it, and the item is `done`, not `batched`. `Conn`'s read timeout turns a deadlock into a
-    named failure.
+    for it, and the item is `done`, not `batched`. A third case: `caption` on a batched item while
+    another call's poll of that batch is fetching the results (the fake holds them); `caption`
+    waits, answers the batch's caption, and the `now` endpoint is reached zero times. `Conn`'s read
+    timeout turns a deadlock into a named failure.
 11. `forget` on a claimed item waits and then removes it; `forget` on a `done` item removes the
     row, and the next `caption` reaches the fake again.
 12. Closed loops: the fake answers 400, the item is `failed` with `class: rejected`,
