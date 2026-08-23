@@ -83,6 +83,7 @@ page's convention: `add_<record>`, `update_<record>`, and a verb per button.
 | `test_provider` | reads, networked | `provider`, `model`. Sends one short text request and reports the answer or the failure class. Waits 20 s at most. |
 | `remove_provider` | destroys | `provider`. Refuses while the provider has an open batch, naming the count and `collect`: the provider holds paid answers nobody could fetch afterwards. Otherwise removes it, clears its key from the keyring, and empties any slot that named it. |
 | `update_slot` | writes | `slot` (enum `now`, `batch`), `provider`, `model`. The model must be in the provider's list. |
+| `set_journal` | writes | `level` (enum `info`, `debug`, `trace`). How much the daemon writes to its journal (section 7); errors and warnings are always written. Stored with the settings, applied at once. |
 | `collect` | writes, networked | Starts a poll of every open batch now, behind its answer, and answers with the counts of providers and batches. What the polls find lands on the status card, which the page watches. The page's "Check batches" button. |
 | `list_work` | reads | Items by state: `batched`, `failed`, and the last `done`. For the page. |
 | `forget` | destroys | `kind`, `sha256`. Deletes the row and its parts, so the next request does the work again. |
@@ -630,6 +631,30 @@ the answer, and a 5xx that took minutes to arrive are reported at once: the prov
 have the request, and a 10-minute wait repeated three times would hold the caller for half an hour.
 `net::http` says which of the two a failure was.
 
+### The journal
+
+Much of this daemon works where no reply can carry the story: polls behind answers, waits on
+claims, retries between attempts. The journal is the record a person searches when one of those
+went wrong. The daemon writes one line per event to stderr, systemd files it, and
+`journalctl --user -u mcp-mediacaption` reads it back.
+
+- A line is a short verb and then `key=value` pairs: `ask provider=Gemini kind=image
+  sha256=9f86... ms=2140`. It carries the ids it has (`call`, `kind`, `sha256`, `batch`,
+  `provider`, `step`), and the hash is written in full, so the hash in a reply finds every line of
+  that item's story.
+- Each line starts with the `<N>` priority prefix from sd-daemon(3). journald files it under that
+  priority and `journalctl -p` filters by it, so no crate, no log file, and no rotation is needed:
+  the journal already does storage, timestamps, and search.
+- `error` and `warning` are always written; a poll or collect that fails in the background writes a
+  `warning` naming the batch, because nobody reads its reply. The `journal` setting gates the rest.
+  `info`, the default, is a call's start and end, every state change of an item and a batch, and
+  every submit, poll, and collect with its counts. `debug` adds the claims taken, released, and
+  waited for, the reservations taken and stolen, and the retry and poll decisions, the skips
+  included. `trace` adds request URLs with their durations and the ffmpeg command lines.
+- Never in the journal, at any level: a key, a caption, a prompt, a request or response body, or
+  the bytes of a file. The row records those for `inspect`. The journal says what happened, never
+  what the data was.
+
 A panic in a tool is a failed call, as everywhere in this repo. A poisoned lock stops the daemon.
 
 ## 8. Storage
@@ -643,16 +668,18 @@ A panic in a tool is a failed call, as everywhere in this repo. A poisoned lock 
                 "url": "https://generativelanguage.googleapis.com/v1beta",
                 "models": ["gemini-2.5-flash", "gemini-2.5-pro"]}],
  "slots": {"now":   {"provider": "Gemini", "model": "gemini-2.5-flash"},
-           "batch": {"provider": "Gemini", "model": "gemini-2.5-flash"}}}
+           "batch": {"provider": "Gemini", "model": "gemini-2.5-flash"}},
+ "journal": "debug"}
 ```
 
 `kinds` holds only what a person changed; every other field is the shipped default, so a new
 default in a later release reaches everybody who did not override it, and `reset_kind` is "remove
-the entry". A missing file means every default and no provider.
+the entry". A missing file means every default and no provider; a missing `journal` means `info`.
 
 Validation on read follows `mcps/imap/src/accounts.rs`, with one difference. A file that does not
 parse, or a provider with a required field missing, is an error naming the path, never an empty
-default. A kind field that is out of range, or a slot that names a provider or model that is gone,
+default. A kind field that is out of range, a journal level that is not one of the three, or a slot
+that names a provider or model that is gone,
 is a `problem` on the status card, and the default (or no slot) is used in the meantime, so that
 `update_kind`, `reset_kind`, and `update_slot` can repair it. The tools meant to fix a setting must
 not be the ones a bad setting stops.
@@ -719,7 +746,8 @@ remaining tool, all from the schemas. So the page is decided by the status card 
 - The status card lists `providers` (each with `provider`, `dialect`, `url`, `models`, and `key:
   true|false` or `keyring: <reason>`), `kinds` (each with `kind`, its settings, its prompt, and
   `changed`, the names of the fields that differ from the default), and `slots` (each with `slot`,
-  `provider`, `model`), plus `items` with counts per state, `open_batches`, `problem` when the
+  `provider`, `model`), plus `items` with counts per state, `open_batches`, `journal` (the level
+  in force), `problem` when the
   settings have a fault, and `ffmpeg` (checked at each read; a `which` is cheap). All of it comes from
   the settings and one SQLite count; nothing on the card touches the network.
 - A record's fields carry the names the update tool takes (`url`, `models`, `long_edge`, ...), so
@@ -731,6 +759,8 @@ remaining tool, all from the schemas. So the page is decided by the status card 
   and Test and Remove buttons. `kinds` gets a panel with the form (`update_kind`) and a Reset button.
   `slots` gets a panel with the form (`update_slot`).
 - `collect`, `list_work`, and `forget` go under the heading "Work" (`Tool::grouped("Work")`).
+- `set_journal` goes under the heading "Logging", and its card says where the journal is read:
+  Cockpit's own log viewer, or `journalctl --user -u mcp-mediacaption`.
 - The foot of the page lists what each door serves, as every page here does.
 
 Two small things in `ui/libs`: `form.ts` gains a `format: "multiline"` branch that renders a
@@ -765,7 +795,7 @@ door or the page.
 
 The backend is a literal and a function, and where it needs more, the lib is what changes
 (AGENTS.md). "Changes outside the backend", under Implementation below, names each change exactly:
-`net::http`, `net::hash`, `mcp::testing::Conn`, `ui/libs/form.ts`, and AGENTS.md itself.
+`net::http`, `net::hash`, `mcp::journal`, `mcp::testing`, `ui/libs/form.ts`, and AGENTS.md itself.
 
 ---
 
@@ -834,9 +864,15 @@ of every reply, never sent as `null`; the harness refuses a null anywhere in a m
    comment says so.
 3. **`mcps/libs/src/testing.rs`**: `Conn` sets a 60 s read timeout on its socket, so a
    deadlock in a backend fails the test naming the request that got no reply instead of hanging the
-   suite under the `Alone` mutex.
-4. **`ui/libs/form.ts`** and **`style.css`**: the `multiline` branch and its rule.
-5. **`AGENTS.md`**: a Layout bullet for `mcps/mediacaption/`; under Dependencies, one paragraph for
+   suite under the `Alone` mutex. `Daemon` pipes the child's stderr to a file in its private
+   runtime directory: `Daemon::stderr()` reads it for test 14, and a test that fails still prints
+   it, so a backtrace reaches the person as it does today.
+4. **`mcps/libs/src/journal.rs`** (new): the journal writer of section 7. The level sits in an
+   `AtomicU8` behind `journal::set`, and `error!`, `warn!`, `info!`, `debug!`, and `trace!` write
+   one `<N>`-prefixed line to stderr; a gated level costs one atomic load and formats nothing. It
+   is in the lib because every backend has the same journal.
+5. **`ui/libs/form.ts`** and **`style.css`**: the `multiline` branch and its rule.
+6. **`AGENTS.md`**: a Layout bullet for `mcps/mediacaption/`; under Dependencies, one paragraph for
    `rusqlite` (bundled SQLite; the table is the product, it needs queries by state and by batch, and
    a JSON file rewritten on every caption is not that) and one sentence for `ring` named directly.
    `cargo tree -e normal -i syn` must stay empty; `bundled` needs a C compiler, which the repo
@@ -846,11 +882,11 @@ of every reply, never sent as `null`; the harness refuses a null anywhere in a m
 ## Order of work
 
 1. `net`: `hash.rs`, `Client::bare`, `patient`, `Failure`, the user agent. Unit tests for the hash
-   vectors. `testing.rs`: the read timeout.
+   vectors. `mcps/libs`: `journal.rs`; `testing.rs`: the read timeout and the stderr file.
 2. `settings.rs` + `db.rs` + `main.rs` with the admin tools and status, no network. Tests 1-5.
 3. `prepare.rs`. Test 9.
 4. `dialect.rs`, `gemini.rs`, `openai.rs`, `work.rs`, the bare-door tools, `collect`. `tests/fake.rs`.
-   Tests 6-8, 10-13.
+   Tests 6-8, 10-14.
 5. `ui/mediacaption/`, the `form.ts` branch.
 6. `AGENTS.md`, this file where building taught something, `cargo xtask install mediacaption`,
    `cargo xtask verify`.
@@ -953,6 +989,11 @@ and fail naming the package when it is missing. Where a test needs time to have 
     "image.jpg"}` and no base64 anywhere, the fake's response with its `null` fields left out, the
     `model_version` the fake put in it, and `asked` before `answered`; on a failed item it returns
     the failed attempt; on an unknown hash it answers `missing`.
+14. The journal: at the default level, a `caption` call writes its start and the change to
+    `done`, and no claim line; after `set_journal` to `debug` the same flow writes the claim
+    lines, and the status card shows the level; back at `info` they stop; the level survives a
+    restart of the daemon. At `trace`, the whole journal of a `caption` run contains neither the
+    caption text, nor the prompt, nor any base64 of the parts.
 
 Then: `cargo xtask install mediacaption`, open the Cockpit page, add a real Gemini provider with
 its key and a model, choose it for both slots, and
