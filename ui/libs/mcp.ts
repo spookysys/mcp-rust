@@ -101,8 +101,20 @@ export class Mcp {
         this.wire.send({ jsonrpc: "2.0", method: "notifications/initialized" });
     }
 
+    /**
+     * Every tool on the door. The daemon pages its lists, three items to a page, so this follows
+     * `nextCursor` until the daemon stops sending one. Reading only the first page looks correct on a
+     * door with three tools and silently drops the rest on every other door.
+     */
     async tools(): Promise<Tool[]> {
-        return (await this.request("tools/list", {})).tools ?? [];
+        const tools: Tool[] = [];
+        let cursor: string | undefined;
+        do {
+            const result = await this.request("tools/list", cursor ? { cursor } : {});
+            tools.push(...(result.tools ?? []));
+            cursor = result.nextCursor;
+        } while (cursor);
+        return tools;
     }
 
     /** Call a tool, and return its text and whether the tool itself counted the call a failure. */
