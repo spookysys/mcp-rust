@@ -649,7 +649,7 @@ const ADMIN_TOOLS: &[Tool] = &[
                     "folder": { "type": "string", "description": "Which folder. Defaults to INBOX." },
                     "confidence": { "type": "string", "enum": ["high", "medium", "low"], "description": "The weakest reason worth deleting on. Default high." },
                     "limit": { "type": "integer", "description": "How many of the newest to check. Default 500." },
-                    "preview": { "type": "boolean", "description": "true, the default, shows what would go. false deletes." },
+                    "preview": { "type": "boolean", "default": true, "description": "true, the default, shows what would go. false deletes." },
                 },
             })
         },
@@ -671,7 +671,7 @@ const ADMIN_TOOLS: &[Tool] = &[
                     "account": { "type": "string", "description": "Which account, by id or name." },
                     "folder": { "type": "string", "description": "Which folder. Defaults to INBOX." },
                     "domain": { "type": "string", "description": "The domain, such as newsletter.example.org." },
-                    "preview": { "type": "boolean", "description": "true, the default, shows what would go. false deletes." },
+                    "preview": { "type": "boolean", "default": true, "description": "true, the default, shows what would go. false deletes." },
                 },
                 "required": ["domain"],
             })
@@ -699,7 +699,7 @@ const ADMIN_TOOLS: &[Tool] = &[
                     "subject": { "type": "string", "description": "Text in the subject." },
                     "since": { "type": "string", "description": "On or after this date, as 2026-08-21. A date with no zone means the day here." },
                     "before": { "type": "string", "description": "Before this date, as 2026-08-21." },
-                    "preview": { "type": "boolean", "description": "true, the default, shows what would go. false deletes." },
+                    "preview": { "type": "boolean", "default": true, "description": "true, the default, shows what would go. false deletes." },
                 },
             })
         },

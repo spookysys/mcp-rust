@@ -23,6 +23,8 @@ export interface Schema {
     description?: string;
     format?: string;
     enum?: string[];
+    items?: Schema;
+    default?: unknown;
 }
 
 const MODERN = "2026-07-28";
