@@ -290,8 +290,8 @@ impl Dav {
         Ok(objects_in(&answer))
     }
 
-    /// Create or replace one object, and return the ETag the server gave it.
-    pub fn put(&mut self, href: &Url, ics: &str, only: Only) -> Result<Option<String>, String> {
+    /// Create or replace one object.
+    pub fn put(&mut self, href: &Url, ics: &str, only: Only) -> Result<(), String> {
         let condition = match &only {
             Only::IfAbsent => vec![("If-None-Match", "*")],
             Only::IfUnchanged(etag) => vec![("If-Match", etag.as_str())],
@@ -302,7 +302,7 @@ impl Dav {
 
         let response = self.request("PUT", href, &headers, Some(ics))?;
         match response.status {
-            200 | 201 | 204 => Ok(response.header("etag").map(str::to_owned)),
+            200 | 201 | 204 => Ok(()),
             412 => Err(match only {
                 Only::IfAbsent => "something with that identifier is already in this calendar".to_owned(),
                 _ => "somebody else changed this since it was read; read it again and re-apply the change"
@@ -350,10 +350,15 @@ impl Dav {
         headers: &[(&str, &str)],
         body: Option<&str>,
     ) -> Result<Response, String> {
-        let mut all = vec![("Content-Type", "application/xml; charset=utf-8")];
-        // A caller's own Content-Type wins: PUT sends iCalendar, not XML. Later entries are what the
-        // server reads last, and every server here takes the last one.
-        all.extend(headers);
+        // Every request here carries XML except a PUT, which says so itself. A header may appear once,
+        // so the default is added only when the caller gave none.
+        let mut all = headers.to_vec();
+        if !headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        {
+            all.push(("Content-Type", "application/xml; charset=utf-8"));
+        }
         self.client.request(method, url, &all, body)
     }
 }
@@ -426,10 +431,9 @@ fn objects_in(answer: &Node) -> Vec<Object> {
             }
             Some(Object {
                 href: href.to_owned(),
-                // ETags are quoted on the wire, and a weak one carries a `W/` this has no use for.
-                etag: prop
-                    .text_of("getetag")
-                    .map(|etag| etag.trim_start_matches("W/").trim_matches('"').to_owned()),
+                // An entity tag is opaque, quotes and `W/` included: it goes back to the server in
+                // `If-Match` exactly as it came, or the server does not recognise its own tag.
+                etag: prop.text_of("getetag").map(|etag| etag.trim().to_owned()),
                 data: data.to_owned(),
             })
         })
@@ -537,7 +541,10 @@ mod tests {
     }
 
     #[test]
-    fn an_etag_loses_its_quotes_and_its_weak_marker() {
+    /// RFC 7232 makes `If-Match` a quoted entity-tag, and sabre/dav and Radicale compare the header
+    /// to their quoted tag byte for byte. Stripping the quotes once made every conditional update
+    /// answer 412.
+    fn an_etag_keeps_its_quotes_and_its_weak_marker() {
         let answer = xml::parse(
             "<multistatus><response><href>/c/x.ics</href><propstat><prop>\
              <getetag>W/&quot;abc123&quot;</getetag>\
@@ -547,7 +554,7 @@ mod tests {
         .expect("a multistatus");
         let objects = objects_in(&answer);
         assert_eq!(objects.len(), 1);
-        assert_eq!(objects[0].etag.as_deref(), Some("abc123"));
+        assert_eq!(objects[0].etag.as_deref(), Some("W/\"abc123\""));
         assert_eq!(objects[0].href, "/c/x.ics");
     }
 
