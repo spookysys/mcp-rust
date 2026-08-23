@@ -1265,7 +1265,7 @@ demo-admin: /home/you/.local/bin/mcpcat demo-admin - ✘ Failed to connect — -
     fn an_opencode_listing_is_read_per_door() {
         let said = plain(OPENCODE);
         assert_eq!(read_opencode(&said, "sessions"), "connected");
-        assert_eq!(read_opencode(&said, "never-added"), "not registered");
+        assert_eq!(read_opencode(&said, "never-added"), "not listed");
 
         // The reason must survive, and arrive without the box the listing is drawn in.
         let refused = read_opencode(&said, "demo-admin");
