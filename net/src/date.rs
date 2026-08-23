@@ -1,8 +1,14 @@
-//! One instant, and the four ways the servers here write one down.
+//! An instant, a date, and the ways the servers here write each one down.
 //!
 //! A mail `Date:` header is RFC 5322, an IMAP `INTERNALDATE` is its own thing, iCalendar writes
 //! `20260821T143000Z`, and every tool argument in this workspace is ISO 8601. They are the same instant
 //! in four spellings, so they share one type: [`Stamp`], a civil date and time in UTC.
+//!
+//! A date is a different thing. The day a whole-day event is on, or the day a mail search starts from,
+//! has no time and no zone: it is the same day in every zone. So it has its own type, [`Date`], and
+//! [`When`] is the one-or-the-other a tool argument or an iCalendar value can be. Turning a date into
+//! an instant, or an instant into a date, needs a zone, and that is done in [`crate::tz`], not here.
+//! Doing it here was how every whole-day event came out a day early east of UTC.
 //!
 //! Nothing in this file knows about zones. A parser reads the offset a sender wrote and applies it, so
 //! a [`Stamp`] is always UTC; a time that carried no offset is left as the wall clock it is, for a
@@ -22,6 +28,75 @@ pub struct Stamp {
     pub hour: u32,
     pub minute: u32,
     pub second: u32,
+}
+
+/// A calendar date, with no time and no zone.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct Date {
+    pub year: i64,
+    /// 1 to 12.
+    pub month: u32,
+    /// 1 to 31.
+    pub day: u32,
+}
+
+/// A date, or an instant: the two things a time argument and an iCalendar value can be.
+///
+/// A tool that takes one accepts both, and the form of the value says which it is: `2026-08-21` is a
+/// day, `2026-08-21T14:30` is a time. An event whose start is a day is a whole-day event, so there is
+/// no flag to keep in step with the value.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum When {
+    Day(Date),
+    At(Stamp),
+}
+
+impl From<Stamp> for When {
+    fn from(instant: Stamp) -> When {
+        When::At(instant)
+    }
+}
+
+impl Date {
+    /// `2026-08-21`, the form every tool argument and result uses for a date.
+    pub fn iso(&self) -> String {
+        format!("{:04}-{:02}-{:02}", self.year, self.month, self.day)
+    }
+
+    /// `20260821`, an iCalendar DATE, which is what a whole-day event carries.
+    pub fn ical(&self) -> String {
+        format!("{:04}{:02}{:02}", self.year, self.month, self.day)
+    }
+
+    /// `21-Aug-2026`, the only date form IMAP SEARCH accepts.
+    pub fn imap(&self) -> String {
+        format!(
+            "{:02}-{}-{}",
+            self.day,
+            MONTHS[self.month as usize - 1],
+            self.year
+        )
+    }
+
+    /// Move by whole days, which is how a whole-day event's exclusive end is built.
+    pub fn plus_days(&self, days: i64) -> Date {
+        let (year, month, day) =
+            civil_from_days(days_from_civil(self.year, self.month, self.day) + days);
+        Date { year, month, day }
+    }
+
+    /// Midnight at the start of this day, as a wall clock with no zone. Which instant that is depends
+    /// on the zone, and [`crate::tz`] answers that.
+    pub fn midnight(&self) -> Stamp {
+        Stamp {
+            year: self.year,
+            month: self.month,
+            day: self.day,
+            hour: 0,
+            minute: 0,
+            second: 0,
+        }
+    }
 }
 
 const MONTHS: [&str; 12] = [
@@ -96,7 +171,7 @@ impl Stamp {
     /// arithmetic to do. It carries the offset, so it names exactly one instant, exactly as `Z` does.
     /// An offset of zero writes `+00:00` rather than `Z`, so every timestamp on the wire has one shape.
     pub fn iso_at(&self, offset: i32) -> String {
-        let wall = Stamp::from_unix(self.unix() + i64::from(offset));
+        let wall = self.at(offset);
         let sign = if offset < 0 { '-' } else { '+' };
         let offset = offset.unsigned_abs();
         format!(
@@ -120,34 +195,38 @@ impl Stamp {
         )
     }
 
-    /// `20260821`, an iCalendar DATE, which is what a whole-day event carries.
-    pub fn ical_date(&self) -> String {
-        format!("{:04}{:02}{:02}", self.year, self.month, self.day)
-    }
-
-    /// `21-Aug-2026`, the only date form IMAP SEARCH accepts.
-    pub fn imap_date(&self) -> String {
+    /// `20260821T163000`, this instant as the wall clock `offset` seconds ahead of UTC, with no `Z`:
+    /// an iCalendar local date-time (RFC 5545 form 3), which a `TZID` parameter names the zone of.
+    pub fn ical_at(&self, offset: i32) -> String {
+        let wall = self.at(offset);
         format!(
-            "{:02}-{}-{}",
-            self.day,
-            MONTHS[self.month as usize - 1],
-            self.year
+            "{:04}{:02}{:02}T{:02}{:02}{:02}",
+            wall.year, wall.month, wall.day, wall.hour, wall.minute, wall.second
         )
     }
 
-    /// Move by whole days, which is how a whole-day event's exclusive end is built.
-    pub fn plus_days(&self, days: i64) -> Stamp {
-        Stamp::from_unix(self.unix() + days * 86_400)
+    /// The same instant, read as the clock on a wall `offset` seconds ahead of UTC.
+    pub fn at(&self, offset: i32) -> Stamp {
+        Stamp::from_unix(self.unix() + i64::from(offset))
+    }
+
+    /// The calendar date this instant falls on, in UTC.
+    pub fn date(&self) -> Date {
+        Date {
+            year: self.year,
+            month: self.month,
+            day: self.day,
+        }
     }
 }
 
 /// Read ISO 8601: `2026-08-21T14:30:00Z`, `...+02:00`, `...-0700`, or a bare `2026-08-21`.
 ///
-/// A bare date means midnight, and a time with neither `Z` nor an offset is left where it is: both are
-/// wall clocks with no zone, and this file does not know which zone to read them in. [`crate::tz::parse`]
-/// is the one that does. Fractional seconds are read and dropped, because nothing here has a use for
-/// them and rejecting a timestamp over them would only be rude.
-pub fn parse_iso(text: &str) -> Result<Stamp, String> {
+/// A bare date is a [`When::Day`]. A time with neither `Z` nor an offset is left where it is: a wall
+/// clock with no zone, and this file does not know which zone to read it in. [`crate::tz::parse`] is
+/// the one that does. Fractional seconds are read and dropped, because nothing here has a use for them
+/// and rejecting a timestamp over them would only be rude.
+pub fn parse_iso(text: &str) -> Result<When, String> {
     let text = text.trim();
     let bad = || format!("`{text}` is not an ISO 8601 date or date-time");
     let (date, rest) = match text.split_once(['T', 't', ' ']) {
@@ -164,14 +243,7 @@ pub fn parse_iso(text: &str) -> Result<Stamp, String> {
     }
 
     let Some(rest) = rest else {
-        return Ok(Stamp {
-            year,
-            month,
-            day,
-            hour: 0,
-            minute: 0,
-            second: 0,
-        });
+        return Ok(When::Day(Date { year, month, day }));
     };
 
     // The offset is whatever follows the time, so find where the time ends.
@@ -208,13 +280,14 @@ pub fn parse_iso(text: &str) -> Result<Stamp, String> {
         minute,
         second,
     };
-    Ok(Stamp::from_unix(stamp.unix() - parse_offset(offset)?))
+    Ok(When::At(Stamp::from_unix(
+        stamp.unix() - parse_offset(offset)?,
+    )))
 }
 
-/// Read `20260821T143000Z`, `20260821T143000` (floating, read as UTC), or a DATE `20260821`.
-///
-/// The second return value says it was a DATE, which is how a whole-day event is told from a timed one.
-pub fn parse_ical(text: &str) -> Result<(Stamp, bool), String> {
+/// Read `20260821T143000Z`, `20260821T143000` (a wall clock, for the caller to place in its zone), or
+/// a DATE `20260821`, which is a [`When::Day`].
+pub fn parse_ical(text: &str) -> Result<When, String> {
     let text = text.trim();
     let bad = || format!("`{text}` is not an iCalendar date or date-time");
     let digits = text.trim_end_matches(['Z', 'z']);
@@ -222,7 +295,12 @@ pub fn parse_ical(text: &str) -> Result<(Stamp, bool), String> {
         Some((date, time)) => (date, time),
         None => (digits, ""),
     };
-    if date.len() != 8 || !date.bytes().all(|b| b.is_ascii_digit()) {
+    // Both parts are checked to be ASCII digits before they are sliced by byte. A server-sent value
+    // with a multi-byte character in it would otherwise panic the slice.
+    if date.len() != 8
+        || !date.bytes().all(|b| b.is_ascii_digit())
+        || !time.bytes().all(|b| b.is_ascii_digit())
+    {
         return Err(bad());
     }
     let number = |s: &str| s.parse::<u32>().map_err(|_| bad());
@@ -249,7 +327,11 @@ pub fn parse_ical(text: &str) -> Result<(Stamp, bool), String> {
     if !(1..=12).contains(&stamp.month) || !(1..=31).contains(&stamp.day) || stamp.hour > 23 {
         return Err(bad());
     }
-    Ok((stamp, time.is_empty()))
+    Ok(if time.is_empty() {
+        When::Day(stamp.date())
+    } else {
+        When::At(stamp)
+    })
 }
 
 /// Read an RFC 5322 `Date:` header, such as `Thu, 21 Aug 2026 14:30:00 +0200`.
@@ -405,6 +487,14 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 mod tests {
     use super::*;
 
+    /// The instant a date-time names. Every test here that reads one wants the `At` half.
+    fn at(text: &str) -> Stamp {
+        match parse_iso(text).expect(text) {
+            When::At(instant) => instant,
+            When::Day(_) => panic!("{text} is a date, not a time"),
+        }
+    }
+
     #[test]
     fn the_epoch_is_the_first_of_january_1970() {
         let stamp = Stamp::from_unix(0);
@@ -429,32 +519,24 @@ mod tests {
 
     #[test]
     fn the_leap_day_of_2024_is_a_real_date() {
-        let stamp = parse_iso("2024-02-29T12:00:00Z").expect("a leap day");
+        let stamp = at("2024-02-29T12:00:00Z");
         assert_eq!(stamp.iso(), "2024-02-29T12:00:00Z");
-        assert_eq!(stamp.plus_days(1).iso(), "2024-03-01T12:00:00Z");
+        assert_eq!(stamp.date().plus_days(1).iso(), "2024-03-01");
     }
 
     /// An offset is applied and then discarded, so the same instant in two zones is one stamp.
     #[test]
     fn an_offset_is_applied_and_the_result_is_utc() {
-        let berlin = parse_iso("2026-08-21T16:30:00+02:00").expect("berlin");
-        let utc = parse_iso("2026-08-21T14:30:00Z").expect("utc");
+        let berlin = at("2026-08-21T16:30:00+02:00");
+        let utc = at("2026-08-21T14:30:00Z");
         assert_eq!(berlin, utc);
-        assert_eq!(parse_iso("2026-08-21T07:30:00-0700").expect("pacific"), utc);
-    }
-
-    #[test]
-    fn a_bare_date_is_midnight_utc() {
-        assert_eq!(
-            parse_iso("2026-08-21").expect("a date").iso(),
-            "2026-08-21T00:00:00Z"
-        );
+        assert_eq!(at("2026-08-21T07:30:00-0700"), utc);
     }
 
     /// The form every tool in this workspace reports a time in.
     #[test]
     fn an_instant_writes_as_the_wall_clock_at_an_offset() {
-        let instant = parse_iso("2026-08-21T14:30:00Z").expect("an instant");
+        let instant = at("2026-08-21T14:30:00Z");
         assert_eq!(instant.iso_at(2 * 3600), "2026-08-21T16:30:00+02:00");
         assert_eq!(instant.iso_at(-7 * 3600), "2026-08-21T07:30:00-07:00");
         // A zone that is not a whole number of hours ahead, which several are.
@@ -466,7 +548,7 @@ mod tests {
     /// Whatever is written with an offset reads back as the instant it came from.
     #[test]
     fn writing_an_offset_and_reading_it_back_is_the_same_instant() {
-        let instant = parse_iso("2026-08-21T14:30:00Z").expect("an instant");
+        let instant = at("2026-08-21T14:30:00Z");
         for offset in [
             0,
             3600,
@@ -476,7 +558,11 @@ mod tests {
             -3 * 3600 - 1800,
         ] {
             let written = instant.iso_at(offset);
-            assert_eq!(parse_iso(&written).expect(&written), instant, "{written}");
+            assert_eq!(
+                parse_iso(&written).expect(&written),
+                When::At(instant),
+                "{written}"
+            );
         }
     }
 
@@ -484,20 +570,13 @@ mod tests {
     /// it is; the caller is the one that knows which zone to read it in.
     #[test]
     fn a_time_with_no_zone_is_left_as_the_wall_clock_it_is() {
-        assert_eq!(
-            parse_iso("2026-08-21T16:30:00")
-                .expect("a floating time")
-                .iso(),
-            "2026-08-21T16:30:00Z"
-        );
+        assert_eq!(at("2026-08-21T16:30:00").iso(), "2026-08-21T16:30:00Z");
     }
 
     #[test]
     fn fractional_seconds_are_read_and_dropped() {
         assert_eq!(
-            parse_iso("2026-08-21T14:30:00.123456Z")
-                .expect("fractional")
-                .iso(),
+            at("2026-08-21T14:30:00.123456Z").iso(),
             "2026-08-21T14:30:00Z"
         );
     }
@@ -514,7 +593,7 @@ mod tests {
 
     #[test]
     fn a_mail_date_header_reads_with_or_without_its_day_name() {
-        let want = parse_iso("2026-08-21T12:30:00Z").expect("want");
+        let want = at("2026-08-21T12:30:00Z");
         assert_eq!(
             parse_rfc5322("Thu, 21 Aug 2026 14:30:00 +0200").expect("named"),
             want
@@ -564,21 +643,33 @@ mod tests {
 
     #[test]
     fn an_icalendar_date_is_told_from_a_date_time() {
-        let (stamp, whole_day) = parse_ical("20260821").expect("a date");
-        assert!(whole_day);
-        assert_eq!(stamp.iso(), "2026-08-21T00:00:00Z");
+        let When::Day(date) = parse_ical("20260821").expect("a date") else {
+            panic!("a DATE is a day");
+        };
+        assert_eq!(date.iso(), "2026-08-21");
 
-        let (stamp, whole_day) = parse_ical("20260821T143000Z").expect("a date-time");
-        assert!(!whole_day);
+        let When::At(stamp) = parse_ical("20260821T143000Z").expect("a date-time") else {
+            panic!("a DATE-TIME is an instant");
+        };
         assert_eq!(stamp.ical(), "20260821T143000Z");
     }
 
+    /// A bare date is a day, never midnight of some zone, so it is the same day on every machine.
     #[test]
-    fn imap_search_gets_the_one_date_form_it_accepts() {
-        assert_eq!(
-            parse_iso("2026-08-21").expect("a date").imap_date(),
-            "21-Aug-2026"
-        );
+    fn a_bare_iso_date_is_a_day() {
+        let When::Day(date) = parse_iso("2026-08-21").expect("a date") else {
+            panic!("a bare date is a day");
+        };
+        assert_eq!(date.imap(), "21-Aug-2026");
+        assert_eq!(date.ical(), "20260821");
+        assert_eq!(date.plus_days(11).iso(), "2026-09-01");
+    }
+
+    /// A time with a character the slice would cut in half is refused, never a panic.
+    #[test]
+    fn a_time_with_a_multi_byte_character_is_refused() {
+        assert!(parse_ical("20260821T1\u{e9}").is_err());
+        assert!(parse_ical("20260821T\u{e9}\u{e9}").is_err());
     }
 
     #[test]

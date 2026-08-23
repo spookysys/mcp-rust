@@ -11,7 +11,7 @@
 //! RFC 6154 defines rather than from its name, because the name is in the account owner's language.
 
 use net::Stamp;
-use net::date::parse_internaldate;
+use net::date::{Date, parse_internaldate};
 
 use crate::imap::{Item, Line, Piece, Session, decode_mailbox, encode_mailbox, quoted, uid_set};
 use crate::mime;
@@ -80,8 +80,10 @@ pub struct Criteria {
     pub to: Option<String>,
     pub subject: Option<String>,
     pub body: Option<String>,
-    pub since: Option<Stamp>,
-    pub before: Option<Stamp>,
+    /// Days, because IMAP SEARCH compares dates and nothing finer. `since` includes the day, and
+    /// `before` excludes it.
+    pub since: Option<Date>,
+    pub before: Option<Date>,
     pub seen: Option<bool>,
     pub flagged: Option<bool>,
     pub keywords: Vec<String>,
@@ -127,10 +129,10 @@ impl Criteria {
         text("BODY", &self.body);
 
         if let Some(since) = self.since {
-            terms.push(Term::Word(format!("SINCE {}", since.imap_date())));
+            terms.push(Term::Word(format!("SINCE {}", since.imap())));
         }
         if let Some(before) = self.before {
-            terms.push(Term::Word(format!("BEFORE {}", before.imap_date())));
+            terms.push(Term::Word(format!("BEFORE {}", before.imap())));
         }
         if let Some(seen) = self.seen {
             terms.push(Term::Word(if seen { "SEEN" } else { "UNSEEN" }.to_owned()));

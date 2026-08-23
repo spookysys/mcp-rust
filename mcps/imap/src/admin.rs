@@ -460,14 +460,8 @@ pub fn delete_by_search(ctx: &Ctx) -> Result<Out, String> {
         from: ctx.opt_str("from").map(str::to_owned),
         to: ctx.opt_str("to").map(str::to_owned),
         subject: ctx.opt_str("subject").map(str::to_owned),
-        since: match ctx.opt_str("since") {
-            None => None,
-            Some(text) => Some(net::tz::parse(text).map_err(|e| format!("`since`: {e}"))?),
-        },
-        before: match ctx.opt_str("before") {
-            None => None,
-            Some(text) => Some(net::tz::parse(text).map_err(|e| format!("`before`: {e}"))?),
-        },
+        since: tools::date(ctx, "since")?,
+        before: tools::date(ctx, "before")?,
         ..Criteria::default()
     };
     // A search with no terms is `ALL`, and this tool would then delete the folder. Refusing is not

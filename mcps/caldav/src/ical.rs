@@ -9,13 +9,17 @@
 //! calendar - a VTIMEZONE, a VJOURNAL, an alarm - is parsed into the tree and then ignored, never
 //! dropped on the floor while parsing, so a calendar full of them still yields its events.
 //!
-//! A time this file writes into an iCalendar object is always UTC, because that is the one spelling
-//! every server reads the same way. A time it reads may carry a `TZID`, or nothing at all; [`net::tz`]
-//! resolves both against the machine's zone files. What a *tool* reports is a different question, and
-//! the answer is a local wall clock with its offset - see `AGENTS.md`.
+//! A time this file writes is the wall clock here with the zone's name, `DTSTART;TZID=Europe/Berlin:
+//! 20260821T143000`, which is how a phone writes one. The reason is a repeating event: written in UTC
+//! it moves by an hour when the clocks change, because the rule repeats the UTC time. Written as a
+//! wall clock it repeats at 14:30 all year, which is what the person meant. `DTSTAMP` and `COMPLETED`
+//! are UTC, because RFC 5545 says they must be. A date is a `DATE`, with no time and no zone. A time
+//! this file reads may carry a `TZID`, or nothing at all; [`net::tz`] resolves both against the
+//! machine's zone files. What a *tool* reports is a different question, and the answer is a local wall
+//! clock with its offset - see `AGENTS.md`.
 
 use net::Stamp;
-use net::date::parse_ical;
+use net::date::{When, parse_ical};
 
 use net::tz;
 
@@ -61,27 +65,26 @@ impl Component {
             .filter(|value| !value.is_empty())
     }
 
-    /// A property read as a time, with whether it was a date rather than a date-time.
-    fn time(&self, name: &str) -> Option<(Stamp, bool)> {
+    /// A property read as a day or an instant.
+    fn time(&self, name: &str) -> Option<When> {
         let prop = self.prop(name)?;
-        let (stamp, is_date) = parse_ical(&prop.value).ok()?;
-        // A date has no zone by definition, and a value ending in Z is already UTC.
-        if is_date || prop.value.trim().ends_with(['Z', 'z']) {
-            return Some((stamp, is_date));
+        let wall = match parse_ical(&prop.value).ok()? {
+            // A date has no zone by definition.
+            day @ When::Day(_) => return Some(day),
+            When::At(wall) => wall,
+        };
+        // A value ending in Z is already UTC.
+        if prop.value.trim().ends_with(['Z', 'z']) {
+            return Some(When::At(wall));
         }
-        match prop.param("TZID") {
+        Some(When::At(match prop.param("TZID") {
             // A zone this machine does not have leaves the wall clock as written. That is wrong by the
             // offset, and it is closer to the sender's meaning than refusing to report the event.
-            Some(zone) => Some((tz::to_utc(zone, stamp).unwrap_or(stamp), false)),
+            Some(zone) => tz::to_utc(zone, wall).unwrap_or(wall),
             // No zone and no Z is a floating time, which RFC 5545 says is local wherever it is read.
             // Here that is this machine, the same zone a tool argument with no zone is read in.
-            None => Some((
-                tz::local_zone()
-                    .and_then(|zone| tz::to_utc(&zone, stamp))
-                    .unwrap_or(stamp),
-                false,
-            )),
-        }
+            None => tz::here_to_utc(wall),
+        }))
     }
 }
 
@@ -93,10 +96,10 @@ pub struct Event {
     pub description: Option<String>,
     pub location: Option<String>,
     pub status: Option<String>,
-    pub start: Stamp,
+    /// A day for a whole-day event, an instant otherwise. `end` is the same kind as `start`.
+    pub start: When,
     /// Exclusive, as iCalendar defines it: a whole-day event on the 21st ends on the 22nd.
-    pub end: Stamp,
-    pub whole_day: bool,
+    pub end: When,
     /// The `RRULE` line as the server wrote it, passed through rather than taken apart. A caller that
     /// wants to change the recurrence sends a new one.
     pub rrule: Option<String>,
@@ -112,8 +115,8 @@ pub struct Todo {
     /// `NEEDS-ACTION`, `IN-PROCESS`, `COMPLETED`, or `CANCELLED`. RFC 5545 says a task without one is
     /// `NEEDS-ACTION`, and this fills that in so no reader has to remember.
     pub status: String,
-    pub due: Option<Stamp>,
-    pub start: Option<Stamp>,
+    pub due: Option<When>,
+    pub start: Option<When>,
     pub completed: Option<Stamp>,
     /// `X-APPLE-SORT-ORDER`, which is where a task list keeps the order somebody dragged things into.
     pub sort_order: Option<i64>,
@@ -162,20 +165,20 @@ pub fn parse(text: &str) -> Result<Component, String> {
     done.ok_or_else(|| "this is not an iCalendar object: no BEGIN:VCALENDAR".to_owned())
 }
 
-/// Every event in a calendar, including those inside anything nested.
+/// Every event at the top level of a calendar.
 pub fn events(calendar: &Component) -> Vec<Event> {
     calendar
         .all("VEVENT")
         .filter_map(|block| {
             let uid = block.text("UID")?;
-            let (start, whole_day) = block.time("DTSTART")?;
+            let start = block.time("DTSTART")?;
             // No DTEND means a zero-length event, except for a whole-day one, which RFC 5545 says
             // lasts the day. DURATION is the other way to say the same thing, and is ignored here
             // because nothing this backend writes uses it and reading it wrong is worse than not.
-            let end = block.time("DTEND").map_or_else(
-                || if whole_day { start.plus_days(1) } else { start },
-                |(end, _)| end,
-            );
+            let end = block.time("DTEND").unwrap_or(match start {
+                When::Day(day) => When::Day(day.plus_days(1)),
+                at => at,
+            });
             Some(Event {
                 uid,
                 summary: block.text("SUMMARY").unwrap_or_default(),
@@ -184,7 +187,6 @@ pub fn events(calendar: &Component) -> Vec<Event> {
                 status: block.text("STATUS"),
                 start,
                 end,
-                whole_day,
                 rrule: block.prop("RRULE").map(|prop| prop.value.clone()),
             })
         })
@@ -205,9 +207,9 @@ pub fn todos(calendar: &Component) -> Vec<Todo> {
                     .text("STATUS")
                     .map(|s| s.to_ascii_uppercase())
                     .unwrap_or_else(|| NEEDS_ACTION.to_owned()),
-                due: block.time("DUE").map(|(stamp, _)| stamp),
-                start: block.time("DTSTART").map(|(stamp, _)| stamp),
-                completed: block.time("COMPLETED").map(|(stamp, _)| stamp),
+                due: block.time("DUE"),
+                start: block.time("DTSTART"),
+                completed: block.time("COMPLETED").map(When::instant),
                 sort_order: block
                     .text("X-APPLE-SORT-ORDER")
                     .and_then(|v| v.parse().ok()),
@@ -219,6 +221,22 @@ pub fn todos(calendar: &Component) -> Vec<Todo> {
 /// The product identifier this backend stamps on everything it writes.
 const PRODID: &str = "-//mcp-rust//caldav//EN";
 
+/// One date or time property, as this backend writes it: a day as a `DATE`, an instant as the wall
+/// clock here with the zone's name. With no zone files the instant is written in UTC, which is the
+/// one form that needs no zone.
+///
+/// No `VTIMEZONE` goes with the name. RFC 5545 asks for one, and every server and client met so far
+/// reads an IANA name without it, the same way they read the `TZID` a phone writes.
+fn time_line(name: &str, when: When) -> String {
+    match when {
+        When::Day(date) => format!("{name};VALUE=DATE:{}", date.ical()),
+        When::At(instant) => match tz::here(instant) {
+            (zone, _) if zone == "UTC" => format!("{name}:{}", instant.ical()),
+            (zone, offset) => format!("{name};TZID={zone}:{}", instant.ical_at(offset)),
+        },
+    }
+}
+
 /// Write an event as a whole calendar object, ready to PUT.
 pub fn build_event(event: &Event) -> String {
     let mut lines = vec![
@@ -229,13 +247,8 @@ pub fn build_event(event: &Event) -> String {
         format!("UID:{}", escape(&event.uid)),
         format!("DTSTAMP:{}", Stamp::now().ical()),
     ];
-    if event.whole_day {
-        lines.push(format!("DTSTART;VALUE=DATE:{}", event.start.ical_date()));
-        lines.push(format!("DTEND;VALUE=DATE:{}", event.end.ical_date()));
-    } else {
-        lines.push(format!("DTSTART:{}", event.start.ical()));
-        lines.push(format!("DTEND:{}", event.end.ical()));
-    }
+    lines.push(time_line("DTSTART", event.start));
+    lines.push(time_line("DTEND", event.end));
     lines.push(format!("SUMMARY:{}", escape(&event.summary)));
     if let Some(description) = &event.description {
         lines.push(format!("DESCRIPTION:{}", escape(description)));
@@ -267,10 +280,10 @@ pub fn build_todo(todo: &Todo) -> String {
         format!("STATUS:{}", todo.status),
     ];
     if let Some(due) = todo.due {
-        lines.push(format!("DUE:{}", due.ical()));
+        lines.push(time_line("DUE", due));
     }
     if let Some(start) = todo.start {
-        lines.push(format!("DTSTART:{}", start.ical()));
+        lines.push(time_line("DTSTART", start));
     }
     if let Some(completed) = todo.completed {
         lines.push(format!("COMPLETED:{}", completed.ical()));
@@ -458,18 +471,23 @@ fn fold(lines: &[String]) -> String {
     out
 }
 
-/// Read a time a tool was given: ISO 8601, which is what every argument in this workspace uses.
-///
-/// A time that names its zone is taken at its word; one that does not is read as this machine's wall
-/// clock, which is what somebody writing `2026-08-21T16:30` means. See [`net::tz::parse`].
-pub fn read_time(value: &str) -> Result<Stamp, String> {
-    tz::parse(value)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use net::date::parse_iso;
+    use net::date::{Date, parse_iso};
+
+    /// A day or an instant, as a tool argument is read.
+    fn at(text: &str) -> When {
+        parse_iso(text).expect(text)
+    }
+
+    /// The instant inside a `When`, for a test that knows it read a time.
+    fn instant(when: When) -> Stamp {
+        match when {
+            When::At(instant) => instant,
+            When::Day(day) => panic!("{} is a day, not a time", day.iso()),
+        }
+    }
 
     const FROM_A_PHONE: &str = "BEGIN:VCALENDAR\r\n\
         VERSION:2.0\r\n\
@@ -497,9 +515,8 @@ mod tests {
         let event = &events[0];
         assert_eq!(event.uid, "abc-123");
         // Berlin in August is two hours ahead, so 14:30 there is 12:30 UTC.
-        assert_eq!(event.start.iso(), "2026-08-21T12:30:00Z");
-        assert_eq!(event.end.iso(), "2026-08-21T13:30:00Z");
-        assert!(!event.whole_day);
+        assert_eq!(instant(event.start).iso(), "2026-08-21T12:30:00Z");
+        assert_eq!(instant(event.end).iso(), "2026-08-21T13:30:00Z");
         assert_eq!(event.summary, "Lunch with Ann, then a walk");
         // The folded line is joined, and the escaped newline becomes one.
         assert_eq!(
@@ -517,9 +534,63 @@ mod tests {
         )
         .expect("a calendar");
         let event = &events(&calendar)[0];
-        assert!(event.whole_day);
-        assert_eq!(event.start.iso(), "2026-08-21T00:00:00Z");
-        assert_eq!(event.end.iso(), "2026-08-22T00:00:00Z");
+        let day = |year, month, day| When::Day(Date { year, month, day });
+        assert_eq!(event.start, day(2026, 8, 21));
+        assert_eq!(event.end, day(2026, 8, 22));
+    }
+
+    /// A whole-day event is written as a DATE, the same day it was given, whatever zone this machine
+    /// is in. This is the test for the day-early bug: a day never passes through a midnight.
+    #[test]
+    fn a_whole_day_event_is_written_as_the_day_it_was_given() {
+        let event = Event {
+            uid: "day".to_owned(),
+            summary: "Holiday".to_owned(),
+            description: None,
+            location: None,
+            status: None,
+            start: at("2026-08-21"),
+            end: at("2026-08-22"),
+            rrule: None,
+        };
+        let written = build_event(&event);
+        assert!(
+            written.contains("DTSTART;VALUE=DATE:20260821\r\n"),
+            "{written}"
+        );
+        assert!(
+            written.contains("DTEND;VALUE=DATE:20260822\r\n"),
+            "{written}"
+        );
+        let again = &events(&parse(&written).expect("what we wrote"))[0];
+        assert_eq!(again.start, event.start);
+        assert_eq!(again.end, event.end);
+    }
+
+    /// A timed event is written as the wall clock here with the zone's name, the way a phone writes
+    /// it, so a repeating event keeps its wall-clock time when the clocks change.
+    #[test]
+    fn a_timed_event_is_written_as_a_wall_clock_with_its_zone() {
+        if tz::local_zone().as_deref() != Some("Europe/Berlin") {
+            return;
+        }
+        let event = Event {
+            uid: "timed".to_owned(),
+            summary: "Standup".to_owned(),
+            description: None,
+            location: None,
+            status: None,
+            start: at("2026-08-21T12:30:00Z"),
+            end: at("2026-08-21T13:00:00Z"),
+            rrule: Some("FREQ=WEEKLY;BYDAY=FR".to_owned()),
+        };
+        let written = build_event(&event);
+        assert!(
+            written.contains("DTSTART;TZID=Europe/Berlin:20260821T143000\r\n"),
+            "{written}"
+        );
+        let again = &events(&parse(&written).expect("what we wrote"))[0];
+        assert_eq!(again.start, event.start);
     }
 
     #[test]
@@ -531,7 +602,10 @@ mod tests {
         .expect("a calendar");
         let todo = &todos(&calendar)[0];
         assert_eq!(todo.status, NEEDS_ACTION);
-        assert_eq!(todo.due.expect("a due date").iso(), "2026-09-01T09:00:00Z");
+        assert_eq!(
+            instant(todo.due.expect("a due date")).iso(),
+            "2026-09-01T09:00:00Z"
+        );
         assert_eq!(todo.sort_order, Some(7));
     }
 
@@ -545,9 +619,8 @@ mod tests {
             description: Some("line one\nline two, with a comma".to_owned()),
             location: Some("Zimmer 3".to_owned()),
             status: Some("CONFIRMED".to_owned()),
-            start: parse_iso("2026-08-21T12:30:00Z").expect("start"),
-            end: parse_iso("2026-08-21T13:30:00Z").expect("end"),
-            whole_day: false,
+            start: at("2026-08-21T12:30:00Z"),
+            end: at("2026-08-21T13:30:00Z"),
             rrule: Some("FREQ=DAILY;COUNT=3".to_owned()),
         };
         let again = &events(&parse(&build_event(&original)).expect("what we wrote"))[0];
@@ -570,9 +643,9 @@ mod tests {
             description: None,
             location: None,
             status: "COMPLETED".to_owned(),
-            due: Some(parse_iso("2026-09-01T09:00:00Z").expect("due")),
+            due: Some(at("2026-09-01T09:00:00Z")),
             start: None,
-            completed: Some(parse_iso("2026-08-30T17:04:00Z").expect("completed")),
+            completed: Some(instant(at("2026-08-30T17:04:00Z"))),
             sort_order: Some(3),
         };
         let again = &todos(&parse(&build_todo(&original)).expect("what we wrote"))[0];
@@ -594,9 +667,8 @@ mod tests {
             description: None,
             location: None,
             status: None,
-            start: parse_iso("2026-08-21T12:00:00Z").expect("start"),
-            end: parse_iso("2026-08-21T13:00:00Z").expect("end"),
-            whole_day: false,
+            start: at("2026-08-21T12:00:00Z"),
+            end: at("2026-08-21T13:00:00Z"),
             rrule: None,
         };
         let written = build_event(&event);

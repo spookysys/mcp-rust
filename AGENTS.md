@@ -224,13 +224,25 @@ know the zone, know today's date, and convert; reading the answer back it would 
 to say anything to a person. Both directions fail silently by exactly one hour, twice a year. An offset
 names the same single instant a `Z` does and removes the arithmetic from both ends.
 
-`net::tz` owns the whole of it. `tz::parse` turns a tool argument into an instant - a time that names its
-zone is taken at its word, one that does not is this machine's wall clock - and `tz::format` writes an
-instant back out. `tz::here` gives the zone name and the current offset, which the tool a caller must
-invoke first anyway (`list_calendars`, `list_folders`, `list_accounts`) reports as `now` and `timezone`,
-so a relative time needs no guessing. Zones come from `/usr/share/zoneinfo`, so a phone's
-`TZID=Europe/Berlin` resolves exactly. With no zone files at all it answers UTC and says `"timezone":
-"UTC"`, because wrong-but-silent is the failure this exists to remove.
+**A date is not a time.** The day a whole-day event is on, or the day a mail search starts from, has no
+time and no zone, and it is the same day everywhere. So a bare `2026-08-21` is a `Date`, never a
+midnight, and `When` is the day-or-instant a tool argument can be. The form of the value says which it
+is, so there is no `whole_day` flag to keep in step with it. A day becomes an instant only where one is
+needed, through `When::instant`, and that is midnight here. Every whole-day event used to land a day
+early east of UTC because the conversion ran the other way round: to midnight first, then to the UTC
+day of that midnight.
+
+`net::tz` owns the whole of it. `tz::parse` turns a tool argument into a `When` - a time that names its
+zone is taken at its word, one that does not is this machine's wall clock, a bare date is a day - and
+`tz::format` writes either back out. `tz::here` gives the zone name and the current offset, which the
+tool a caller must invoke first anyway (`list_calendars`, `list_folders`, `list_accounts`) reports as
+`now` and `timezone`, so a relative time needs no guessing. Zones come from `/usr/share/zoneinfo`, so a
+phone's `TZID=Europe/Berlin` resolves exactly. With no zone files at all it answers UTC and says
+`"timezone": "UTC"`, because wrong-but-silent is the failure this exists to remove.
+
+The iCalendar a backend writes follows the same rule. A timed event goes out as the wall clock here
+with the zone's name, `DTSTART;TZID=Europe/Berlin:20260821T143000`, the way a phone writes one, so a
+repeating event keeps its wall-clock time when the clocks change. A day goes out as a `DATE`.
 
 `Stamp::iso()` still writes UTC and is what the parsers are tested against. Nothing on the wire uses it.
 

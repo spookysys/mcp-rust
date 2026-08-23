@@ -11,6 +11,7 @@
 
 use mcp::{Ctx, Out, Value, json};
 use net::Stamp;
+use net::date::Date;
 use net::tz;
 
 use crate::accounts::{self, Account};
@@ -96,12 +97,13 @@ fn strings(ctx: &Ctx, key: &str) -> Vec<String> {
     }
 }
 
-/// A date argument, which may be a whole date or a full timestamp.
-fn date(ctx: &Ctx, key: &str) -> Result<Option<Stamp>, String> {
+/// A date argument. A full timestamp is taken as the day it falls on here, because IMAP SEARCH
+/// compares dates and nothing finer.
+pub fn date(ctx: &Ctx, key: &str) -> Result<Option<Date>, String> {
     match ctx.opt_str(key) {
         None => Ok(None),
         Some(text) => tz::parse(text)
-            .map(Some)
+            .map(|when| Some(when.date()))
             .map_err(|e| format!("`{key}`: {e}. Write it as 2026-08-21.")),
     }
 }
@@ -1167,7 +1169,7 @@ mod tests {
             to: Vec::new(),
             cc: Vec::new(),
             subject: String::new(),
-            date: iso.map(|iso| net::date::parse_iso(iso).expect("a date")),
+            date: iso.map(|iso| tz::parse(iso).expect("a date").instant()),
             message_id: None,
             flags: Vec::new(),
             size: 0,

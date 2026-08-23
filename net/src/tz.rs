@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 
 use crate::Stamp;
+use crate::date::{Date, When};
 
 /// The transitions of one zone: when the offset last changed, and what it changed to.
 struct Zone {
@@ -141,7 +142,8 @@ pub fn here(instant: Stamp) -> (String, i32) {
 /// `2026-08-21`.
 ///
 /// A time that names its zone is taken at its word. One that does not is a wall clock, and it is read
-/// as this machine's, because that is what a person writing it meant. A bare date is midnight here.
+/// as this machine's, because that is what a person writing it meant. A bare date is a day, not a
+/// midnight: [`When::instant`] and [`When::date`] are how a caller that needs the other kind gets it.
 ///
 /// This is the one place a tool argument becomes an instant, so it is the one place that rule lives.
 ///
@@ -149,21 +151,51 @@ pub fn here(instant: Stamp) -> (String, i32) {
 /// difference between them is the whole reason this one exists: `date::parse_iso` leaves a time that
 /// names no zone exactly where it is, and this reads that same time as the clock on this machine's
 /// wall. Reach for the wrong one and every zoneless timestamp is silently out by an offset.
-pub fn parse(text: &str) -> Result<Stamp, String> {
-    let wall = crate::date::parse_iso(text)?;
-    if names_a_zone(text) {
-        return Ok(wall);
+pub fn parse(text: &str) -> Result<When, String> {
+    match crate::date::parse_iso(text)? {
+        When::At(wall) if !names_a_zone(text) => Ok(When::At(here_to_utc(wall))),
+        read => Ok(read),
     }
-    Ok(local_zone()
-        .and_then(|zone| to_utc(&zone, wall))
-        .unwrap_or(wall))
 }
 
-/// Write an instant as the clock on this machine's wall, with the offset that says which wall.
+/// Write a day as `2026-08-21`, or an instant as the clock on this machine's wall with the offset
+/// that says which wall.
 ///
-/// The inverse of [`parse`], and the form every tool in this workspace reports a time in.
-pub fn format(instant: Stamp) -> String {
-    instant.iso_at(here(instant).1)
+/// The inverse of [`parse`], and the form every tool in this workspace reports a time in. A `Stamp`
+/// is accepted directly, so `format(Stamp::now())` needs no wrapping.
+pub fn format(when: impl Into<When>) -> String {
+    match when.into() {
+        When::Day(date) => date.iso(),
+        When::At(instant) => instant.iso_at(here(instant).1),
+    }
+}
+
+impl When {
+    /// The instant this names. A day begins at midnight on this machine's wall, which is what a
+    /// person asking for events "from the 21st" means.
+    pub fn instant(self) -> Stamp {
+        match self {
+            When::At(instant) => instant,
+            When::Day(date) => here_to_utc(date.midnight()),
+        }
+    }
+
+    /// The day this falls on. An instant is placed on this machine's wall first, so a time late in the
+    /// evening here is today, whatever day UTC has reached.
+    pub fn date(self) -> Date {
+        match self {
+            When::Day(date) => date,
+            When::At(instant) => instant.at(here(instant).1).date(),
+        }
+    }
+}
+
+/// A wall clock on this machine's wall, as the instant it names. With no zone files to read, the
+/// wall clock is left as it is, which is wrong by the offset and is at least the text as written.
+pub fn here_to_utc(wall: Stamp) -> Stamp {
+    local_zone()
+        .and_then(|zone| to_utc(&zone, wall))
+        .unwrap_or(wall)
 }
 
 /// Whether an ISO 8601 string carries `Z` or a UTC offset.
@@ -285,7 +317,22 @@ fn read_block(bytes: &[u8], header: usize, width: usize) -> Option<Zone> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::date::parse_iso;
+
+    /// The instant an ISO date-time names, with no zone applied. What `to_utc` takes as a wall clock.
+    fn wall(text: &str) -> Stamp {
+        match crate::date::parse_iso(text).expect(text) {
+            When::At(instant) => instant,
+            When::Day(_) => panic!("{text} is a date, not a time"),
+        }
+    }
+
+    /// The instant `parse` reads from a time.
+    fn read(text: &str) -> Stamp {
+        match parse(text).expect(text) {
+            When::At(instant) => instant,
+            When::Day(_) => panic!("{text} is a date, not a time"),
+        }
+    }
 
     /// Whether this machine has the zone files at all. A container without `tzdata` has none, and a
     /// test that then failed would be reporting the container, not the code.
@@ -300,12 +347,12 @@ mod tests {
         if !have_zones() {
             return;
         }
-        let summer = parse_iso("2026-08-21T14:30:00Z").expect("a wall clock");
+        let summer = wall("2026-08-21T14:30:00Z");
         assert_eq!(
             to_utc("Europe/Berlin", summer).expect("berlin").iso(),
             "2026-08-21T12:30:00Z"
         );
-        let winter = parse_iso("2026-01-21T14:30:00Z").expect("a wall clock");
+        let winter = wall("2026-01-21T14:30:00Z");
         assert_eq!(
             to_utc("Europe/Berlin", winter).expect("berlin").iso(),
             "2026-01-21T13:30:00Z"
@@ -319,8 +366,8 @@ mod tests {
         if !have_zones() {
             return;
         }
-        let before = parse_iso("2026-10-25T01:00:00Z").expect("before");
-        let after = parse_iso("2026-10-25T04:00:00Z").expect("after");
+        let before = wall("2026-10-25T01:00:00Z");
+        let after = wall("2026-10-25T04:00:00Z");
         assert_eq!(
             to_utc("Europe/Berlin", before).expect("before").iso(),
             "2026-10-24T23:00:00Z"
@@ -339,7 +386,7 @@ mod tests {
             return;
         }
         // 02:00 on 2026-10-25 in Berlin happens twice. The second one, +1, is 01:00 UTC.
-        let repeated = parse_iso("2026-10-25T02:00:00Z").expect("repeated");
+        let repeated = wall("2026-10-25T02:00:00Z");
         assert_eq!(
             to_utc("Europe/Berlin", repeated).expect("berlin").iso(),
             "2026-10-25T01:00:00Z"
@@ -347,7 +394,7 @@ mod tests {
 
         // 02:30 on 2026-03-29 in Berlin never happens: the clock jumps 02:00 to 03:00. It lands just
         // past the gap, at 01:30 UTC, which is 03:30 local.
-        let skipped = parse_iso("2026-03-29T02:30:00Z").expect("skipped");
+        let skipped = wall("2026-03-29T02:30:00Z");
         assert_eq!(
             to_utc("Europe/Berlin", skipped).expect("berlin").iso(),
             "2026-03-29T01:30:00Z"
@@ -359,7 +406,7 @@ mod tests {
         if !have_zones() {
             return;
         }
-        let noon = parse_iso("2026-08-21T12:00:00Z").expect("noon");
+        let noon = wall("2026-08-21T12:00:00Z");
         assert_eq!(to_utc("UTC", noon).expect("utc"), noon);
     }
 
@@ -377,8 +424,8 @@ mod tests {
         if !have_zones() {
             return;
         }
-        let august = parse_iso("2026-08-21T12:30:00Z").expect("august");
-        let january = parse_iso("2026-01-21T12:30:00Z").expect("january");
+        let august = wall("2026-08-21T12:30:00Z");
+        let january = wall("2026-01-21T12:30:00Z");
         assert_eq!(offset_at("Europe/Berlin", august), Some(2 * 3600));
         assert_eq!(offset_at("Europe/Berlin", january), Some(3600));
         assert_eq!(offset_at("UTC", august), Some(0));
@@ -400,7 +447,7 @@ mod tests {
             "2026-10-24T23:30:00Z",
             "2026-10-25T01:30:00Z",
         ] {
-            let instant = parse_iso(iso).expect(iso);
+            let instant = wall(iso);
             let offset = offset_at("Europe/Berlin", instant).expect("an offset");
             // The wall clock in Berlin at that instant, read back as an instant, is where we started.
             let wall = Stamp::from_unix(instant.unix() + i64::from(offset));
@@ -419,8 +466,8 @@ mod tests {
         if !have_zones() {
             return;
         }
-        let first = parse_iso("2026-10-25T00:30:00Z").expect("the first 02:30");
-        let second = parse_iso("2026-10-25T01:30:00Z").expect("the second 02:30");
+        let first = wall("2026-10-25T00:30:00Z");
+        let second = wall("2026-10-25T01:30:00Z");
 
         // Two instants, one hour apart, two different offsets, and the same clock on the wall.
         assert_eq!(offset_at("Europe/Berlin", first), Some(2 * 3600));
@@ -469,14 +516,13 @@ mod tests {
     /// its word; say nothing and it is this machine's wall clock.
     #[test]
     fn a_tool_argument_with_no_zone_is_read_as_the_local_wall_clock() {
-        let zoned = parse("2026-08-21T14:30:00Z").expect("a zoned time");
         assert_eq!(
-            zoned.iso(),
+            read("2026-08-21T14:30:00Z").iso(),
             "2026-08-21T14:30:00Z",
             "a stated zone is left alone"
         );
         assert_eq!(
-            parse("2026-08-21T16:30:00+02:00").expect("an offset").iso(),
+            read("2026-08-21T16:30:00+02:00").iso(),
             "2026-08-21T14:30:00Z"
         );
 
@@ -484,16 +530,13 @@ mod tests {
             return;
         }
         // On a machine set to Berlin, a bare 16:30 in August is 14:30 UTC.
-        assert_eq!(
-            parse("2026-08-21T16:30:00").expect("a wall clock").iso(),
-            "2026-08-21T14:30:00Z"
-        );
+        assert_eq!(read("2026-08-21T16:30:00").iso(), "2026-08-21T14:30:00Z");
     }
 
     /// What a tool reports, and that it survives being sent back.
     #[test]
     fn an_instant_shows_as_a_wall_clock_that_reads_back_the_same() {
-        let instant = crate::date::parse_iso("2026-08-21T14:30:00Z").expect("an instant");
+        let instant = wall("2026-08-21T14:30:00Z");
         let shown = format(instant);
         assert!(
             shown.contains('+') || shown.contains('-'),
@@ -501,7 +544,7 @@ mod tests {
         );
         assert_eq!(
             parse(&shown).expect(&shown),
-            instant,
+            When::At(instant),
             "{shown} did not read back"
         );
     }
@@ -545,6 +588,24 @@ mod tests {
             "",
         ] {
             assert!(load(hostile).is_none(), "{hostile} was read");
+        }
+    }
+
+    /// A bare date stays a day through `parse`, and becomes midnight here only when asked for an
+    /// instant. On this machine, east of UTC, that instant is the evening before in UTC, and the day
+    /// read back from it is still the same day.
+    #[test]
+    fn a_day_is_the_same_day_here_and_back() {
+        let When::Day(day) = parse("2026-08-21").expect("a day") else {
+            panic!("a bare date must stay a day");
+        };
+        assert_eq!(day.iso(), "2026-08-21");
+        assert_eq!(format(When::Day(day)), "2026-08-21");
+
+        let midnight = When::Day(day).instant();
+        assert_eq!(When::At(midnight).date().iso(), "2026-08-21");
+        if have_zones() && local_zone().as_deref() == Some("Europe/Berlin") {
+            assert_eq!(midnight.iso(), "2026-08-20T22:00:00Z");
         }
     }
 }

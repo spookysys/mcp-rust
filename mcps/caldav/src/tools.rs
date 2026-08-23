@@ -8,6 +8,7 @@
 
 use mcp::{Ctx, Out, Value, json};
 use net::Stamp;
+use net::date::When;
 use net::http::Url;
 use net::tz;
 
@@ -31,21 +32,44 @@ fn calendar(ctx: &Ctx) -> Result<Url, String> {
     })
 }
 
-/// A required ISO 8601 time argument.
-fn time(ctx: &Ctx, key: &str) -> Result<Stamp, String> {
+/// A required ISO 8601 argument: a day, or a time. See [`tz::parse`] for how each is read.
+fn time(ctx: &Ctx, key: &str) -> Result<When, String> {
     let text = ctx.str(key)?;
-    ical::read_time(text).map_err(|e| {
-        format!("`{key}`: {e}. Write it as 2026-08-21T14:30 for local time, or with a Z.")
+    tz::parse(text).map_err(|e| {
+        format!(
+            "`{key}`: {e}. Write it as 2026-08-21T14:30 for local time, or with a Z, or as 2026-08-21 \
+             for a whole day."
+        )
     })
 }
 
-/// An optional ISO 8601 time argument. Present but unreadable is an error, not a silent `None`.
-fn opt_time(ctx: &Ctx, key: &str) -> Result<Option<Stamp>, String> {
+/// An optional ISO 8601 argument. Present but unreadable is an error, not a silent `None`.
+fn opt_time(ctx: &Ctx, key: &str) -> Result<Option<When>, String> {
     match ctx.opt_str(key) {
         None => Ok(None),
-        Some(text) => ical::read_time(text).map(Some).map_err(|e| {
-            format!("`{key}`: {e}. Write it as 2026-08-21T14:30 for local time, or with a Z.")
+        Some(text) => tz::parse(text).map(Some).map_err(|e| {
+            format!(
+                "`{key}`: {e}. Write it as 2026-08-21T14:30 for local time, or with a Z, or as \
+                 2026-08-21 for a whole day."
+            )
         }),
+    }
+}
+
+/// Refuse a span that ends before it starts, or that mixes a day with a time.
+///
+/// Both ends of a whole-day event are days, and both ends of a timed one are times. A day and a time
+/// together would need a midnight to compare them, and the object could not be written either way.
+fn check_span(start: When, end: When) -> Result<(), String> {
+    match (start, end) {
+        (When::Day(from), When::Day(to)) if to < from => Err("`end` is before `start`".to_owned()),
+        (When::At(from), When::At(to)) if to < from => Err("`end` is before `start`".to_owned()),
+        (When::Day(_), When::At(_)) | (When::At(_), When::Day(_)) => Err(
+            "`start` and `end` must both be days, such as 2026-08-21, for a whole-day event, or both \
+             be times"
+                .to_owned(),
+        ),
+        _ => Ok(()),
     }
 }
 
@@ -85,9 +109,10 @@ fn new_uid() -> Result<String, String> {
 
 /// Build an `RRULE` value from the structured recurrence a tool takes.
 ///
-/// The parts are written in the order RFC 5545 lists them, which no server requires and every human
-/// reading the raw calendar will thank you for.
-fn rrule(value: &Value) -> Result<String, String> {
+/// `start` is the event's start, because RFC 5545 ties `UNTIL` to it: a day for a whole-day event,
+/// and otherwise a UTC time. The parts are written in the order RFC 5545 lists them, which no server
+/// requires and every human reading the raw calendar will thank you for.
+fn rrule(value: &Value, start: When) -> Result<String, String> {
     let mut parts = Vec::new();
 
     let freq = value
@@ -121,7 +146,16 @@ fn rrule(value: &Value) -> Result<String, String> {
         parts.push(format!("COUNT={count}"));
     }
     if let Some(until) = until {
-        parts.push(format!("UNTIL={}", ical::read_time(until)?.ical()));
+        let until = tz::parse(until).map_err(|e| format!("`until`: {e}"))?;
+        let last = match (start, until) {
+            (When::Day(_), until) => until.date().ical(),
+            (When::At(_), When::At(instant)) => instant.ical(),
+            // "Stop after this date" includes that day, so the rule ends at its last second here.
+            (When::At(_), When::Day(day)) => {
+                Stamp::from_unix(When::Day(day.plus_days(1)).instant().unix() - 1).ical()
+            }
+        };
+        parts.push(format!("UNTIL={last}"));
     }
 
     for (key, name) in [
@@ -253,7 +287,6 @@ fn event_json(event: &Event) -> Value {
         "summary": event.summary,
         "start": tz::format(event.start),
         "end": tz::format(event.end),
-        "whole_day": event.whole_day,
     });
     for (key, value) in [
         ("description", event.description.clone()),
@@ -271,9 +304,9 @@ fn event_json(event: &Event) -> Value {
 /// The events between two instants.
 pub fn list_events(ctx: &Ctx) -> Result<Out, String> {
     let calendar = calendar(ctx)?;
-    let from = time(ctx, "from")?;
-    let to = time(ctx, "to")?;
-    if to.unix() < from.unix() {
+    let from = time(ctx, "from")?.instant();
+    let to = time(ctx, "to")?.instant();
+    if to < from {
         return Err("`to` is before `from`".to_owned());
     }
 
@@ -293,7 +326,7 @@ pub fn list_events(ctx: &Ctx) -> Result<Out, String> {
         })
         .flatten()
         .collect();
-    events.sort_by_key(|event| event.start);
+    events.sort_by_key(|event| event.start.instant());
     let mut out = json!({
         "events": events.iter().map(event_json).collect::<Vec<_>>(),
         "count": events.len(),
@@ -307,29 +340,24 @@ pub fn list_events(ctx: &Ctx) -> Result<Out, String> {
 /// Add an event.
 pub fn create_event(ctx: &Ctx) -> Result<Out, String> {
     let calendar = calendar(ctx)?;
+    let start = time(ctx, "start")?;
+    let end = time(ctx, "end")?;
+    check_span(start, end)?;
     let event = Event {
         uid: new_uid()?,
         summary: ctx.str("summary")?.to_owned(),
         description: opt_text(ctx, "description"),
         location: opt_text(ctx, "location"),
         status: None,
-        start: time(ctx, "start")?,
-        end: time(ctx, "end")?,
-        whole_day: ctx
-            .args
-            .get("whole_day")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+        start,
+        end,
         rrule: ctx
             .args
             .get("repeats")
             .filter(|v| !v.is_null())
-            .map(rrule)
+            .map(|value| rrule(value, start))
             .transpose()?,
     };
-    if event.end.unix() < event.start.unix() {
-        return Err("`end` is before `start`".to_owned());
-    }
 
     let url = dav::object_url(&calendar, &event.uid)?;
     let body = ical::build_event(&event);
@@ -349,13 +377,7 @@ pub fn update_event(ctx: &Ctx) -> Result<Out, String> {
     let location = opt_text(ctx, "location");
     let start = opt_time(ctx, "start")?;
     let end = opt_time(ctx, "end")?;
-    let whole_day = ctx.args.get("whole_day").and_then(Value::as_bool);
-    let repeats = ctx
-        .args
-        .get("repeats")
-        .filter(|v| !v.is_null())
-        .map(rrule)
-        .transpose()?;
+    let repeats = ctx.args.get("repeats").filter(|v| !v.is_null()).cloned();
 
     config::with_server(|dav| {
         // Read, change, write back with the ETag. Sending only the changed fields is not an option:
@@ -385,14 +407,10 @@ pub fn update_event(ctx: &Ctx) -> Result<Out, String> {
         if let Some(end) = end {
             event.end = end;
         }
-        if let Some(whole_day) = whole_day {
-            event.whole_day = whole_day;
-        }
-        if let Some(repeats) = repeats {
-            event.rrule = Some(repeats);
-        }
-        if event.end.unix() < event.start.unix() {
-            return Err("that would put the end before the start".to_owned());
+        check_span(event.start, event.end)?;
+        // The rule is built after the start is known, because `UNTIL` takes its form from the start.
+        if let Some(repeats) = &repeats {
+            event.rrule = Some(rrule(repeats, event.start)?);
         }
 
         let body = ical::build_event(&event);
@@ -442,7 +460,7 @@ fn todo_json(todo: &Todo) -> Value {
 fn task_order(todo: &Todo) -> (i64, i64, String) {
     (
         todo.sort_order.unwrap_or(i64::MAX),
-        todo.due.map_or(i64::MAX, |due| due.unix()),
+        todo.due.map_or(i64::MAX, |due| due.instant().unix()),
         todo.summary.to_lowercase(),
     )
 }
@@ -457,8 +475,8 @@ pub fn list_todos(ctx: &Ctx) -> Result<Out, String> {
             TODO_STATUSES.join(", ")
         ));
     }
-    let due_after = opt_time(ctx, "due_after")?;
-    let due_before = opt_time(ctx, "due_before")?;
+    let due_after = opt_time(ctx, "due_after")?.map(When::instant);
+    let due_before = opt_time(ctx, "due_before")?.map(When::instant);
     let limit = ctx
         .args
         .get("limit")
@@ -488,11 +506,11 @@ pub fn list_todos(ctx: &Ctx) -> Result<Out, String> {
             }
             // A task with no due date is not in any due window. Including it would put every undated
             // task in the answer to "what is due this week", which is the opposite of the question.
-            let Some(due) = todo.due else {
+            let Some(due) = todo.due.map(When::instant) else {
                 return false;
             };
-            due_after.is_none_or(|after| due.unix() >= after.unix())
-                && due_before.is_none_or(|before| due.unix() <= before.unix())
+            due_after.is_none_or(|after| due >= after)
+                && due_before.is_none_or(|before| due <= before)
         })
         .collect();
     todos.sort_by_key(task_order);
@@ -763,42 +781,99 @@ mod tests {
         assert!(dav::safe_uid(&uid).is_ok());
     }
 
+    /// A start for a rule to hang on: a timed one, and a whole-day one.
+    fn timed() -> When {
+        tz::parse("2026-08-21T12:00:00Z").expect("a time")
+    }
+    fn whole_day() -> When {
+        tz::parse("2026-08-21").expect("a day")
+    }
+
     #[test]
     fn a_recurrence_is_written_in_the_order_the_standard_lists() {
         let every_other_friday = json!({ "freq": "weekly", "interval": 2, "byday": ["FR"] });
         assert_eq!(
-            rrule(&every_other_friday).expect("a rule"),
+            rrule(&every_other_friday, timed()).expect("a rule"),
             "FREQ=WEEKLY;INTERVAL=2;BYDAY=FR"
         );
 
         let three_days = json!({ "freq": "DAILY", "count": 3 });
-        assert_eq!(rrule(&three_days).expect("a rule"), "FREQ=DAILY;COUNT=3");
+        assert_eq!(
+            rrule(&three_days, timed()).expect("a rule"),
+            "FREQ=DAILY;COUNT=3"
+        );
 
         let until =
             json!({ "freq": "MONTHLY", "until": "2026-12-31T00:00:00Z", "bymonthday": [1, 15] });
         assert_eq!(
-            rrule(&until).expect("a rule"),
+            rrule(&until, timed()).expect("a rule"),
             "FREQ=MONTHLY;UNTIL=20261231T000000Z;BYMONTHDAY=1,15"
+        );
+    }
+
+    /// RFC 5545 ties `UNTIL` to `DTSTART`: a day for a whole-day event, a UTC time otherwise. And
+    /// "stop after this date" includes the day named, so a bare date on a timed rule becomes the last
+    /// second of that day here.
+    #[test]
+    fn until_takes_its_form_from_the_start() {
+        let rule = json!({ "freq": "DAILY", "until": "2026-12-31" });
+        assert_eq!(
+            rrule(&rule, whole_day()).expect("a rule"),
+            "FREQ=DAILY;UNTIL=20261231"
+        );
+        let timed_until = rrule(&rule, timed()).expect("a rule");
+        assert!(timed_until.ends_with('Z'), "{timed_until}");
+        if tz::local_zone().as_deref() == Some("Europe/Berlin") {
+            assert_eq!(timed_until, "FREQ=DAILY;UNTIL=20261231T225959Z");
+        }
+        // A time given for a whole-day rule is the day it falls on here.
+        assert_eq!(
+            rrule(
+                &json!({ "freq": "DAILY", "until": "2026-12-31T12:00:00Z" }),
+                whole_day()
+            )
+            .expect("a rule"),
+            "FREQ=DAILY;UNTIL=20261231"
         );
     }
 
     #[test]
     fn a_recurrence_that_cannot_mean_anything_is_refused() {
-        assert!(rrule(&json!({})).unwrap_err().contains("freq"));
+        assert!(rrule(&json!({}), timed()).unwrap_err().contains("freq"));
         assert!(
-            rrule(&json!({ "freq": "HOURLY" }))
+            rrule(&json!({ "freq": "HOURLY" }), timed())
                 .unwrap_err()
                 .contains("HOURLY")
         );
         assert!(
-            rrule(&json!({ "freq": "DAILY", "count": 3, "until": "2026-01-01T00:00:00Z" }))
-                .unwrap_err()
-                .contains("not both")
+            rrule(
+                &json!({ "freq": "DAILY", "count": 3, "until": "2026-01-01T00:00:00Z" }),
+                timed()
+            )
+            .unwrap_err()
+            .contains("not both")
         );
         assert!(
-            rrule(&json!({ "freq": "DAILY", "interval": 0 }))
+            rrule(&json!({ "freq": "DAILY", "interval": 0 }), timed())
                 .unwrap_err()
                 .contains("interval")
+        );
+    }
+
+    /// A whole-day event has two days, a timed one two times, and the two kinds never mix.
+    #[test]
+    fn a_span_is_two_days_or_two_times() {
+        assert!(check_span(whole_day(), tz::parse("2026-08-22").expect("a day")).is_ok());
+        assert!(check_span(timed(), timed()).is_ok());
+        assert!(
+            check_span(whole_day(), timed())
+                .unwrap_err()
+                .contains("both")
+        );
+        assert!(
+            check_span(tz::parse("2026-08-22").expect("a day"), whole_day())
+                .unwrap_err()
+                .contains("before")
         );
     }
 
@@ -811,7 +886,7 @@ mod tests {
             description: None,
             location: None,
             status: NEEDS_ACTION.to_owned(),
-            due: due.map(|d| ical::read_time(d).expect("a date")),
+            due: due.map(|d| tz::parse(d).expect("a date")),
             start: None,
             completed: None,
             sort_order: order,

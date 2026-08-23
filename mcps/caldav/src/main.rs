@@ -56,7 +56,7 @@ fn repeats_arg() -> Value {
             },
             "interval": { "type": "integer", "description": "Every N of those. 2 with WEEKLY is every other week." },
             "count": { "type": "integer", "description": "Stop after this many. Cannot be used with `until`." },
-            "until": { "type": "string", "description": "Stop after this date. Cannot be used with `count`." },
+            "until": { "type": "string", "description": "Stop after this day, as 2026-12-31, which is included. Cannot be used with `count`." },
             "byday": {
                 "type": "array",
                 "items": { "type": "string" },
@@ -126,9 +126,9 @@ const EVENT_TOOLS: &[Tool] = &[
     Tool::new(
         "create_event",
         ask_first!(
-            "Add an appointment, and return the `uid` that addresses it afterwards. For an all-day \
-             event set `whole_day` and give `end` as the day after the last one, which is how \
-             iCalendar counts."
+            "Add an appointment, and return the `uid` that addresses it afterwards. For a whole-day \
+             event give `start` and `end` as bare dates, with `end` the day after the last one, \
+             which is how iCalendar counts."
         ),
         || {
             json!({
@@ -136,9 +136,8 @@ const EVENT_TOOLS: &[Tool] = &[
                 "properties": {
                     "calendar": calendar_arg(),
                     "summary": { "type": "string", "description": "What it is called." },
-                    "start": { "type": "string", "description": "When it starts. A time with no zone is read as local; add a Z or an offset to say otherwise." },
-                    "end": { "type": "string", "description": "When it ends. With `whole_day`, the day AFTER the last one: iCalendar counts the end as exclusive." },
-                    "whole_day": { "type": "boolean", "description": "An all-day event, with no time of day. Then `end` is the day after the last one, so a one-day event on the 21st ends on the 22nd. Default false." },
+                    "start": { "type": "string", "description": "When it starts, as 2026-08-21T14:30. A time with no zone is read as local; add a Z or an offset to say otherwise. A bare date, as 2026-08-21, makes a whole-day event." },
+                    "end": { "type": "string", "description": "When it ends, in the same form as `start`. For a whole-day event, the day AFTER the last one: a one-day event on the 21st ends on the 22nd." },
                     "description": { "type": "string" },
                     "location": { "type": "string" },
                     "repeats": repeats_arg(),
@@ -164,9 +163,8 @@ const EVENT_TOOLS: &[Tool] = &[
                     "calendar": calendar_arg(),
                     "uid": uid_arg("event"),
                     "summary": { "type": "string" },
-                    "start": { "type": "string", "description": "A time with no zone is read as local." },
-                    "end": { "type": "string", "description": "With `whole_day`, the day AFTER the last one: iCalendar counts the end as exclusive." },
-                    "whole_day": { "type": "boolean", "description": "Then `end` is the day after the last one, so a one-day event on the 21st ends on the 22nd." },
+                    "start": { "type": "string", "description": "A time with no zone is read as local. A bare date, as 2026-08-21, makes it a whole-day event; then give `end` as a bare date too." },
+                    "end": { "type": "string", "description": "In the same form as `start`. For a whole-day event, the day AFTER the last one: a one-day event on the 21st ends on the 22nd." },
                     "description": { "type": "string", "description": "Empty text clears it." },
                     "location": { "type": "string", "description": "Empty text clears it." },
                     "repeats": repeats_arg(),
@@ -236,8 +234,8 @@ const TASK_TOOLS: &[Tool] = &[
                 "properties": {
                     "calendar": calendar_arg(),
                     "summary": { "type": "string", "description": "What the task is." },
-                    "due": { "type": "string", "description": "The deadline, ISO 8601." },
-                    "start": { "type": "string", "description": "When to begin, ISO 8601." },
+                    "due": { "type": "string", "description": "The deadline: a day, as 2026-09-01, or a time, as 2026-09-01T09:00." },
+                    "start": { "type": "string", "description": "When to begin, a day or a time." },
                     "description": { "type": "string" },
                     "location": { "type": "string" },
                     "status": {
@@ -266,8 +264,8 @@ const TASK_TOOLS: &[Tool] = &[
                     "calendar": calendar_arg(),
                     "uid": uid_arg("task"),
                     "summary": { "type": "string" },
-                    "due": { "type": "string", "description": "ISO 8601." },
-                    "start": { "type": "string", "description": "ISO 8601." },
+                    "due": { "type": "string", "description": "A day, as 2026-09-01, or a time, as 2026-09-01T09:00." },
+                    "start": { "type": "string", "description": "A day or a time." },
                     "description": { "type": "string", "description": "Empty text clears it." },
                     "location": { "type": "string", "description": "Empty text clears it." },
                     "status": {
@@ -491,8 +489,9 @@ const DOORS: &[Door] = &[
              `list_calendars` first: every other tool needs a calendar URL from it, and it also \
              reports this machine's clock and zone. Times come back as the local wall clock with its \
              offset, such as 2026-08-21T16:30:00+02:00. Write one the same way, or with a Z, or with \
-             no zone at all, which is read as local. An all-day event ends on the day after the last \
-             one, which is how iCalendar counts. Every tool that adds, changes or removes something \
+             no zone at all, which is read as local. A whole-day event has bare dates instead, such \
+             as 2026-08-21, and it ends on the day after the last one, which is how iCalendar \
+             counts. Every tool that adds, changes or removes something \
              needs the person to say yes to that exact action first: name what you are about to \
              write, and wait. One yes is enough here, because nothing on this door reaches another \
              person. There is no invitation and no attendee; a change lands on the person's own \
