@@ -285,6 +285,12 @@ function input(
         });
         return el("span", { class: "secret" }, box, eye);
     }
+    // A `format: "multiline"` field is a textarea: a prompt is a paragraph, not a line.
+    if (schema.format === "multiline") {
+        const box = el("textarea", { name, required, rows: "6" });
+        box.value = initial == null ? "" : String(initial);
+        return box;
+    }
     const type = schema.type === "integer" || schema.type === "number" ? "number" : "text";
     return el("input", { name, type, required, value: initial == null ? "" : String(initial) });
 }

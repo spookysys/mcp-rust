@@ -65,6 +65,9 @@ input, select { background: var(--card); border: 1px solid var(--border); border
     border-radius: 6px; color: inherit; font: inherit; max-width: 28rem; padding: .4rem .65rem; width: 100%; }
 input:focus-visible, select:focus-visible, button:focus-visible { outline: 2px solid var(--brand); outline-offset: 1px; }
 input[type="checkbox"] { height: 1rem; margin: 0; width: 1rem; }
+/* A multiline box, for a field whose value is a paragraph, such as a prompt. */
+form textarea { font: inherit; resize: vertical; width: 100%; }
+
 /* A password box with its eye. The eye sits inside the box's right edge. */
 .secret { display: block; max-width: 28rem; position: relative; }
 .secret input { padding-right: 2.5rem; }
