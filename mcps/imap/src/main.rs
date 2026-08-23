@@ -41,6 +41,11 @@ fn account_arg() -> Value {
     })
 }
 
+/// A password argument. `format: "password"` is what makes the Cockpit form mask the box.
+fn password_arg(description: &str) -> Value {
+    json!({ "type": "string", "format": "password", "description": description })
+}
+
 /// The `folder` argument, which defaults to the inbox.
 fn folder_arg() -> Value {
     json!({
@@ -502,8 +507,9 @@ const ADMIN_TOOLS: &[Tool] = &[
     .doing(Hints::READS),
     Tool::new(
         "add_account",
-        "Add a mail account. The submission server is guessed from the IMAP one when it is not given. \
-         Set the password afterwards with `set_password`.",
+        "Add a mail account, with its password. The submission server is guessed from the IMAP one \
+         when it is not given. Nothing ever reads a password back out: no tool returns one, and the \
+         status card says only whether one is stored.",
         || {
             json!({
                 "type": "object",
@@ -516,6 +522,8 @@ const ADMIN_TOOLS: &[Tool] = &[
                     "smtp_host": { "type": "string", "description": "The submission server. Guessed from the IMAP host when left out." },
                     "smtp_port": { "type": "integer", "description": "The submission port. Default 587 (STARTTLS); 465 is TLS from the start." },
                     "smtp_user": { "type": "string", "description": "A different user name for sending, if the provider wants one." },
+                    "password": password_arg("The password. Many providers want an application password here rather than the one you log in with."),
+                    "smtp_password": password_arg("A different password for sending, if the provider wants one. Otherwise the mail password is used for both."),
                 },
                 "required": ["name", "host", "user"],
             })
@@ -526,8 +534,8 @@ const ADMIN_TOOLS: &[Tool] = &[
     .doing(Hints::WRITES),
     Tool::new(
         "update_account",
-        "Change an account. Only the fields given are changed. Empty text clears `smtp_user` or \
-         `sent_folder`; an empty `bcc` list clears the quiet copies.",
+        "Change an account, or its password. Only the fields given are changed. Empty text clears \
+         `smtp_user` or `sent_folder`; an empty `bcc` list clears the quiet copies.",
         || {
             json!({
                 "type": "object",
@@ -544,6 +552,8 @@ const ADMIN_TOOLS: &[Tool] = &[
                     "sent_folder": { "type": "string", "description": "Where to file sent mail, when the server advertises no Sent folder. Empty text goes back to finding it." },
                     "save_to_sent": { "type": "boolean", "description": "Keep a copy of everything sent. Default true." },
                     "bcc": { "type": "array", "items": { "type": "string" }, "description": "Addresses quietly copied on everything this account sends. An empty list clears them." },
+                    "password": password_arg("A new password. Leave it out to keep the stored one."),
+                    "smtp_password": password_arg("A new password for sending only. Leave it out to keep what is stored."),
                 },
                 "required": ["account"],
             })
@@ -569,29 +579,6 @@ const ADMIN_TOOLS: &[Tool] = &[
     )
     .titled("Remove an account")
     .doing(Hints::DESTROYS),
-    Tool::new(
-        "set_password",
-        "Put an account's password in the login keyring. Nothing ever reads it back out: no tool \
-         returns it, and the status card says only whether one is stored.",
-        || {
-            json!({
-                "type": "object",
-                "properties": {
-                    "account": { "type": "string", "description": "Which account, by id or name." },
-                    "password": {
-                        "type": "string",
-                        "format": "password",
-                        "description": "The password. Many providers want an application password here rather than the one you log in with.",
-                    },
-                    "for_sending": { "type": "boolean", "description": "Store this as the submission password only, for a provider that wants a different one. Default false, which uses it for both." },
-                },
-                "required": ["account", "password"],
-            })
-        },
-        admin::set_password,
-    )
-    .titled("Set a password")
-    .doing(Hints::WRITES.networked()),
     Tool::new(
         "test_account",
         "Sign in and report what is there. This is the call that proves the host, the user name, and \
@@ -794,7 +781,7 @@ const DOORS: &[Door] = &[
         .described("imap MCP - the admin door, where a person sets up accounts and sweeps mail")
         .instructing(
             "Mail accounts, the spam lists, and the sweeps that delete in bulk. To set an account up: \
-             `add_account`, then `set_password`, then `test_account`, which is the one call that \
+             `add_account` with the password, then `test_account`, which is the one call that \
              proves the host, the user name and the password work together. No tool here returns a \
              password. The three delete tools show what they would remove and delete nothing until \
              called again with `preview: false`. Show the person the preview and get a clear yes \

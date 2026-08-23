@@ -111,12 +111,7 @@ fn the_mail_door_cannot_configure_the_account_or_sweep_a_folder() {
     admin.open();
     let settings = tool_names(&mut admin);
 
-    for kept_away in [
-        "add_account",
-        "update_account",
-        "remove_account",
-        "set_password",
-    ] {
+    for kept_away in ["add_account", "update_account", "remove_account"] {
         assert!(
             !mail.contains(&kept_away.to_owned()),
             "`{kept_away}` is on the mail door"

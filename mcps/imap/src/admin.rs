@@ -66,12 +66,14 @@ pub fn add_account(ctx: &Ctx) -> Result<Out, String> {
     };
 
     let added = accounts::add(account)?;
+    let stored = store_passwords(ctx, &added.id)?;
     mcp::changed(mcp::STATUS);
     Ok(json!({
         "account": added.id,
         "name": added.name,
         "next": format!(
-            "Set the password with `set_password` for account `{}`, then check it with `test_account`.",
+            "{}check it with `test_account` for account `{}`.",
+            if stored { "Now " } else { "Give `update_account` the password, then " },
             added.id
         ),
         "settings": added.describe(),
@@ -165,8 +167,23 @@ pub fn update_account(ctx: &Ctx) -> Result<Out, String> {
         }
     })?;
 
+    store_passwords(ctx, &changed.id)?;
     mcp::changed(mcp::STATUS);
     Ok(json!({ "account": changed.id, "settings": changed.describe() }).into())
+}
+
+/// Put the `password` and `smtp_password` arguments, those that were given, in the keyring. Answers
+/// whether a mail password was. A password travels with the account it belongs to, so adding or
+/// changing an account is one call, and nothing ever reads one back out.
+fn store_passwords(ctx: &Ctx, id: &str) -> Result<bool, String> {
+    let mut stored = false;
+    for (key, for_smtp) in [("password", false), ("smtp_password", true)] {
+        if let Some(password) = ctx.opt_str(key).filter(|password| !password.is_empty()) {
+            accounts::set_password(id, password, for_smtp)?;
+            stored |= !for_smtp;
+        }
+    }
+    Ok(stored)
 }
 
 /// Remove an account and its password.
@@ -177,26 +194,6 @@ pub fn remove_account(ctx: &Ctx) -> Result<Out, String> {
     Ok(format!(
         "the account `{}` and its password are gone. The mail on the server is untouched.",
         gone.name
-    )
-    .into())
-}
-
-/// Store an account's password in the keyring.
-pub fn set_password(ctx: &Ctx) -> Result<Out, String> {
-    let account = accounts::find(Some(ctx.str("account")?))?;
-    let password = ctx.str("password")?;
-    let for_sending = ctx
-        .args
-        .get("for_sending")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-
-    accounts::set_password(&account.id, password, for_sending)?;
-    mcp::changed(mcp::STATUS);
-    Ok(format!(
-        "the {} password for `{}` is in the keyring. Check it with `test_account`.",
-        if for_sending { "sending" } else { "mail" },
-        account.name
     )
     .into())
 }
