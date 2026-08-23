@@ -50,7 +50,11 @@ p { margin: 0 0 .75rem; }
 
 dl { display: grid; gap: .25rem 1.5rem; grid-template-columns: max-content 1fr; margin: 0; }
 dt { color: var(--subtle); }
-dd { margin: 0; }
+dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+
+/* A list of records, one block each, inside a field of the block above. */
+ul.records { display: grid; gap: .75rem; list-style: none; margin: 0; padding: 0; }
+ul.records li { border-left: 2px solid var(--border); padding-left: .75rem; }
 
 /* Forms. A field is a label, the control, and a hint under it. */
 .field { display: grid; gap: .25rem; margin: 0 0 1rem; }
@@ -61,7 +65,26 @@ input, select { background: var(--card); border: 1px solid var(--border); border
     border-radius: 6px; color: inherit; font: inherit; max-width: 28rem; padding: .4rem .65rem; width: 100%; }
 input:focus-visible, select:focus-visible, button:focus-visible { outline: 2px solid var(--brand); outline-offset: 1px; }
 input[type="checkbox"] { height: 1rem; margin: 0; width: 1rem; }
+/* A password box with its eye. The eye sits inside the box's right edge. */
+.secret { display: block; max-width: 28rem; position: relative; }
+.secret input { padding-right: 2.5rem; }
+.secret .eye { background: none; border: 0; border-radius: 4px; color: var(--subtle); display: inline-flex;
+    padding: .25rem; position: absolute; right: .4rem; top: 50%; transform: translateY(-50%); }
+.secret .eye:hover { background: var(--hover); color: var(--text); }
 label.check { align-items: center; display: flex; gap: .5rem; }
+
+/* A tool folded under its title, one of several in a card. */
+details.tool > summary { cursor: pointer; font-size: 1.125rem; font-weight: 500; padding: .5rem 0; }
+details.tool[open] > summary { margin-bottom: .5rem; }
+details.tool + details.tool { border-top: 1px solid var(--border); }
+details.tool > form { padding-bottom: .5rem; }
+
+/* A record panel: the dropdown with the actions beside it, and the form that applies below. */
+.pick { align-items: center; display: flex; flex-wrap: wrap; gap: .75rem; margin-bottom: 1.25rem; }
+.pick select { flex: 1; max-width: 28rem; }
+.actions { display: flex; flex-wrap: wrap; gap: .5rem; }
+/* The panel's answer line sits under the dropdown row and above the form. */
+.pick + .answer { margin: -.5rem 0 1.25rem; }
 
 /* Buttons are PatternFly 6's: a filled primary, an outlined secondary. */
 button { background: transparent; border: 1px solid var(--brand); border-radius: 999px; color: var(--brand);
@@ -69,6 +92,7 @@ button { background: transparent; border: 1px solid var(--brand); border-radius:
 button:hover { background: var(--hover); }
 button.primary { background: var(--brand); border-color: var(--brand); color: var(--brand-text); }
 button.primary:hover { background: var(--brand-hover); border-color: var(--brand-hover); }
+button.danger { background: var(--danger); border-color: var(--danger); color: var(--card); }
 button:disabled { cursor: default; opacity: .5; }
 
 /* What a call answered, under the control that made it. */
@@ -76,6 +100,7 @@ button:disabled { cursor: default; opacity: .5; }
 .answer { background: var(--hover); border-left: 3px solid var(--border-strong); border-radius: 6px; margin: 1rem 0 0;
     padding: .6rem .9rem; }
 .answer.failed { background: var(--danger-bg); border-left-color: var(--danger); }
+.answer.running { color: var(--subtle); }
 .answer dl { gap: .125rem 1rem; }
 
 ul.items { list-style: none; margin: 0; padding: 0; }

@@ -158,6 +158,9 @@ pub(crate) fn tools_list(door: &Door, params: &Value) -> Result<Value, Fault> {
                 if let Some(output) = t.output {
                     entry["outputSchema"] = output();
                 }
+                if let Some(group) = t.group {
+                    entry["_meta"] = json!({ "group": group });
+                }
                 entry
             }))
             .map_err(|_| {

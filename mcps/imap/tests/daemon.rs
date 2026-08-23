@@ -165,12 +165,11 @@ fn both_doors_list_accounts_and_only_the_admin_one_shows_the_settings() {
     // settings, which is the difference worth having two of them for.
     let agent_fields = seen_by_agent["result"]["structuredContent"]["accounts"].clone();
     assert!(agent_fields.is_array(), "{seen_by_agent}");
-    assert_eq!(seen_by_admin["result"]["structuredContent"]["count"], 0);
-    assert!(
-        seen_by_agent["result"]["structuredContent"]
-            .get("count")
-            .is_none(),
-        "the agent's listing carries no settings: {seen_by_agent}"
+    assert_eq!(
+        seen_by_admin["result"]["structuredContent"]["accounts"]
+            .as_array()
+            .map(Vec::len),
+        Some(0)
     );
 
     let description = agent_schema["description"].as_str().unwrap_or_default();
@@ -187,8 +186,7 @@ fn the_status_card_answers_without_a_mail_server() {
 
     let status = admin.resource(mcp::STATUS);
     assert_eq!(status["name"], "imap");
-    assert!(status.get("accounts").is_some(), "{status}");
-    assert!(status.get("count").is_some(), "{status}");
+    assert!(status["accounts"].is_array(), "{status}");
 }
 
 /// A whole install: nothing set up, an account added, changed, and removed again. One test rather than
@@ -220,8 +218,10 @@ fn an_account_is_added_changed_and_removed() {
     let settings = &added["result"]["structuredContent"]["settings"];
     let id = settings["account"].as_str().expect("an id").to_owned();
     // The submission host is guessed from the reading one, which is right at nearly every provider.
-    assert_eq!(settings["smtp"], "smtp.example.org:587");
-    assert_eq!(settings["imap"], "imap.example.org:993");
+    assert_eq!(settings["smtp_host"], "smtp.example.org");
+    assert_eq!(settings["smtp_port"], 587);
+    assert_eq!(settings["host"], "imap.example.org");
+    assert_eq!(settings["port"], 993);
     assert_eq!(
         settings["password"], false,
         "a new account has no password yet"
@@ -235,7 +235,11 @@ fn an_account_is_added_changed_and_removed() {
     assert_eq!(twice["result"]["isError"], true, "{twice}");
 
     let status = admin.resource(mcp::STATUS);
-    assert_eq!(status["count"], 1, "{status}");
+    assert_eq!(
+        status["accounts"].as_array().map(Vec::len),
+        Some(1),
+        "{status}"
+    );
 
     // The mail door now gets past "no account" and stops at "no password", which is the next thing
     // for a person to do.
@@ -249,11 +253,8 @@ fn an_account_is_added_changed_and_removed() {
         json!({ "account": &id, "smtp_port": 465 }),
     );
     let settings = &changed["result"]["structuredContent"]["settings"];
-    assert_eq!(settings["smtp"], "smtp.example.org:465");
-    assert_eq!(
-        settings["imap"], "imap.example.org:993",
-        "the reading side was not touched"
-    );
+    assert_eq!(settings["smtp_port"], 465);
+    assert_eq!(settings["port"], 993, "the reading side was not touched");
     assert_eq!(settings["name"], "Work");
 
     // A port that is not a port is refused rather than stored.
@@ -262,7 +263,11 @@ fn an_account_is_added_changed_and_removed() {
 
     admin.text("remove_account", json!({ "account": &id }));
     let status = admin.resource(mcp::STATUS);
-    assert_eq!(status["count"], 0, "{status}");
+    assert_eq!(
+        status["accounts"].as_array().map(Vec::len),
+        Some(0),
+        "{status}"
+    );
 
     // Adding, changing and removing each told the page. The two refused calls did not.
     let updates = admin.seen("notifications/resources/updated");

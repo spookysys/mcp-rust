@@ -1,7 +1,7 @@
 // The status card. The lib builds `mcp://status` from the backend's own fields plus name, version, and
 // the number of open connections, so no backend has to provide one.
 
-import { el, fill, label } from "./dom.ts";
+import { el, fill, view } from "./dom.ts";
 import type { Mcp } from "./mcp.ts";
 
 export const STATUS = "mcp://status";
@@ -19,14 +19,7 @@ export async function statusCard(mcp: Mcp): Promise<HTMLElement> {
                 String(name ?? "unknown"),
                 el("span", { class: "muted" }, ` ${version ?? ""}`),
             ),
-            el(
-                "dl",
-                {},
-                ...rows({
-                    connections: String(connections ?? 0),
-                    ...rest,
-                }),
-            ),
+            view({ connections: connections ?? 0, ...brief(rest) }),
         );
     };
     // The daemon pushes when the resource changes; the card redraws on the push, never on a timer. A
@@ -39,9 +32,17 @@ export async function statusCard(mcp: Mcp): Promise<HTMLElement> {
     return card;
 }
 
-function rows(fields: Record<string, unknown>): HTMLElement[] {
-    return Object.entries(fields).flatMap(([key, value]) => [
-        el("dt", {}, label(key)),
-        el("dd", {}, typeof value === "object" ? JSON.stringify(value) : String(value)),
-    ]);
+/**
+ * The card is a summary. A list of records is shown by name, because the picker under the card is
+ * where one of them is looked at and changed; everything else is shown as it is.
+ */
+function brief(fields: Record<string, unknown>): Record<string, unknown> {
+    return Object.fromEntries(
+        Object.entries(fields).map(([key, value]) => [
+            key,
+            Array.isArray(value) && value.some((item) => typeof item === "object" && item !== null)
+                ? value.map((item) => String(item?.name ?? item?.[key.replace(/s$/, "")] ?? "?")).join(", ")
+                : value,
+        ]),
+    );
 }

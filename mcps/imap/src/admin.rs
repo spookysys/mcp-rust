@@ -24,11 +24,7 @@ use crate::tools;
 /// Every account, in full, minus anything secret.
 pub fn list_accounts(_: &Ctx) -> Result<Out, String> {
     let accounts = accounts::all()?;
-    Ok(json!({
-        "accounts": accounts.iter().map(Account::describe).collect::<Vec<_>>(),
-        "count": accounts.len(),
-    })
-    .into())
+    Ok(json!({ "accounts": accounts.iter().map(Account::describe).collect::<Vec<_>>() }).into())
 }
 
 /// Add an account. The password is set separately, so this never carries one.

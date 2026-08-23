@@ -13,7 +13,10 @@ export interface Tool {
     title?: string;
     description: string;
     inputSchema: Schema;
-    _meta?: Record<string, unknown>;
+    /** The behaviour hints. A client is told to treat them as untrusted; here they only shape a button. */
+    annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean };
+    /** `group` is the heading the backend put this tool under for the page. */
+    _meta?: { group?: string };
 }
 
 export interface Schema {
@@ -59,7 +62,7 @@ class Fault extends Error {
 export class Mcp {
     private nextId = 1;
     private pending = new Map<number, { ok: (v: any) => void; fail: (e: Error) => void }>();
-    private watching = new Map<string, () => void>();
+    private watching = new Map<string, (() => void)[]>();
     /** Which protocol the daemon serves. Set once, by `probe`. */
     private modern = true;
 
@@ -141,9 +144,15 @@ export class Mcp {
      * is watching, so with no page open it does no work.
      */
     async watch(uri: string, onChange: () => void): Promise<void> {
-        this.watching.set(uri, onChange);
-        if (this.modern) await this.listen(uri);
-        else await this.request("resources/subscribe", { uri });
+        // One subscription per resource, however many parts of the page watch it.
+        const watchers = this.watching.get(uri);
+        if (watchers) {
+            watchers.push(onChange);
+        } else {
+            this.watching.set(uri, [onChange]);
+            if (this.modern) await this.listen(uri);
+            else await this.request("resources/subscribe", { uri });
+        }
         onChange();
     }
 
@@ -191,7 +200,7 @@ export class Mcp {
 
     private receive(msg: any): void {
         if (msg.method === "notifications/resources/updated") {
-            this.watching.get(msg.params?.uri)?.();
+            for (const onChange of this.watching.get(msg.params?.uri) ?? []) onChange();
             return;
         }
         // The acknowledgment settles a `subscriptions/listen`, and it names the request that opened it,

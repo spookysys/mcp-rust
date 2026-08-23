@@ -54,13 +54,18 @@ impl Account {
     }
 
     /// What a tool may say about this account. No password, and no way to derive one.
+    ///
+    /// Each field is named the way `update_account` takes it, so the Cockpit form that picks an
+    /// account can start from what it reports without a table in between.
     pub fn describe(&self) -> Value {
         let mut out = json!({
             "account": self.id,
             "name": self.name,
             "address": self.address,
-            "imap": format!("{}:{}", self.host, self.port),
-            "smtp": format!("{}:{}", self.smtp_host, self.smtp_port),
+            "host": self.host,
+            "port": self.port,
+            "smtp_host": self.smtp_host,
+            "smtp_port": self.smtp_port,
             "user": self.user,
             "save_to_sent": self.save_to_sent,
             "bcc": self.bcc,
@@ -422,9 +427,8 @@ pub fn status() -> Value {
     match all() {
         Ok(accounts) => json!({
             "accounts": accounts.iter().map(Account::describe).collect::<Vec<_>>(),
-            "count": accounts.len(),
         }),
-        Err(e) => json!({ "accounts": [], "count": 0, "problem": e }),
+        Err(e) => json!({ "accounts": [], "problem": e }),
     }
 }
 
@@ -512,7 +516,9 @@ mod tests {
         let described = account("abc123", "Work").describe();
         let text = described.to_string();
         assert!(text.contains("abc123"));
-        assert!(text.contains("imap.example.org:993"));
+        // Each setting under the name `update_account` takes it, so a form can start from it.
+        assert_eq!(described["host"], "imap.example.org");
+        assert_eq!(described["port"], 993);
         // The only mention of a password is whether there is one.
         assert!(described["password"].as_bool().is_some(), "{described}");
         assert!(!text.contains("hunter2"), "{text}");

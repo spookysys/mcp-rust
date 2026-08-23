@@ -47,6 +47,16 @@ shown as on in its form, an untouched box sends nothing, and a tool that reads a
 exactly that. Name a status field the way the tool names its argument, and the form is right without a
 line of page code.
 
+A status list of records is a kind of thing a person keeps, and it gets a panel of its own. A list
+`accounts` whose records each carry an `account` is that kind, and the tools named for it place
+themselves: `add_account` is the form behind "New account" in the panel's dropdown, `update_account` is
+the form behind an existing one, filled from its record, and any other `<verb>_account` is a button
+beside the dropdown, asking twice when the tool says it destroys. Name each record's fields the way the
+tools take them, and the Mail page gets its accounts panel from the names alone. Anywhere else a tool
+takes an `account`, the box is a dropdown of the accounts. The status card shows such a list by name
+only, and every tool not named for a record is folded under its title in one "Tools" card, in the order
+the backend declares them.
+
 ## Layout
 
 | file | what it is |

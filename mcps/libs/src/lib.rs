@@ -353,6 +353,9 @@ pub struct Tool {
     pub output: Option<fn() -> Value>,
     /// What the tool does to the world, as advice to a client. See [`Hints`].
     pub hints: Hints,
+    /// Which tools this one sits with on the Cockpit page, set with [`Tool::grouped`]. Sent in the
+    /// tool's `_meta`, where a client is free to ignore it, and the page makes one card per group.
+    pub group: Option<&'static str>,
     pub call: CallFn,
 }
 
@@ -370,7 +373,18 @@ impl Tool {
             schema,
             output: None,
             hints: Hints::NONE,
+            group: None,
             call,
+        }
+    }
+
+    /// Put this tool with others on the Cockpit page, under a heading. A tool named for a kind of
+    /// record the status lists, such as `test_account`, already has a place on that record's panel
+    /// and needs no group; this is for the rest, so the spam lists sit apart from the sweeps.
+    pub const fn grouped(self, group: &'static str) -> Tool {
+        Tool {
+            group: Some(group),
+            ..self
         }
     }
 

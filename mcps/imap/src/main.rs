@@ -126,7 +126,8 @@ const MAIL_TOOLS: &[Tool] = &[
         tools::list_accounts,
     )
     .titled("List the accounts")
-    .doing(Hints::READS),
+    .doing(Hints::READS)
+    .grouped("Listing"),
     Tool::new(
         "list_folders",
         "Every folder, with its role, plus this machine's clock and zone. Read this before searching \
@@ -604,7 +605,8 @@ const ADMIN_TOOLS: &[Tool] = &[
         admin::spam_lists,
     )
     .titled("The spam lists")
-    .doing(Hints::READS),
+    .doing(Hints::READS)
+    .grouped("Spam"),
     Tool::new(
         "edit_spam_list",
         "Add domains to one of the lists, or take them off. An address is accepted where a domain is \
@@ -623,7 +625,8 @@ const ADMIN_TOOLS: &[Tool] = &[
         admin::edit_spam_list,
     )
     .titled("Edit a spam list")
-    .doing(Hints::WRITES),
+    .doing(Hints::WRITES)
+    .grouped("Spam"),
     Tool::new(
         "delete_spam",
         ask_first!(
@@ -646,7 +649,8 @@ const ADMIN_TOOLS: &[Tool] = &[
         admin::delete_spam,
     )
     .titled("Delete the spam")
-    .doing(Hints::DESTROYS.networked()),
+    .doing(Hints::DESTROYS.networked())
+    .grouped("Deleting"),
     Tool::new(
         "delete_by_domain",
         ask_first!(
@@ -669,7 +673,8 @@ const ADMIN_TOOLS: &[Tool] = &[
         admin::delete_by_domain,
     )
     .titled("Delete everything from a domain")
-    .doing(Hints::DESTROYS.networked()),
+    .doing(Hints::DESTROYS.networked())
+    .grouped("Deleting"),
     Tool::new(
         "delete_by_search",
         ask_first!(
@@ -696,7 +701,8 @@ const ADMIN_TOOLS: &[Tool] = &[
         admin::delete_by_search,
     )
     .titled("Delete by a rule")
-    .doing(Hints::DESTROYS.networked()),
+    .doing(Hints::DESTROYS.networked())
+    .grouped("Deleting"),
 ];
 
 // ---- the slash commands a person picks -------------------------------------------------------------

@@ -8,50 +8,158 @@
 // reads absence as "keep" or as its default gets exactly that. A prefilled box that was emptied sends
 // the empty value, which is how a setting is cleared.
 
-import { el, fill, label } from "./dom.ts";
+import { el, fill, label, view } from "./dom.ts";
 import type { Mcp, Schema, Tool } from "./mcp.ts";
 
-export function toolForm(mcp: Mcp, tool: Tool, preset: Record<string, unknown> = {}): HTMLElement {
-    const answer = el("p", { class: "answer" });
+/** A record picked on the panel a form sits in, which fills the form's `key` argument. */
+export interface Under {
+    /** The argument the picked record fills, such as `account`. */
+    key: string;
+    select: HTMLSelectElement;
+    /** The record picked right now. */
+    record: () => Record<string, unknown>;
+    /** The one line under the panel's buttons where a button's answer goes. */
+    answer: HTMLElement;
+}
+
+/** How a tool is shown: folded under its title, open as the panel's own form, or as one button. */
+export type Shape = "folded" | "open" | "button";
+
+/**
+ * One tool as a form. `status` is what the card reports, and a field starts at its field of the same
+ * name. Under a picker, the picker's argument is not a field: it is read from the picker on submit,
+ * and the other fields start from the picked record, again on every pick. `label` is the button's
+ * text when the tool's title would read wrong on a button.
+ */
+export function toolForm(
+    mcp: Mcp,
+    tool: Tool,
+    status: Record<string, unknown> = {},
+    shape: Shape = "folded",
+    under?: Under,
+    label?: string,
+): HTMLElement {
+    // A button under a panel answers on the panel's line, so the buttons' row keeps its shape.
+    const answer = shape === "button" && under ? under.answer : el("p", { class: "answer" });
     const required = new Set(tool.inputSchema?.required ?? []);
     // The daemon sends the properties in name order, so the schema cannot say which come first. The
     // required ones do: they are the fields a person cannot skip.
-    const properties = Object.entries(tool.inputSchema?.properties ?? {}).sort(
-        ([a], [b]) => Number(required.has(b)) - Number(required.has(a)),
-    );
-    const initial = Object.fromEntries(
-        properties.map(([name, schema]) => [name, start(schema, preset[name])]),
-    );
+    const properties = Object.entries(tool.inputSchema?.properties ?? {})
+        .filter(([name]) => name !== under?.key)
+        .sort(([a], [b]) => Number(required.has(b)) - Number(required.has(a)));
+    const schemas = Object.fromEntries(properties);
 
-    const form = el(
-        "form",
-        {
-            class: "card",
-            onsubmit: (event: Event) => {
-                event.preventDefault();
-                const current = Object.fromEntries(
-                    properties.map(([name, schema]) => [
-                        name,
-                        read(schema, form.elements.namedItem(name) as HTMLInputElement | null),
-                    ]),
-                );
-                const args = changes(Object.fromEntries(properties), required, initial, current);
-                mcp.call(tool.name, args)
-                    .then(({ text, failed }) => say(answer, text, failed))
-                    .catch((e) => say(answer, String(e), true));
-            },
+    const fields = el("div");
+    let initial: Record<string, unknown> = {};
+    const render = () => {
+        const preset = { ...status, ...under?.record() };
+        initial = Object.fromEntries(
+            properties.map(([name, schema]) => [name, start(schema, preset[name])]),
+        );
+        fill(
+            fields,
+            ...properties.map(([name, schema]) =>
+                field(name, schema, required.has(name), initial[name], status),
+            ),
+        );
+    };
+    render();
+    under?.select.addEventListener("change", render);
+
+    const title = tool.title ?? tool.name;
+    const form = el("form", {
+        onsubmit: (event: Event) => {
+            event.preventDefault();
+            const current = Object.fromEntries(
+                properties.map(([name, schema]) => [
+                    name,
+                    read(schema, form.elements.namedItem(name) as HTMLInputElement | null),
+                ]),
+            );
+            const args = changes(schemas, required, initial, current);
+            if (under) args[under.key] = under.select.value;
+            // A call to a mail or calendar server can take seconds. The button goes grey and the
+            // answer line says what is running, so a second click is neither possible nor needed.
+            const button = form.querySelector("button[type=submit]") as HTMLButtonElement | null;
+            if (button) button.disabled = true;
+            say(answer, `${title}...`, false, true);
+            mcp.call(tool.name, args)
+                .then(({ text, failed }) => say(answer, text, failed))
+                .catch((e) => say(answer, String(e), true))
+                .finally(() => {
+                    if (button) button.disabled = false;
+                });
         },
-        el("h3", {}, tool.title ?? tool.name),
+    });
+
+    if (shape === "button") {
+        const button = el("button", { type: "submit" }, label ?? title);
+        // A button that destroys something asks with a second click. The first changes the words, the
+        // second submits and puts them back, and a click anywhere else puts them back too.
+        if (tool.annotations?.destructiveHint) {
+            let armed = false;
+            const disarm = () => {
+                armed = false;
+                button.classList.remove("danger");
+                fill(button, label ?? title);
+                document.removeEventListener("click", away);
+            };
+            const away = (event: Event) => {
+                if (event.target !== button) disarm();
+            };
+            button.addEventListener("click", (event) => {
+                if (armed) {
+                    disarm();
+                    return;
+                }
+                event.preventDefault();
+                armed = true;
+                button.classList.add("danger");
+                fill(button, `${label ?? title}?`);
+                setTimeout(() => document.addEventListener("click", away), 0);
+            });
+        }
+        fill(form, button, under ? null : answer);
+        return el("div", { class: "action", title: tool.description ?? "" }, form);
+    }
+    fill(
+        form,
         tool.description ? el("p", { class: "hint" }, tool.description) : null,
-        ...properties.map(([name, schema]) => field(name, schema, required.has(name), initial[name])),
-        el("button", { type: "submit", class: "primary" }, properties.length ? "Apply" : "Run"),
+        fields,
+        el(
+            "button",
+            { type: "submit", class: "primary" },
+            label ?? (properties.length ? "Apply" : "Run"),
+        ),
         answer,
     );
-    return form;
+    if (shape === "open") return form;
+    return el("details", { class: "tool" }, el("summary", {}, title), form);
 }
 
-/** Where a field starts: the preset, then the schema's default, then nothing. A checkbox is never nothing. */
+/**
+ * The records of the status list that `key` names one of: `accounts` for `account`. A list is the
+ * plural of its key, and each record carries the key, which is the convention every backend here
+ * follows. An empty list is still a list, so a fresh install has a panel to add the first record on.
+ * `undefined` when the status has no such list.
+ */
+export function recordsKeyedBy(
+    key: string,
+    status: Record<string, unknown>,
+): Record<string, unknown>[] | undefined {
+    const list = status[`${key}s`];
+    if (!Array.isArray(list)) return undefined;
+    const records = list.filter((item) => typeof item === "object" && item !== null && key in item);
+    return records.length === list.length ? records : undefined;
+}
+
+/**
+ * Where a field starts: the preset, then the schema's default, then nothing. A checkbox is never
+ * nothing. A password box is always nothing: what a record reports under `password` is whether one is
+ * stored, never the password.
+ */
 function start(schema: Schema, preset: unknown): unknown {
+    if (schema.format === "password") return undefined;
     const value = preset ?? schema.default;
     if (schema.type === "boolean") return value === true;
     return value;
@@ -96,7 +204,13 @@ function same(a: unknown, b: unknown): boolean {
 }
 
 /** The key is the label, and the schema's sentence about it goes under the control. */
-function field(name: string, schema: Schema, required: boolean, initial: unknown): HTMLElement {
+function field(
+    name: string,
+    schema: Schema,
+    required: boolean,
+    initial: unknown,
+    status: Record<string, unknown>,
+): HTMLElement {
     const hint = schema.description ? el("p", { class: "hint" }, schema.description) : null;
     if (schema.type === "boolean") {
         return el(
@@ -115,12 +229,35 @@ function field(name: string, schema: Schema, required: boolean, initial: unknown
         "label",
         { class: "field" },
         el("span", {}, label(name), required ? el("em", { class: "required" }, " *") : null),
-        input(name, schema, required, initial),
+        input(name, schema, required, initial, status),
         hint,
     );
 }
 
-function input(name: string, schema: Schema, required: boolean, initial: unknown): HTMLElement {
+function input(
+    name: string,
+    schema: Schema,
+    required: boolean,
+    initial: unknown,
+    status: Record<string, unknown>,
+): HTMLElement {
+    // An argument that names a record the status lists, such as `account`, is a choice among those
+    // records and never something to type. An optional one may also be left empty.
+    const records = recordsKeyedBy(name, status);
+    if (records) {
+        return el(
+            "select",
+            { name, required },
+            required ? null : el("option", { value: "" }, ""),
+            ...records.map((record) =>
+                el(
+                    "option",
+                    { value: String(record[name]), selected: record[name] === initial },
+                    String(record.name ?? record[name]),
+                ),
+            ),
+        );
+    }
     if (schema.enum) {
         return el(
             "select",
@@ -134,47 +271,43 @@ function input(name: string, schema: Schema, required: boolean, initial: unknown
         const value = Array.isArray(initial) ? initial.join(", ") : "";
         return el("input", { name, type: "text", required, value });
     }
-    // A `format: "password"` field is masked, so the page never shows a secret. Values only go in; no
-    // method ever returns one.
-    const type =
-        schema.format === "password"
-            ? "password"
-            : schema.type === "integer" || schema.type === "number"
-              ? "number"
-              : "text";
+    // A `format: "password"` field is masked, with an eye to unmask what was typed. Values only go
+    // in; no method ever returns one, so the box is always empty to begin with.
+    if (schema.format === "password") {
+        const box = el("input", { name, type: "password", required, autocomplete: "new-password" });
+        const eye = el("button", { type: "button", class: "eye", "aria-label": "Show the password" });
+        eye.innerHTML = EYE;
+        eye.addEventListener("click", () => {
+            const shown = box.type === "password";
+            box.type = shown ? "text" : "password";
+            eye.innerHTML = shown ? EYE_OFF : EYE;
+            eye.setAttribute("aria-label", shown ? "Hide the password" : "Show the password");
+        });
+        return el("span", { class: "secret" }, box, eye);
+    }
+    const type = schema.type === "integer" || schema.type === "number" ? "number" : "text";
     return el("input", { name, type, required, value: initial == null ? "" : String(initial) });
 }
 
-/**
- * Show a tool's answer. Every tool here answers in JSON or in one sentence; an object becomes one row
- * per field, and anything else is shown as it came.
- */
-function say(answer: HTMLElement, text: string, failed: boolean): void {
-    answer.classList.toggle("failed", failed);
-    fill(answer, ...view(text));
-}
+/** An eye, and an eye with a line through it. Drawn in the current colour, so they follow the theme. */
+const EYE =
+    '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" ' +
+    'stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/>' +
+    '<circle cx="12" cy="12" r="3"/></svg>';
+const EYE_OFF =
+    '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" ' +
+    'stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/>' +
+    '<circle cx="12" cy="12" r="3"/><path d="M4 4l16 16"/></svg>';
 
-function view(text: string): (Node | string)[] {
-    let parsed: unknown;
+/** Show a tool's answer, or that it is still running. Every tool here answers in JSON or in one sentence. */
+function say(answer: HTMLElement, text: string, failed: boolean, running = false): void {
+    answer.classList.toggle("failed", failed);
+    answer.classList.toggle("running", running);
+    let parsed: unknown = text;
     try {
         parsed = JSON.parse(text);
     } catch {
-        return [text];
+        // One sentence, shown as it came.
     }
-    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return [text];
-    return [
-        el(
-            "dl",
-            {},
-            ...Object.entries(parsed).flatMap(([key, value]) => [
-                el("dt", {}, label(key)),
-                el("dd", {}, plain(value)),
-            ]),
-        ),
-    ];
-}
-
-function plain(value: unknown): string {
-    if (Array.isArray(value) && value.every((item) => typeof item !== "object")) return value.join(", ");
-    return typeof value === "object" && value !== null ? JSON.stringify(value) : String(value);
+    fill(answer, view(parsed));
 }

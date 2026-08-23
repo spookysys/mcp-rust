@@ -31,6 +31,37 @@ export function fill(into: HTMLElement, ...children: Child[]): void {
     into.replaceChildren(...children.filter(keep));
 }
 
+/**
+ * A JSON value as a person reads it. An object is one row per field; a list of objects is one such
+ * block per item, stacked; a list of plain values is one line; a boolean is a word. Every daemon here
+ * answers in JSON, and the status card and a tool's answer are both this.
+ */
+export function view(value: unknown): Node | string {
+    if (Array.isArray(value)) {
+        if (value.some((item) => typeof item === "object" && item !== null)) {
+            return el("ul", { class: "records" }, ...value.map((item) => el("li", {}, view(item))));
+        }
+        return value.map(word).join(", ");
+    }
+    if (typeof value === "object" && value !== null) {
+        return el(
+            "dl",
+            {},
+            ...Object.entries(value).flatMap(([key, item]) => [
+                el("dt", {}, label(key)),
+                el("dd", {}, view(item)),
+            ]),
+        );
+    }
+    return word(value);
+}
+
+function word(value: unknown): string {
+    if (value === true) return "yes";
+    if (value === false) return "no";
+    return String(value);
+}
+
 /** The page's root in the document, and a hook that replaces it with the boot error. */
 export function shell(title: string): { main: HTMLElement; fail: (e: unknown) => void } {
     document.title = title;
