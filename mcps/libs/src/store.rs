@@ -5,7 +5,7 @@
 //! the two apart means a call site says which of the four places a file belongs in, and this module
 //! never has to decide. It is the same mechanics wherever the file goes:
 //!
-//! ```ignore
+//! ```text
 //! store::load(&xdg::config("imap")?, "accounts.json")?
 //! ```
 //!

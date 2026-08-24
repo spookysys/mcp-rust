@@ -6,7 +6,7 @@
 //! request, and implements every MCP method. A backend writes a literal and a function, never a line
 //! of protocol. If it ever needs more than that, the gap is here, and this is the crate we fix.
 //!
-//! ```ignore
+//! ```text
 //! const TOOLS: &[Tool] = &[
 //!     Tool::new("greet", "Say hello.", || json!({ "type": "object" }), greet),
 //! ];
@@ -852,7 +852,8 @@ impl Ctx<'_> {
 ///
 /// Use it wherever a backend reaches its own `static`, in place of `lock().unwrap()`:
 ///
-/// ```ignore
+/// ```
+/// # use std::sync::{Mutex, MutexGuard};
 /// static NOTES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 ///
 /// fn notes() -> MutexGuard<'static, Vec<String>> {
