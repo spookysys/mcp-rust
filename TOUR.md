@@ -1,32 +1,29 @@
-# mcp-rust, walked through
+# A tour of mcp-rust
 
-Read this top to bottom once. After it, you should be able to open any file in the repository and know
-what it does and why.
+This file walks through the repository once, part by part. It says what each piece does and why we
+built it that way. The rules we follow when we change the code are in [AGENTS.md](AGENTS.md); this
+file is the guided read.
 
 ---
 
-## 1. What this is, and why it exists
+## 1. What this is
 
 `mcp-rust` runs local MCP servers as small Rust daemons. MCP, the Model Context Protocol, is how an AI
 agent gets tools and data. Each backend here is a daemon: a long-running process that owns one piece of
 state and answers tool calls against it.
 
-Why a daemon, rather than a server spawned for each agent session? Because of what the state is. The
-project this replaces ran a fleet of Node and Python servers over HTTP, behind a proxy, with a shared
-store. Its failures are the reason for most of the rules in `AGENTS.md`:
-
-- a proxy that stayed `active` and green for hours while its children had died;
-- three daemons that each passed an existence check on a truncated file and then broke the same day;
-- tests named after the implementation that stayed green while the daemon they described could not start.
-
-This project does the same job in Rust: sockets not HTTP, one process per user, with those failures
-designed out.
+We run a daemon per user, rather than a server per agent session, because of what the state is. A mail
+account belongs to one person, and so does a calendar. We want one connection to the mail server,
+shared by every chat window, and we want it gone when nobody is asking. Socket activation gives us
+both: systemd starts the daemon on the first connection, and the daemon may exit when idle.
 
 The pieces:
 
-- `mcps/libs/` (the `mcp` crate): the library every backend is built on.
-- `examples/demo/`: the backend to copy when you want an example of every feature.
-- `examples/hello/`: the backend to copy when tools are all you need.
+- `mcps/libs/` (the `mcp` crate): the runtime every backend is built on.
+- `mcps/imap/` and `mcps/caldav/`: the two backends a person installs, mail and calendar.
+- `net/`: TLS, HTTP/1.1, and the date and zone code the two backends share. It knows nothing of MCP.
+- `mcps/examples/demo/`: the backend to copy when you want an example of every feature.
+- `mcps/examples/hello/`: the backend to copy when tools are all you need.
 - `mcpcat/`: a small relay, so an agent can reach a daemon.
 - `xtask/`: install, uninstall, status, and verify, as `cargo xtask`.
 - `ui/`: the Cockpit web surface.
@@ -36,26 +33,29 @@ The pieces:
 ## 2. The shape
 
 ```
-agent --stdio--> mcpcat <name>-<door> --> $XDG_RUNTIME_DIR/mcp-<name>-<door>.sock --> the daemon
-Cockpit page ----------------------------> the same socket, directly (no mcpcat)
+Claude Code 1 ----> mcpcat ----.
+Claude Code 2 ----> mcpcat ----+--------> mcp-imap.sock -----.
+OpenCode      ----> mcpcat ----+                             |
+Zed           ----> mcpcat ----'                             |
+                                                             +----> imapd   (one per user, started
+Cockpit page ----------------> mcp-imap-admin.sock ----------'               on the first connection)
 ```
 
-- An agent speaks MCP over stdio.
-- `mcpcat` is a plain pipe between that stdio and a Unix socket. It parses nothing. An MCP client speaks
-  stdio or HTTP and cannot dial a Unix socket, so this pipe is how any agent reaches any backend.
-- The daemon listens on the socket. Everything we write ourselves, the Cockpit page included, connects to
-  the same socket directly, with no `mcpcat` in between.
+- An agent speaks MCP over stdio. Its client starts `mcpcat imap`, and each door of each backend has
+  a socket of its own in `$XDG_RUNTIME_DIR`: `mcp-imap.sock`, `mcp-imap-admin.sock`.
+- `mcpcat` is a plain pipe between that stdio and a Unix socket. It parses nothing. The MCP clients we
+  use speak stdio or HTTP and do not dial a Unix socket, so this pipe is the missing part.
+- The daemon listens on every one of its sockets. Everything we write ourselves connects to a socket
+  directly, with no `mcpcat` in between; the Cockpit page connects to the admin door.
 
-Three things follow, and you will meet them again:
+Three properties of this shape come up again and again:
 
-1. **One daemon per user.** Not per session: Signal allows one linked device, and an IMAP sync should run
-   once per account, not once per session. Not per machine: the data is one person's. Every agent session
-   and the page talk to this one process.
-2. **A connection is not a session.** The protocol is stateless. A connection carries no conversation and
-   no identity, one client may open several, and unrelated work may share one. The honest figure is how
-   many connections are open, which is what the status card reports.
-3. **Per-user by the kernel.** `$XDG_RUNTIME_DIR` is `0700` and yours, so only this uid can reach a socket
-   inside it. There is no auth of our own, no network route in, nothing to DNS-rebind.
+1. **One daemon per user.** Every agent session and the Cockpit page talk to the same process.
+2. **A connection is not a session.** MCP is stateless here: a connection carries no conversation and
+   no identity, one client may open several, and unrelated work may share one. So the figure the
+   status card reports is `connections`, the thing we can actually count.
+3. **Per-user by the kernel.** `$XDG_RUNTIME_DIR` is `0700` and belongs to the user, so only that uid
+   can reach a socket inside it. We add no auth of our own, and there is no network route in.
 
 ---
 
@@ -66,39 +66,35 @@ MCP here is newline-delimited JSON-RPC over a Unix socket. Each message is one J
 gets no reply.
 
 The framing is the same on stdio and on the socket, so `mcpcat` has nothing to translate and only moves
-bytes. Because the transport is a Unix socket, there is no HTTP anywhere in the Rust, and no server is
-spawned per session.
+bytes.
 
 ---
 
 ## 4. How the daemon starts
 
-There are two ways in, and both must work.
+There are two ways in, and we keep both working.
 
-**systemd (production).** The `.socket` units own the listening sockets. A connection wakes the
-`.service`, which starts the daemon with the already-open sockets handed over as file descriptors. So the
-daemon never starts before it is needed, and it may exit when idle without losing anything: the sockets
-outlive the process.
+**systemd.** The `.socket` units own the listening sockets. A connection wakes the `.service`, which
+starts the daemon with the already-open sockets handed over as file descriptors. The daemon starts when
+it is needed and may exit when idle without losing anything: the sockets outlive the process.
 
-One subtlety in the handover: the daemon gets one socket per door and must tell them apart. The order
-systemd passes descriptors in is not safe to assume, so each unit pins its own name with
-`FileDescriptorName=` (`admin`, `main` for a bare door), and the daemon reads `LISTEN_FDNAMES`. That
-pinning is generated, not typed, because systemd otherwise names the descriptor after the unit file. The
-match must be exact both ways. If the daemon meets a name it does not declare, or a declared door nothing
-was passed for, it refuses to start with exit 2, rather than run with a door that silently serves
-nothing.
+One detail in the handover took care to get right. The daemon receives one socket per door and has to
+tell them apart, and the order systemd passes descriptors in is not something we wanted to depend on.
+So each unit pins its descriptor's name with `FileDescriptorName=`, and the daemon reads
+`LISTEN_FDNAMES`. The units are generated (section 9), so the two sides cannot drift. When the daemon
+meets a name it does not declare, or misses one it does, it refuses to start with exit 2. We prefer
+that to running with a door that silently serves nothing.
 
-**By hand (tests).** With no `LISTEN_FDS`, the daemon binds the socket paths itself in
-`$XDG_RUNTIME_DIR`. Both paths have to keep working, or `mcpcat`'s error messages would mislead. The tests
-exercise the by-hand path, and the systemd units exercise the handover.
+**By hand.** With no `LISTEN_FDS` in the environment, the daemon binds the socket paths itself in
+`$XDG_RUNTIME_DIR`. The tests use this path, and the systemd units exercise the handover.
 
 ---
 
 ## 5. Doors
 
-A backend declares one or more doors. A door is a socket suffix plus what is served on it, and each door
-is its own MCP: `mcpcat` dials it by name, and an agent registers against the one it should have. The demo
-declares two:
+A backend declares one or more doors. A door is a socket suffix plus what is served on it, and each
+door is its own MCP: `mcpcat` dials it by name, and an agent registers against the one it should have.
+The demo declares two:
 
 | socket | serves |
 |---|---|
@@ -108,30 +104,29 @@ declares two:
 The first is a bare door: its suffix is null, so its socket carries no suffix. A backend need not have
 one.
 
-A real backend splits its doors by what a tool does to the world. Put everything that can reach a network
-behind its own door, and the rule *offline reads are never gated on the network* stops being something to
-remember: an agent on the other door cannot reach a network path, because no tool that does is served
-there.
+We sort tools onto doors by what they do to the world. With every network-reaching tool on its own
+door, the rule *offline reads are never gated on the network* holds by construction: an agent on the
+other door has no tool that opens a connection.
 
-Two things keep the design honest:
+Two decisions shape the design:
 
-- **Doors do not nest, and none is a superset of another.** An agent that must read something and change
-  it registers both doors. There is no one admin socket that serves everything.
-- **A door is not a boundary.** Everything on the machine is one user, so a door never contains anything
-  or protects the user from themselves. It shapes what an agent is offered, which is about a short tool
-  list, not defence.
+- **Doors do not nest, and none is a superset of another.** An agent that needs two doors registers
+  twice. We chose this over one all-serving socket because it keeps each tool list short and lets the
+  sockets carry different permissions.
+- **A door is not a boundary.** Everything in one uid is one user, so we never treat a door as a
+  container, or as protection of the user from themselves. A door shapes what an agent is offered.
 
-The library has no idea what "admin" means. `Door` is a suffix and a few slices; nothing in `mcps/libs`
-mentions administration. That a door named `admin` is where a person configures a backend is a convention,
-held by the backends and by `ui/libs/transport.ts`, and nowhere else.
+The runtime has no idea what "admin" means. `Door` is a suffix and a few slices. That a door named
+`admin` is where a person configures a backend is a convention, held by the backends and by
+`ui/libs/transport.ts`, and nowhere else.
 
 ---
 
-## 6. The library: `mcps/libs` (the `mcp` crate)
+## 6. The runtime: `mcps/libs` (the `mcp` crate)
 
-The contract in one sentence: a backend implements `Mcp`, declares its `Door`s, and calls `run`;
-everything else is here. If writing a backend ever needs more than a literal and a function, the library
-is what we fix.
+The contract: a backend implements `Mcp`, declares its `Door`s, and calls `run`; everything else is
+here. When writing a backend needs more than a literal and a function, we extend the runtime rather
+than the backend.
 
 ### The trait (`lib.rs`)
 
@@ -157,11 +152,11 @@ impl Mcp for Demo {
 }
 ```
 
-`NAME` becomes the stem of every socket and unit name. A `Door` is a suffix and what it serves. `status()`
-returns extra fields for the status card and is read on every page refresh, so keep it cheap.
-`instructions()` is an optional note handed to the model with the server's identity. A `Door` may carry
-its own with `.instructing(...)`, which is what a backend whose doors serve different work wants: the
-note reaches a client per connection, and a connection is to one door.
+`NAME` becomes the stem of every socket and unit name. A `Door` is a suffix and what it serves.
+`status()` returns extra fields for the status card and is read on every page refresh, so it has to be
+cheap. `instructions()` is an optional note handed to the model with the server's identity. A `Door`
+may carry its own with `.instructing(...)`, for a backend whose doors serve different work: the note
+reaches a client per connection, and a connection is to one door.
 
 ### A tool
 
@@ -174,78 +169,77 @@ Tool::new("write", "Add a note to the notebook.",
 .doing(Hints::WRITES)
 ```
 
-A `Tool` is a name, a description, a JSON Schema for its arguments, and the function behind it. The schema
-is used twice: a client reads it in `tools/list`, and the Cockpit page builds its form from the same
-schema, so a new configuration field is a schema property in Rust, never a line of HTML. `.titled()`
-adds a label for a person; the caller still says `write`. `.doing(Hints::...)` says what the tool does to
-the world, so a client can decide whether to ask a person first; it is advice, never a boundary.
-`.returning()` declares the shape of structured output.
+A `Tool` is a name, a description, a JSON Schema for its arguments, and the function behind it. The
+schema is used twice: a client reads it in `tools/list`, and the Cockpit page builds its form from the
+same schema. A new configuration field is a schema property in Rust, never a line of HTML. `.titled()`
+adds a label for a person; the caller still says `write`. `.doing(Hints::...)` says what the tool does
+to the world, so a client can decide whether to ask a person first; the specification tells clients to
+treat it as advice, so we do not lean on it for anything. `.returning()` declares the shape of
+structured output.
 
-The call function gets a `Ctx` holding the parsed arguments, borrowed rather than copied. It returns
-`Result<Out, String>`: an answer for the model, or an error message for the model to read. `Out::Data`
-fills `structuredContent`, and `Out::Link` points at a resource instead of inlining it, which is how a
-large payload stays out of the reply. While it runs, a call can report progress with `ctx.progress(...)`,
-log to its caller with `ctx.log(...)`, and check `ctx.cancelled()`. None of the three costs anything when
-the caller did not ask. `Ctx` deliberately does not name the door: a tool that would act differently on
-two doors is two tools, each on the door it belongs to.
+The call function gets a `Ctx` holding the parsed arguments. It returns `Result<Out, String>`: an
+answer for the model, or an error message for the model to read. `Out::Data` fills
+`structuredContent`, and `Out::Link` points at a resource instead of inlining it, which keeps a large
+payload out of the reply. While it runs, a call can report progress with `ctx.progress(...)`, log to
+its caller with `ctx.log(...)`, and check `ctx.cancelled()`. None of the three costs anything when the
+caller did not ask. `Ctx` does not name the door on purpose: a tool that would act differently on two
+doors is better written as two tools, each on the door it belongs to.
 
-### The two rules of the dispatcher
+### Two decisions in the dispatcher
 
-**A failing tool is a result, not an error.** An `Err` comes back with `isError` set, never as a JSON-RPC
-error, so the model can read what went wrong and try something else. A panicking tool is treated the same
-way: the call runs inside `catch_unwind`, so a panic becomes a failed call, not a dead connection. This is
-why `panic = "abort"` is deliberately not set: with a per-user daemon shared by every session and the
-page, one bad request must not take the whole process down. The exception is a panic that poisons a lock,
-which is the next rule down.
+**A failing tool is a result, not an error.** An `Err` comes back with `isError` set, never as a
+JSON-RPC error, so the model can read what went wrong and try something else. A panicking tool is
+treated the same way: the call runs inside `catch_unwind`, and a panic becomes a failed call rather
+than a dead connection. This is why we do not set `panic = "abort"`: the daemon is shared by every
+session and the page, and one bad request should cost one call. The exception is a panic that poisons
+a lock; see section 6 under subscriptions.
 
-**A door is its tool list, so there is no filtering step.** `tools/list` is the door's own tools;
-`tools/call` searches the door's own tools. A call to a tool on some other door is answered exactly like a
-call to one that exists nowhere (`no such tool: X`), because that is the truth from this connection.
+**A door is its tool list.** `tools/list` returns the door's own tools, and `tools/call` searches the
+same list. A call to a tool on some other door is answered like a call to a tool that exists nowhere
+(`no such tool: X`), because from this connection that is accurate.
 
 ### The sockets (`sock.rs`)
 
-- One thread per connection. A connection's isolation is just this socket.
-- Each request runs in its own thread, so a sleeping tool never blocks its own connection or any other.
-  One writer thread per connection drains a channel, one `write_all` per message, so two answers finishing
+- One thread per connection.
+- Each request runs in its own thread, so a slow tool does not block its connection or any other. One
+  writer thread per connection drains a channel, one `write_all` per message, so two answers finishing
   at once cannot interleave.
-- Two limits, both refuse honestly: a request may not exceed 1 MiB, and at most 64 may be in flight at
-  once (beyond that, a plain BUSY, rather than spawning threads without bound).
-- Before binding a socket, the daemon tries to connect. If something answers, it refuses to start, because
-  a second daemon would split the single state this design keeps whole. If nothing answers, it removes the
-  stale file and binds.
-- End of input is a half-close, not a disconnect: the daemon finishes what it owes, then closes.
+- Two limits, both refused in the open: a request may not exceed 1 MiB, and at most 64 may be in
+  flight at once. Beyond that the daemon answers BUSY rather than spawning threads without bound.
+- Before binding a socket, the daemon tries to connect to it. If something answers, it refuses to
+  start: a second daemon would split state we mean to keep in one place. If nothing answers, it
+  removes the stale file and binds.
+- End of input is a half-close, not a disconnect. The daemon finishes what it owes, then closes.
 
 ### Subscriptions (`subs.rs`)
 
 One registry entry per live connection, holding the channel its writer drains. On the entry sit the
 subscriptions it opened and the requests it has in flight. `changed(uri)` sends
 `notifications/resources/updated` to exactly the subscriptions that asked for that URI. With no
-subscribers, the daemon does no work, so no timer runs for a page nobody has open.
+subscribers there is no work, so no timer runs for a page nobody has open.
 
-A poisoned lock aborts the daemon, here and in a backend alike. A poison means a panic left state
-half-written, and the daemon stops rather than serve from it. A backend gets the same answer from
-`mcp::lock`, so there is one policy and not one per lock. Stopping is the loud outcome, which is the one
-we want: a bug found is a bug fixed, and a daemon still answering from data it distrusts hides it.
-
-A tool that panics touching nothing shared is still caught and confined, and costs one call. That is most
-tool bugs.
+A poisoned lock stops the daemon, here and in a backend alike. A poison flag means a panic left shared
+state half-written, and we would rather stop than keep answering from data Rust has told us not to
+trust. A backend gets the same policy from `mcp::lock`, so there is one policy and not one per lock. A
+panic that touches nothing shared is the other case, and the common one: it is caught and costs one
+call.
 
 ### 6a. Two protocols, one built
 
 MCP `2026-07-28` removed the handshake. Each request now names its own version in `_meta`,
 `server/discover` reports what the server speaks, and a subscription is a request that stays open.
 
-The daemon builds either way, and you install one. The default is the older protocol, because it is the
-only build every client here can use unaided: OpenCode pins `2025-11-25`, and Claude Code 2.1.238 sends
-`initialize` unless `MCP_PROTOCOL_NEGOTIATION=auto` is set. `cargo xtask verify` re-checks that against the
-clients you have.
+The daemon builds either way, and you install one. We default to the older protocol because it is the
+one every client we tested can use unaided: OpenCode pins `2025-11-25`, and Claude Code 2.1.238 sends
+`initialize` unless `MCP_PROTOCOL_NEGOTIATION=auto` is set. `cargo xtask verify` re-checks that
+against the clients you have installed, which a sentence in this file cannot.
 
-Two files, never both compiled: `rpc.rs` is the new protocol and `rpc_legacy.rs` the old one, chosen by
-the `modern` feature. Neither asks which protocol a request is using, because the build already decided.
-No backend source differs between them, and the test suite proves it by passing both ways. `rpc_legacy.rs`
-records the condition for deleting itself.
+Two files, never both compiled: `rpc.rs` is the new protocol and `rpc_legacy.rs` the old one, chosen
+by the `modern` feature. Neither asks which protocol a request is using, because the build already
+decided. No backend source differs between them, and the test suite passes both ways, which is the
+check. `rpc_legacy.rs` records the condition for deleting itself.
 
-### 6b. What the library serves
+### 6b. What the runtime serves
 
 Every MCP feature both Claude Code and OpenCode act on, and nothing else: `ping`; tools, with titles,
 structured output, resource links, and behaviour hints; resources; resource templates;
@@ -253,15 +247,15 @@ structured output, resource links, and behaviour hints; resources; resource temp
 `notifications/cancelled`, and logging; resource subscriptions; and `listChanged` for tools, resources
 and prompts.
 
-Left out on purpose: sampling, elicitation, and roots (deprecated, and delivered differently by the two
-eras, so a backend could not stay identical across builds); icons (in both clients' schemas, rendered by
-neither).
+We left out sampling, elicitation, and roots: they are deprecated, and the two protocol eras deliver
+them by different mechanisms, so a backend that used them could not stay identical across the two
+builds. We also left out icons, which are in both clients' schemas and rendered by neither.
 
 A door's tools, resources and prompts may be a `const` slice or asked for on each request -
-`Door::asking` and its two partners take a function instead. The lib asks those functions again after
-every tool call and sends `list_changed` itself, so a backend never has to remember to announce one.
-Templates have no such partner, and that is the protocol's doing rather than a choice: there is no
-`templates/list_changed`, so a template list that could change would have no way to say so.
+`Door::asking` and its two partners take a function instead. The runtime asks those functions again
+after every tool call and sends `list_changed` itself, so a backend does not have to remember to
+announce a change. Templates have no such partner because the protocol has no
+`templates/list_changed`: a template list that changed would have no way to say so.
 
 ---
 
@@ -271,25 +265,26 @@ Templates have no such partner, and that is the protocol's doing rather than a c
 
 - It parses no message, so it cannot damage, reorder, or drop one. Which tools a connection sees is
   decided by which socket it reaches.
-- If the daemon dies mid-call, `mcpcat` does not invent a polite answer. The socket ends, the process
-  exits, stdout closes, and the client fails its pending calls, rather than hanging.
+- If the daemon dies mid-call, the socket ends, the process exits, stdout closes, and the client fails
+  its pending calls. We prefer that to a relay that invents a polite answer, or hangs.
 - Nothing but daemon bytes reaches stdout; diagnostics go to stderr.
-- Exit codes are the `ncat` exit codes: 0 for a clean end, 1 for a connection the far end reset, 2 for a
-  command-line error. This is what lets `mcpcat` replace `ncat -U`.
-- It resolves a bare name through `$XDG_RUNTIME_DIR` and never guesses `/run/user/<uid>`. It accepts `-U`,
-  so a command written for `ncat` works here too.
+- Exit codes are the `ncat` exit codes: 0 for a clean end, 1 for a connection the far end reset, 2 for
+  a command-line error.
+- It resolves a bare name through `$XDG_RUNTIME_DIR` and never guesses `/run/user/<uid>`. It accepts
+  `-U`, so a command written for `ncat` works here too.
 
-Why keep our own program? Because it is smaller: 0.5 MB PSS per connection, against 1.3 MB for `socat` and
-2.9 MB for `ncat`. That difference in size is why we keep it. When a client can open a Unix socket, delete
-`mcpcat`.
+`ncat -U` and `socat` do the same job, and we keep our own program for its size: 0.5 MB PSS per open
+connection, against 1.3 MB for `socat` and 2.9 MB for `ncat`. The comparison is in `AGENTS.md`, so the
+question does not have to be re-argued from memory. When a client can open a Unix socket, `mcpcat` is
+to be deleted.
 
 ---
 
-## 8. The backends: `demo` and `hello`
+## 8. The examples: `demo` and `hello`
 
-`examples/demo/src/main.rs` is one minimal example of every feature the library serves. Its state is a
-notebook, a `Mutex<Vec<String>>`, kept deliberately trivial so the storage never distracts from the
-features it shows. What each part shows:
+`mcps/examples/demo/src/main.rs` is one minimal example of every feature the runtime serves. Its state is a
+notebook, a `Mutex<Vec<String>>`, kept trivial so the storage does not distract from the features.
+What each part shows:
 
 | | shows |
 |---|---|
@@ -303,12 +298,13 @@ features it shows. What each part shows:
 | `mcp://note/{id}` | a template: one URI shape for many resources, with completion |
 | `review` | a prompt, picked by a person, with completion |
 
-`examples/hello/src/main.rs` is the other end of the range: three tools over two doors, and no other feature.
-`greet` and `uptime` are on the bare door, `set_greeting` on the admin door. The two doors share one
-daemon and one `Mutex<String>`, so what a person sets on `mcp-hello-admin.sock` is what an agent on
-`mcp-hello.sock` reads next. `hello` declares no resource, template, prompt, `status` field, or
-instructions, because the library has a default for each. `mcp://status` is served anyway, because every
-door gets it. Its tests assert exactly that: the lists a client asks for come back empty, not as an error.
+`mcps/examples/hello/src/main.rs` is the other end of the range: three tools over two doors, and no other
+feature. `greet` and `uptime` are on the bare door, `set_greeting` on the admin door. The two doors
+share one daemon and one `Mutex<String>`, so what a person sets on `mcp-hello-admin.sock` is what an
+agent on `mcp-hello.sock` reads next. `hello` declares no resource, template, prompt, `status` field,
+or instructions, because the runtime has a default for each. `mcp://status` is served anyway, because
+every door gets it. Its tests assert exactly that: the lists a client asks for come back empty, not as
+an error.
 
 ---
 
@@ -316,30 +312,38 @@ door gets it. Its tests assert exactly that: the lists a client asks for come ba
 
 A backend ships one `.service` in `deploy/` and no `.socket` units. `cargo xtask install` runs the
 daemon with `--doors`, and writes one `.socket` unit per door plus the service's `Requires=` from the
-answer. So a door is named once, in `const DOORS`, and the units cannot fall behind the code. The service
+answer. A door is named once, in `const DOORS`, and the units cannot fall behind the code. The service
 requires every socket, so whichever door wakes the daemon, it receives the whole set.
-`RestartPreventExitStatus=2` stops a restart loop on a misconfiguration. There is no `[Install]` on the
-service: the sockets are enabled, not it.
+`RestartPreventExitStatus=2` stops a restart loop on a misconfiguration. There is no `[Install]` on
+the service: the sockets are enabled, not it.
 
 `cargo xtask install` builds, places the binaries and units, enables the sockets, restarts anything
 already running onto the fresh binaries, builds the Cockpit pages if `bun` is present, and prints the
-registration lines. Two correctness details: it replaces a binary by renaming over it, because writing
-over a running one fails `ETXTBSY`, and uninstall names every file it removes, matching
-`mcp-<name>` exactly, so it can never touch another `mcp-` daemon on the machine. An install also removes
-a unit left behind by a door that has since been deleted from the code.
+registration lines. Two details it is careful about: it replaces a binary by renaming over it, because
+writing over a running one fails `ETXTBSY`; and uninstall names every file it removes, matching
+`mcp-<name>` exactly, so it does not touch another `mcp-` daemon's units. An install also removes a
+unit left behind by a door that has since been deleted from the code.
 
 ---
 
 ## 10. The web surface (`ui`)
 
-`ui/` is one Bun source tree, built into one Cockpit package per backend. The one rule:
-`libs/transport.ts` is the only file that names Cockpit. Everything above it sees a `Wire`: send a message,
-get messages back. Replacing Cockpit means rewriting that one file and no views.
+`ui/` is one Bun source tree, built into one Cockpit package per backend. One rule holds the boundary:
+`libs/transport.ts` is the only file that names Cockpit. Everything above it sees a `Wire`: send a
+message, get messages back. Replacing Cockpit would mean rewriting that one file and no views.
 
-A backend gets a free page with no UI code: a status card, plus one form per tool on the admin door, each
-built from that tool's JSON Schema. For what a form cannot express, a bespoke view is a callback that
-returns a node. The status card watches `mcp://status` and redraws when the daemon pushes; nothing polls.
-The client in `libs/mcp.ts` probes, exactly as Claude Code does, so one page works against either build.
+A backend gets a page with no UI code of its own. A status card shows what `mcp://status` reports. A
+list of records in it, such as `accounts`, gets a panel: a dropdown of the records, and the tools
+named for one, `add_account`, `update_account`, `test_account`, `remove_account`, placed as the form
+behind "New", the form behind a picked record, and the buttons beside the dropdown. Every other tool
+is a form built from its JSON Schema, under the heading the backend gave it with `Tool::grouped`. A
+form starts at what the status reports under the same names and sends what changed. At the foot, a
+closed fold lists every door with its handshake, tools, resources and prompts, as the agent sees them.
+`ui/README.md` has the details.
+
+The status card watches `mcp://status` and redraws when the daemon pushes; nothing polls. The client
+in `libs/mcp.ts` probes for the protocol the way Claude Code does, so one page works against either
+build.
 
 ---
 
@@ -357,19 +361,20 @@ An agent calls `write` to add a note:
    request thread. The thread runs `answer` with the `Door` that socket belongs to.
 4. `answer` records the request as in flight, builds the channel back to the caller, and calls
    `tools_call`, which finds `write`, builds a `Ctx`, and runs it inside `catch_unwind`.
-5. `write` locks the notebook, appends the note, drops the lock, then calls `changed(...)` for the notebook
-   and the status, so any subscribed page hears at once.
-6. `answer` takes the request off the in-flight list. Had the caller cancelled meanwhile, the reply would
-   be dropped here.
-7. The reply is written through the connection's single writer thread, and `mcpcat` forwards it to stdout.
-8. Because the connection came in on the bare door, `clear` is not in its tool list, so a call to `clear`
-   would answer `no such tool: clear`.
+5. `write` locks the notebook, appends the note, drops the lock, then calls `changed(...)` for the
+   notebook and the status, so any subscribed page hears at once.
+6. `answer` takes the request off the in-flight list. Had the caller cancelled meanwhile, the reply
+   would be dropped here.
+7. The reply is written through the connection's single writer thread, and `mcpcat` forwards it to
+   stdout.
+8. The connection came in on the bare door, so `clear` is not in its tool list, and a call to `clear`
+   answers `no such tool: clear`.
 
 ---
 
 ## 12. Testing
 
-The suite runs once per build, and passing both ways is the proof that a backend's source is the same
+The suite runs once per build. Passing both ways is the check that a backend's source is the same
 whichever protocol carries it:
 
 ```sh
@@ -378,26 +383,28 @@ cargo test --workspace --features modern
 ```
 
 - `mcps/libs/src/feature.rs`: unit tests for template matching, pagination, and structured output.
-- `examples/demo/tests/daemon.rs`: integration tests driving the real binary over a real socket, covering
-  shared state, subscriptions, cancellation, the half-close, and a round-trip time under a millisecond.
-- `examples/hello/tests/daemon.rs`: the same, for the tools-only backend, asserting the empty lists come back
-  as lists and the two doors do not share their tools.
+- `mcps/examples/demo/tests/daemon.rs`: integration tests driving the real binary over a real socket:
+  shared state, subscriptions, cancellation, the half-close, and a round-trip time under a
+  millisecond.
+- `mcps/examples/hello/tests/daemon.rs`: the same for the tools-only backend, asserting the empty lists
+  come back as lists and the two doors do not share their tools.
 - `mcpcat/tests/pipe.rs`: the relay's byte passthrough, its exit codes, and its argument parsing.
 - `xtask/src/main.rs`: the parsers that read `claude mcp list` and `opencode mcp list`.
 - `cargo xtask verify`: the real clients, against each build.
 
-`cargo test` drives the daemon with a client of ours, so it cannot see what a third-party client makes of
-the bytes. That is where the real faults have been, and `cargo xtask verify` is what closes the gap.
+`cargo test` drives the daemon with a client of ours, so it cannot see what a third-party client makes
+of the bytes. The faults we have actually shipped were of that kind, and `cargo xtask verify` is what
+closes the gap.
 
 ---
 
 ## 13. Behaviours that look wrong and are not
 
-- **`connections: 0` from a one-shot pipe.** `echo ... | mcpcat demo` closes its write half the moment the
-  input ends, so the asking connection can be gone by the time `mcp://status` counts. The count is
+- **`connections: 0` from a one-shot pipe.** `echo ... | mcpcat demo` closes its write half the moment
+  the input ends, so the asking connection can be gone by the time `mcp://status` counts. The count is
   correct; the connection really had gone.
-- **A running request outlives its connection.** If a caller leaves while a tool runs, the tool still runs
-  to completion and its reply is written to a channel nobody reads. A long tool should check
+- **A running request outlives its connection.** If a caller leaves while a tool runs, the tool still
+  runs to completion and its reply is written to a channel nobody reads. A long tool checks
   `ctx.cancelled()` between steps.
 - **Exit code 2.** A configuration error, such as a door the sockets and the daemon disagree about.
   `RestartPreventExitStatus=2` keeps it from looping, because a restart cannot fix it.
@@ -416,10 +423,16 @@ the bytes. That is where the real faults have been, and `cargo xtask verify` is 
 | `mcps/libs/src/sock.rs` | socket activation, the accept loops, and the per-connection threads |
 | `mcps/libs/src/subs.rs` | the connection registry, subscriptions, and in-flight requests |
 | `mcps/libs/src/testing.rs` | the test harness that drives a daemon over a socket |
-| `examples/demo/` | the backend with an example of every feature |
-| `examples/hello/` | the tools-only backend, over a bare door and an admin door |
+| `mcps/libs/src/xdg.rs`, `store.rs`, `secret.rs` | the directories, the settings files, and the keyring |
+| `mcps/imap/` | mail: `imap.rs` and `smtp.rs` speak the protocols, `mail.rs` and `mime.rs` read messages, `tools.rs` and `admin.rs` are the two doors |
+| `mcps/caldav/` | calendar: `dav.rs` speaks CalDAV, `ical.rs` reads and writes iCalendar, `tools.rs` is both doors |
+| `net/src/` | `tls.rs`, `http.rs`, `date.rs`, `tz.rs`: the network and the clock, with no MCP in them |
+| `mcps/examples/demo/` | the backend with an example of every feature |
+| `mcps/examples/hello/` | the tools-only backend, over a bare door and an admin door |
 | `xtask/src/main.rs` | install, uninstall, status, and verify |
 | `ui/libs/transport.ts` | the Cockpit boundary |
+| `ui/libs/page.ts`, `form.ts`, `doors.ts` | the free page, the schema-to-form, and the developers' fold |
+| `ui/<name>/`, `ui/examples/<name>/` | one Cockpit package each, mirroring `mcps/` and `examples/` |
 | `mcps/<name>/deploy/` | the systemd `.service`; the `.socket` units are generated |
 
 The reasoning behind the conventions is in [AGENTS.md](AGENTS.md).

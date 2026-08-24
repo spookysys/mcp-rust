@@ -422,18 +422,18 @@ pub fn decode_words(header: &str) -> String {
 /// Read one `=?charset?encoding?text?=`, returning the text and how many bytes it took.
 fn encoded_word(from: &str) -> Option<(String, usize)> {
     let body = from.strip_prefix("=?")?;
-    let end = body.find("?=")?;
-    let word = &body[..end];
-
-    let mut fields = word.splitn(3, '?');
-    let charset = fields.next()?;
-    let encoding = fields.next()?;
-    let text = fields.next()?;
+    // The closing `?=` is looked for after the charset and the encoding, not from the start: a Q text
+    // that begins with an escaped byte, `=?UTF-8?q?=C3=9C...`, puts a `?=` right after the `q`.
+    let (charset, rest) = body.split_once('?')?;
+    let (encoding, rest) = rest.split_once('?')?;
+    let end = rest.find("?=")?;
+    let text = &rest[..end];
     if charset.is_empty() || text.contains(' ') {
         // A space inside means this was not one word: RFC 2047 forbids it, and reading on would
         // swallow the rest of the header.
         return None;
     }
+    let used = 2 + charset.len() + 1 + encoding.len() + 1 + end + 2;
 
     let bytes = match encoding.to_ascii_lowercase().as_str() {
         "b" => b64::decode(text).ok()?,
@@ -441,7 +441,7 @@ fn encoded_word(from: &str) -> Option<(String, usize)> {
         "q" => decode_quoted_printable(text.replace('_', " ").as_bytes()),
         _ => return None,
     };
-    Some((decode_charset(&bytes, Some(charset)), end + 4))
+    Some((decode_charset(&bytes, Some(charset)), used))
 }
 
 /// Split a header value into its first token and its parameters: `text/plain; charset=utf-8`.
@@ -533,6 +533,16 @@ fn extended(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Q text may begin with an escaped byte, which puts a `?=` right after the encoding letter. The
+    /// close of the word is the `?=` after the text, not the first one in sight.
+    #[test]
+    fn a_q_word_that_begins_with_an_escaped_byte_is_decoded() {
+        assert_eq!(
+            decode_words("=?UTF-8?q?=C3=9Cbungswochenende,_Vortr=C3=A4ge_&_neue_Impulse?="),
+            "Übungswochenende, Vorträge & neue Impulse"
+        );
+    }
 
     #[test]
     fn a_folded_header_joins_into_one_line() {

@@ -306,11 +306,13 @@ pub fn check_headers(headers: &crate::mime::Headers, from: &str) -> Vec<Flag> {
                 "DMARC failed: the message is not from where it claims",
                 Confidence::High,
             ),
+            // Low, because the absence of a policy is not evidence of spam: many small and ordinary
+            // senders publish none. It is context beside the other signals, never a reason to delete.
             (
                 "dmarc=",
                 "none",
                 "no DMARC policy, so the sender cannot be checked",
-                Confidence::Medium,
+                Confidence::Low,
             ),
             (
                 "spf=",
