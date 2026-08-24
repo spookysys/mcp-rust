@@ -16,6 +16,7 @@ use mcp::{Ctx, Out, Value, json};
 use crate::accounts::{self, Account};
 use crate::lists;
 use crate::mail::{self, Criteria};
+use crate::offered;
 use crate::spam::{self, Confidence};
 use crate::tools;
 
@@ -192,6 +193,14 @@ pub fn remove_account(ctx: &Ctx) -> Result<Out, String> {
         gone.name
     )
     .into())
+}
+
+/// Change the switches for the risky mail tools. The lib announces the changed tool list to the
+/// mail door's connections on its own.
+pub fn offer_tools(ctx: &Ctx) -> Result<Out, String> {
+    let now = offered::set(ctx.args)?;
+    mcp::changed(mcp::STATUS);
+    Ok(offered::describe(now).into())
 }
 
 /// Connect to an account and report what is there. The one call that proves the settings work.

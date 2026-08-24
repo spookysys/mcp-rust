@@ -97,6 +97,98 @@ fn the_daemon_reports_the_doors_it_declares_and_serves_none() {
     assert_eq!(doors[1][0..2], ["admin", "mcp-imap-admin"], "{said}");
 }
 
+/// The switches on the admin door take the risky tools off the mail door. A tool that is not offered
+/// answers like one that never existed, the mail door hears `list_changed` unasked, and the status
+/// reports the switches under the names `offer_tools` takes.
+#[test]
+fn a_switch_takes_the_risky_tools_off_the_mail_door_and_puts_them_back() {
+    let daemon = daemon();
+    let mut mail = daemon.connect();
+    mail.open();
+    let mut admin = daemon.door("admin");
+    admin.open();
+    // The newer protocol asks for list notifications by name; the older era has nothing to ask.
+    #[cfg(feature = "modern")]
+    mail.wants_list_changes();
+
+    // The mail door's list is asked for, so it may announce a change; the admin door's is fixed.
+    assert_eq!(mail.capabilities()["tools"]["listChanged"], true);
+    assert_eq!(admin.capabilities()["tools"].get("listChanged"), None);
+
+    // A fresh daemon offers everything, with the switches at `ask`.
+    let before = tool_names(&mut mail);
+    for tool in ["send", "reply", "forward", "delete", "move"] {
+        assert!(before.contains(&tool.to_owned()), "{before:?}");
+    }
+    assert_eq!(admin.resource(mcp::STATUS)["sending"], "ask");
+
+    admin.text("offer_tools", json!({ "sending": "off" }));
+
+    let left = tool_names(&mut mail);
+    for gone in ["send", "reply", "forward"] {
+        assert!(!left.contains(&gone.to_owned()), "`{gone}` is still listed");
+    }
+    // `filing` was not given, so its tools stay, and a draft sends nothing, so it always stays.
+    for kept in ["delete", "move", "save_draft"] {
+        assert!(
+            left.contains(&kept.to_owned()),
+            "`{kept}` went too: {left:?}"
+        );
+    }
+    let refused = mail.tool("send", json!({ "subject": "x" }));
+    assert!(
+        refused.get("result").is_none(),
+        "a tool off the list ran: {refused}"
+    );
+
+    // The mail door was told, unasked. Nothing in imap announces this; the lib noticed.
+    assert_eq!(mail.seen("notifications/tools/list_changed").len(), 1);
+    let status = admin.resource(mcp::STATUS);
+    assert_eq!(status["sending"], "off", "{status}");
+    assert_eq!(status["filing"], "ask", "{status}");
+
+    // A value that is not a position changes nothing, and the answer names the field.
+    let refused = admin.text("offer_tools", json!({ "sending": "maybe" }));
+    assert!(refused.contains("sending"), "{refused}");
+    assert_eq!(admin.resource(mcp::STATUS)["sending"], "off");
+
+    // Put them back, for the next test and because that is the other half of the feature.
+    admin.text("offer_tools", json!({ "sending": "ask" }));
+    assert_eq!(tool_names(&mut mail).len(), before.len());
+}
+
+/// The risky tools carry the marker that makes a client put every call to the person, until the
+/// person moves a switch from `ask` to `on`. The marker rides in `_meta`.
+#[test]
+fn the_consent_switch_puts_the_ask_marker_on_and_takes_it_off() {
+    let daemon = daemon();
+    let mut mail = daemon.connect();
+    mail.open();
+    let mut admin = daemon.door("admin");
+    admin.open();
+    let confirming = |conn: &mut Conn, name: &str| {
+        conn.list_all("tools/list", "tools")
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap_or_else(|| panic!("{name} is not listed"))["_meta"]["anthropic/requiresUserInteraction"]
+            == true
+    };
+    // A fresh daemon asks for everything risky, and for nothing that only reads or drafts.
+    for asks in ["send", "reply", "forward", "delete", "move"] {
+        assert!(confirming(&mut mail, asks), "{asks} does not ask");
+    }
+    for free in ["read", "search", "save_draft"] {
+        assert!(!confirming(&mut mail, free), "{free} asks");
+    }
+
+    admin.text("offer_tools", json!({ "sending": "on" }));
+    assert!(!confirming(&mut mail, "send"), "send still asks");
+    assert!(confirming(&mut mail, "delete"), "delete stopped asking");
+
+    admin.text("offer_tools", json!({ "sending": "ask" }));
+    assert!(confirming(&mut mail, "send"), "send does not ask again");
+}
+
 /// The split that makes the two doors worth having: an agent reading mail cannot change where the
 /// daemon signs in, and cannot empty a folder with one call.
 #[test]

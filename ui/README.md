@@ -32,16 +32,19 @@ from that tool's JSON Schema. One line gives you that:
 page("hello", "Hello");
 ```
 
-That line is the whole of `hello/main.ts`, and the page it gives you shows hello's name, version and
-connection count, plus a form for `set_greeting` built from the schema of that tool. Nothing else was
-written to get it.
+`examples/hello/main.ts` contains that line and nothing else. The page it gives you shows hello's name,
+version and connection count, plus a form for `set_greeting` built from the schema of that tool.
 
 For what a form cannot express - a live list, a message browser, a job log - add a bespoke view: a
-callback that returns a node, placed after the free part. `demo/main.ts` shows one. A new configuration
+callback that returns a node, placed after the status card. `examples/demo/main.ts` shows one. A new configuration
 field is a new property in a tool's schema in Rust, never a line of HTML.
 
-A form starts at the truth and sends what changed. Each field starts at what the status card reports
-under the same name, then at the schema's `default`, then empty. On Apply, a field goes to the tool when
+A schema arrives in name order, which is rarely the order a person reads in. A field with an
+`order` number goes where that number puts it, after the required fields; clients that do not know
+the key ignore it.
+
+A form starts at the current state and sends what changed. Each field starts at what the status card
+reports under the same name, then at the schema's `default`, then empty. On Apply, a field goes to the tool when
 it differs from where it started, or when the schema requires it. So a setting the card shows as on is
 shown as on in its form, an untouched box sends nothing, and a tool that reads absence as "keep" gets
 exactly that. Name a status field the way the tool names its argument, and the form is right without a
@@ -54,8 +57,11 @@ the form behind an existing one, filled from its record, and any other `<verb>_a
 beside the dropdown, asking twice when the tool says it destroys. Name each record's fields the way the
 tools take them, and the Mail page gets its accounts panel from the names alone. Anywhere else a tool
 takes an `account`, the box is a dropdown of the accounts. The status card shows such a list by name
-only, and every tool not named for a record is folded under its title in one "Tools" card, in the order
-the backend declares them.
+only. Every tool not named for a record goes in a card under the heading the backend gave it with
+`Tool::grouped`, folded under its title, in the order the backend declares them; a tool with no
+heading goes under "Tools". At the foot of the page, a closed fold named "Information for developers"
+opens each door the way an agent would and lists its handshake, tools, resources and prompts as
+tables, from `libs/doors.ts`.
 
 ## Layout
 
@@ -65,8 +71,10 @@ the backend declares them.
 | `libs/mcp.ts` | an MCP client, the same protocol the agents speak, so nothing exists twice |
 | `libs/page.ts` | the free page |
 | `libs/card.ts`, `libs/form.ts`, `libs/dom.ts` | the status card, the schema-to-form, and DOM without a framework |
-| `hello/` | the free page and nothing else, which is the whole of its `main.ts` |
-| `demo/` | the free page plus a bespoke view, for when a form is not enough |
+| `libs/doors.ts` | the developers' fold: what each door serves, as tables |
+| `imap/` | the free page plus the accounts panel that backend draws itself |
+| `examples/hello/` | one `page()` call and nothing else |
+| `examples/demo/` | the free page plus a view of its own, for when a form is not enough |
 | `<backend>/` | `main.ts`, `index.html`, `manifest.json` - one package each |
 
 A page opens the admin door by convention, because that is where a backend puts its settings tools. Doors

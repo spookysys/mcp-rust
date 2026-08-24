@@ -69,19 +69,29 @@ pub(crate) struct Session {
 /// The argument that makes a daemon print its doors instead of serving them.
 const DOORS_ARG: &str = "--doors";
 
-/// Print one line per declared door, then exit: the file descriptor name, the socket and unit stem, and
-/// the `Description=` for its unit, separated by tabs.
+/// Print one line per declared door, then exit: the file descriptor name, the socket and unit stem,
+/// the tools whose every call the client must put to the person (comma-joined, may be empty), and the
+/// `Description=` for its unit, separated by tabs.
 ///
 /// This is the contract `xtask` reads. Tabs, because a description holds spaces and `xtask` has no
-/// dependencies to parse anything richer with. The doors are validated first, so a backend that
-/// declares the same door twice reports that here rather than at the first connection.
+/// dependencies to parse anything richer with; the description is the last field, so its own tabs
+/// cannot shift the ones before it. The doors are validated first, so a backend that declares the
+/// same door twice reports that here rather than at the first connection.
 fn describe<T: Mcp>() -> ! {
     let doors = declared::<T>().unwrap_or_else(|e| fatal::<T>(&e, MISCONFIGURED));
     for door in doors {
+        let confirming: Vec<&str> = door
+            .tools
+            .now()
+            .iter()
+            .filter(|tool| tool.confirm)
+            .map(|tool| tool.name)
+            .collect();
         println!(
-            "{}\t{}\t{}",
+            "{}\t{}\t{}\t{}",
             fd_name(door),
             door.stem(T::NAME),
+            confirming.join(","),
             door.describes(T::NAME)
         );
     }

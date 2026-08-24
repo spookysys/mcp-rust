@@ -44,9 +44,15 @@ export function toolForm(
     const required = new Set(tool.inputSchema?.required ?? []);
     // The daemon sends the properties in name order, so the schema cannot say which come first. The
     // required ones do: they are the fields a person cannot skip.
+    // A schema arrives in name order. The required fields come first, because a person cannot skip
+    // them, and a field's own `order` decides the rest where a backend cared to say.
     const properties = Object.entries(tool.inputSchema?.properties ?? {})
         .filter(([name]) => name !== under?.key)
-        .sort(([a], [b]) => Number(required.has(b)) - Number(required.has(a)));
+        .sort(
+            ([a, one], [b, two]) =>
+                Number(required.has(b)) - Number(required.has(a)) ||
+                (one.order ?? 0) - (two.order ?? 0),
+        );
     const schemas = Object.fromEntries(properties);
 
     const fields = el("div");
@@ -59,7 +65,7 @@ export function toolForm(
         fill(
             fields,
             ...properties.map(([name, schema]) =>
-                field(name, schema, required.has(name), initial[name], status),
+                field(name, schema, required.has(name), initial[name]),
             ),
         );
     };
@@ -138,22 +144,6 @@ export function toolForm(
 }
 
 /**
- * The records of the status list that `key` names one of: `accounts` for `account`. A list is the
- * plural of its key, and each record carries the key, which is the convention every backend here
- * follows. An empty list is still a list, so a fresh install has a panel to add the first record on.
- * `undefined` when the status has no such list.
- */
-export function recordsKeyedBy(
-    key: string,
-    status: Record<string, unknown>,
-): Record<string, unknown>[] | undefined {
-    const list = status[`${key}s`];
-    if (!Array.isArray(list)) return undefined;
-    const records = list.filter((item) => typeof item === "object" && item !== null && key in item);
-    return records.length === list.length ? records : undefined;
-}
-
-/**
  * Where a field starts: the preset, then the schema's default, then nothing. A checkbox is never
  * nothing. A password box is always nothing: what a record reports under `password` is whether one is
  * stored, never the password.
@@ -168,6 +158,11 @@ function start(schema: Schema, preset: unknown): unknown {
 /** What a control holds now, as the value the tool would receive. Empty text is nothing. */
 function read(schema: Schema, control: HTMLInputElement | null): unknown {
     if (!control) return undefined;
+    // A multi-select answers with everything picked, and nothing picked is nothing to send.
+    if (control instanceof HTMLSelectElement && control.multiple) {
+        const picked = Array.from(control.selectedOptions, (option) => option.value);
+        return picked.length ? picked : undefined;
+    }
     if (control.type === "checkbox") return control.checked;
     const text = control.value.trim();
     if (text === "") return undefined;
@@ -204,13 +199,7 @@ function same(a: unknown, b: unknown): boolean {
 }
 
 /** The key is the label, and the schema's sentence about it goes under the control. */
-function field(
-    name: string,
-    schema: Schema,
-    required: boolean,
-    initial: unknown,
-    status: Record<string, unknown>,
-): HTMLElement {
+function field(name: string, schema: Schema, required: boolean, initial: unknown): HTMLElement {
     const hint = schema.description ? el("p", { class: "hint" }, schema.description) : null;
     if (schema.type === "boolean") {
         return el(
@@ -229,35 +218,12 @@ function field(
         "label",
         { class: "field" },
         el("span", {}, label(name), required ? el("em", { class: "required" }, " *") : null),
-        input(name, schema, required, initial, status),
+        input(name, schema, required, initial),
         hint,
     );
 }
 
-function input(
-    name: string,
-    schema: Schema,
-    required: boolean,
-    initial: unknown,
-    status: Record<string, unknown>,
-): HTMLElement {
-    // An argument that names a record the status lists, such as `account`, is a choice among those
-    // records and never something to type. An optional one may also be left empty.
-    const records = recordsKeyedBy(name, status);
-    if (records) {
-        return el(
-            "select",
-            { name, required },
-            required ? null : el("option", { value: "" }, ""),
-            ...records.map((record) =>
-                el(
-                    "option",
-                    { value: String(record[name]), selected: record[name] === initial },
-                    String(record.name ?? record[name]),
-                ),
-            ),
-        );
-    }
+function input(name: string, schema: Schema, required: boolean, initial: unknown): HTMLElement {
     if (schema.enum) {
         return el(
             "select",
@@ -265,9 +231,37 @@ function input(
             ...schema.enum.map((value) => el("option", { value, selected: value === initial }, value)),
         );
     }
-    // A list of strings is one box, split on commas when sent. The lists here are short: a few
-    // addresses, a few domains.
+    // `oneOf` with consts is a choice too, and each choice may carry the name a person reads. An
+    // optional one may also be left empty, which sends nothing.
+    if (schema.oneOf?.every((choice) => choice.const !== undefined)) {
+        return el(
+            "select",
+            { name, required },
+            required ? null : el("option", { value: "" }, ""),
+            ...schema.oneOf.map((choice) =>
+                el(
+                    "option",
+                    { value: choice.const, selected: choice.const === initial },
+                    choice.title ?? choice.const,
+                ),
+            ),
+        );
+    }
     if (schema.type === "array") {
+        // A list whose items name a fixed set is a box you pick from, which is also how a person
+        // reads what is on the list today. The backend builds that set when it lists the tool.
+        const choices = schema.items?.enum;
+        if (choices) {
+            const chosen = new Set(Array.isArray(initial) ? initial.map(String) : []);
+            return el(
+                "select",
+                { name, required, multiple: true, size: Math.min(Math.max(choices.length, 2), 8) },
+                ...choices.map((value) =>
+                    el("option", { value, selected: chosen.has(value) }, value),
+                ),
+            );
+        }
+        // Otherwise one box, split on commas when sent. The lists here are short: a few addresses.
         const value = Array.isArray(initial) ? initial.join(", ") : "";
         return el("input", { name, type: "text", required, value });
     }

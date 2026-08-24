@@ -158,8 +158,15 @@ pub(crate) fn tools_list(door: &Door, params: &Value) -> Result<Value, Fault> {
                 if let Some(output) = t.output {
                     entry["outputSchema"] = output();
                 }
+                let mut meta = serde_json::Map::new();
                 if let Some(group) = t.group {
-                    entry["_meta"] = json!({ "group": group });
+                    meta.insert("group".into(), json!(group));
+                }
+                if t.confirm {
+                    meta.insert("anthropic/requiresUserInteraction".into(), json!(true));
+                }
+                if !meta.is_empty() {
+                    entry["_meta"] = Value::Object(meta);
                 }
                 entry
             }))

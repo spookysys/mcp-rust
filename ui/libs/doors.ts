@@ -138,8 +138,11 @@ function argumentRows(schema: Schema | undefined): HTMLElement[] {
 
 /** One argument's type in a few words: `string`, `one of a, b`, `list of string`, `integer, default 50`. */
 function kind(schema: Schema & { anyOf?: Schema[] }): string {
+    const consts = schema.oneOf?.map((choice) => choice.const).filter(Boolean);
     const base = schema.enum
         ? `one of ${schema.enum.join(", ")}`
+        : consts?.length
+          ? `one of ${consts.join(", ")}`
         : schema.anyOf
           ? schema.anyOf.map(kind).join(" or ")
           : schema.type === "array"

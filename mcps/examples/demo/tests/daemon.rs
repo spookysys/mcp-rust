@@ -56,12 +56,14 @@ fn the_daemon_reports_the_doors_it_declares_and_serves_none() {
     // under, and the daemon looks for that one.
     assert_eq!(
         doors[0],
-        ["main", "mcp-demo", "demo MCP - the main door"],
+        // The third field lists the tools whose every call a client must put to the person; the demo
+        // marks none.
+        ["main", "mcp-demo", "", "demo MCP - the main door"],
         "{said}"
     );
     assert_eq!(doors[1][0], "admin", "{said}");
     assert_eq!(doors[1][1], "mcp-demo-admin", "{said}");
-    assert!(doors[1][2].contains("notebook"), "{said}");
+    assert!(doors[1][3].contains("notebook"), "{said}");
 }
 
 /// A new connection can open and call a tool. `open()` already checks the version on the wire, so this

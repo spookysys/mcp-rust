@@ -7,8 +7,8 @@
 //! Two rules keep uninstall safe, and the second is what makes the first enough. A unit must be named
 //! `mcp-<backend>`, then nothing or a dash and a door. And it must be a plain file this tool wrote,
 //! which it says on its first line. Uninstall reads the unit directory to find units for doors that
-//! have since left the code, so the name alone decides nothing: eleven units there are symlinks into
-//! another repo and share the `mcp-` prefix, and the marker is what keeps this tool off them.
+//! have since left the code, so the name alone decides nothing: other MCP daemons may keep units there
+//! under the same `mcp-` prefix, and the marker is what keeps this tool off them.
 
 use std::fs;
 use std::io::Write;
@@ -27,8 +27,8 @@ usage: cargo xtask <task> [backend...] [--not backend]...
   verify               [backend...]    install each build in turn and ask the real clients
 
 With no backend named, every backend under mcps/ is meant: the ones a person installs to use.
-The two under examples/, demo and hello, are for building a backend of your own, and are
-installed only when named. `--not <backend>` leaves one out: `install --not imap`.
+The two under mcps/examples/, demo and hello, are for building a backend of your own,
+and are installed only when named. `--not <backend>` leaves one out: `install --not imap`.
 
 `--modern` builds the daemons for MCP 2026-07-28. Without it they serve the older `initialize`
 protocol, which every client here can speak. See mcps/libs/src/rpc_legacy.rs.
@@ -144,9 +144,9 @@ fn backends() -> Vec<String> {
     crates_in("mcps")
 }
 
-/// The two backends that exist to be copied, under `examples/`. They are installed only when named.
+/// The two backends that exist to be copied, under `mcps/examples/`. Installed only when named.
 fn examples() -> Vec<String> {
-    crates_in("examples")
+    crates_in("mcps/examples")
 }
 
 /// Every backend there is, installable or example.
@@ -175,7 +175,7 @@ fn crate_dir(name: &str) -> PathBuf {
     if under_mcps.exists() {
         under_mcps
     } else {
-        root().join("examples").join(name)
+        root().join("mcps/examples").join(name)
     }
 }
 
@@ -387,6 +387,28 @@ fn install(chosen: &[String], ui: bool, modern: bool) -> Result<(), String> {
         "\nOpenCode: {{\"type\": \"local\", \"command\": [\"{}\", \"<backend-door>\"]}}",
         mcpcat().display()
     );
+
+    // The tools the daemons mark as needing a person prompt on every call in Claude Code on their
+    // own. Other clients do not read the marker, so hand the person the matching rules to paste.
+    let risky: Vec<(String, String)> = serving
+        .iter()
+        .flat_map(|(name, doors)| {
+            doors.iter().flat_map(move |door| {
+                door.confirming
+                    .iter()
+                    .map(move |tool| (name.clone(), tool.clone()))
+            })
+        })
+        .collect();
+    if !risky.is_empty() {
+        println!(
+            "\nClaude Code asks before each of these calls on its own; the daemon marks them. For \
+             OpenCode, ask per call with these lines in opencode.jsonc under \"permission\":\n"
+        );
+        for (name, tool) in &risky {
+            println!("  \"{name}_{tool}\": \"ask\",");
+        }
+    }
     Ok(())
 }
 
@@ -823,6 +845,9 @@ fn page_runtime_dir() -> Option<PathBuf> {
 struct Door {
     fd: String,
     stem: String,
+    /// The tools on this door whose every call the client should put to the person, from the fourth
+    /// field of `--doors`. Empty for a build from before the field existed.
+    confirming: Vec<String>,
     description: String,
 }
 
@@ -887,21 +912,35 @@ fn doors(name: &str, prefer_built: bool) -> Result<Vec<Door>, String> {
     let said = String::from_utf8_lossy(&out.stdout);
     let mut found = Vec::new();
     for line in said.lines().filter(|l| !l.is_empty()) {
-        // splitn, so a tab inside a description cannot silently cut the rest off.
-        let mut field = line.splitn(3, '\t');
-        match (field.next(), field.next(), field.next()) {
-            (Some(fd), Some(stem), Some(description)) => found.push(Door {
+        // splitn, so a tab inside the description, the last field, cannot cut the ones before it. A
+        // build from before the confirming field printed three fields, and its description lands in
+        // the third slot; treat that as a door with an empty confirming list.
+        let mut field = line.splitn(4, '\t');
+        let door = match (field.next(), field.next(), field.next(), field.next()) {
+            (Some(fd), Some(stem), Some(confirming), Some(description)) => Door {
                 fd: fd.to_owned(),
                 stem: stem.to_owned(),
+                confirming: confirming
+                    .split(',')
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
                 description: description.to_owned(),
-            }),
+            },
+            (Some(fd), Some(stem), Some(description), None) => Door {
+                fd: fd.to_owned(),
+                stem: stem.to_owned(),
+                confirming: Vec::new(),
+                description: description.to_owned(),
+            },
             _ => {
                 return Err(format!(
                     "{} printed a door we cannot read: {line:?}",
                     bin.display()
                 ));
             }
-        }
+        };
+        found.push(door);
     }
     match found.is_empty() {
         true => Err(format!("{} declares no doors", bin.display())),
@@ -1008,16 +1047,16 @@ const GENERATED: &str = "# Generated by `cargo xtask install`";
 
 /// Write a generated unit, staging it beside the target and renaming over it.
 ///
-/// Never `fs::write` here. That follows a symlink and overwrites whatever it points at, and this
-/// directory is full of symlinks into another repo. A rename replaces the directory entry instead, and
+/// Never `fs::write` here. That follows a symlink and overwrites whatever it points at, and a unit
+/// directory often holds symlinks into other checkouts. A rename replaces the directory entry instead, and
 /// it is atomic, so an interrupted install cannot leave a half-written unit that passes an existence
 /// check. A symlink in the way is refused outright: the name belongs to something else, and that is for
 /// a person to sort out, not for this to overwrite.
 fn write_unit(to: &Path, text: &str) -> Result<(), String> {
     if to.is_symlink() {
         return Err(format!(
-            "{} is a symlink, so it belongs to something else - most likely another repo that keeps \
-             its units here. Rename this backend, or remove that link first.",
+            "{} is a symlink, so it belongs to something else - most likely another project that \
+             keeps its units here. Rename this backend, or remove that link first.",
             to.display()
         ));
     }
@@ -1041,9 +1080,8 @@ fn write_unit(to: &Path, text: &str) -> Result<(), String> {
 /// the second is what makes the first safe.
 ///
 /// The name must be `mcp-<name>` followed by nothing, or by `-` and a door. That alone is not enough:
-/// other MCP daemons on this machine keep their units here, several as symlinks into another repo, and
-/// `mcp-bridge-health.service` matches a backend called `bridge` by that rule while belonging to
-/// something else entirely. So the file must also be a plain file we wrote, carrying [`GENERATED`].
+/// other MCP daemons may keep their units here too, and a `mcp-bridge-health.service` of theirs
+/// matches a backend called `bridge` by that rule while belonging to something else entirely. So the file must also be a plain file we wrote, carrying [`GENERATED`].
 /// A symlink is never read for the marker, never written through, and never removed.
 fn installed_units(name: &str) -> Result<Vec<String>, String> {
     let dir = units();
@@ -1209,6 +1247,7 @@ demo-admin: /home/you/.local/bin/mcpcat demo-admin - ✘ Failed to connect — -
         Door {
             fd: fd.to_owned(),
             stem: stem.to_owned(),
+            confirming: Vec::new(),
             description: format!("{stem} description"),
         }
     }
@@ -1284,9 +1323,9 @@ demo-admin: /home/you/.local/bin/mcpcat demo-admin - ✘ Failed to connect — -
         assert!(!named_for("mcp-hello.txt", "hello"));
     }
 
-    /// The name alone is not ownership. `mcp-bridge-health.service` is named for a backend called
-    /// `bridge` and belongs to another repo, which keeps it here as a symlink. Only the marker
-    /// `write_unit` puts on its first line settles it.
+    /// The name alone is not ownership. A `mcp-bridge-health.service` somebody else keeps here is
+    /// named for a backend called `bridge` and is not ours. Only the marker `write_unit` puts on its
+    /// first line settles it.
     #[test]
     fn a_unit_named_for_us_but_written_by_someone_else_is_not_ours() {
         assert!(named_for("mcp-bridge-health.service", "bridge"));
@@ -1368,5 +1407,27 @@ demo-admin: /home/you/.local/bin/mcpcat demo-admin - ✘ Failed to connect — -
         );
         assert!(!check("refuses, naming our version", "refused - nope").ok());
         assert!(!check("refuses, naming our version", "connected").ok());
+    }
+    /// A backend that the workspace does not list is a backend nothing builds. The members are named
+    /// one by one, because a `mcps/*` glob would try to read `mcps/examples` as a crate, and
+    /// excluding that directory would take the examples inside it along. So this is the check that
+    /// nobody has to remember: every crate under `mcps/` is in the workspace.
+    #[test]
+    fn every_backend_is_a_workspace_member() {
+        let manifest =
+            fs::read_to_string(root().join("Cargo.toml")).expect("the workspace manifest");
+        for name in backends() {
+            assert!(
+                manifest.contains(&format!("\"mcps/{name}\"")),
+                "`mcps/{name}` is not listed in the workspace members, so nothing builds it"
+            );
+        }
+        for name in examples() {
+            assert!(
+                manifest.contains("\"mcps/examples/*\"")
+                    || manifest.contains(&format!("\"mcps/examples/{name}\"")),
+                "`mcps/examples/{name}` is not listed in the workspace members"
+            );
+        }
     }
 }

@@ -10,16 +10,25 @@ const home = process.env.HOME!;
 const outRoot = join(process.env.XDG_DATA_HOME ?? join(home, ".local/share"), "cockpit");
 const here = dirname(Bun.fileURLToPath(import.meta.url));
 
-// A package is any directory here that has a manifest.json. Names on the command line pick some of
-// them, which is how `cargo xtask install imap` builds the one page it installs; with none, every page.
-const backends: string[] = [];
-for (const entry of await readdir(here, { withFileTypes: true })) {
-    if (!entry.isDirectory() || entry.name === "libs" || entry.name === "node_modules") continue;
-    if (await Bun.file(join(here, entry.name, "manifest.json")).exists()) backends.push(entry.name);
+// A package is any directory with a manifest.json, in `ui/` for a backend and in `ui/examples/` for
+// one of the two backends that exist to be copied. Names on the command line pick some of them, which
+// is how `cargo xtask install imap` builds the one page it installs. With no names, every page under
+// `ui/` and none of the examples, which matches what `cargo xtask install` installs.
+const pages = new Map<string, string>();
+const examples: string[] = [];
+for (const root of [here, join(here, "examples")]) {
+    for (const entry of await readdir(root, { withFileTypes: true })) {
+        if (!entry.isDirectory() || entry.name === "libs" || entry.name === "node_modules") continue;
+        if (entry.name === "examples") continue;
+        if (!(await Bun.file(join(root, entry.name, "manifest.json")).exists())) continue;
+        pages.set(entry.name, join(root, entry.name));
+        if (root !== here) examples.push(entry.name);
+    }
 }
+const backends = [...pages.keys()].filter((name) => !examples.includes(name));
 const wanted = process.argv.slice(2);
 for (const name of wanted) {
-    if (!backends.includes(name)) {
+    if (!pages.has(name)) {
         console.error(`${name}: no such page here`);
         process.exit(1);
     }
@@ -27,11 +36,12 @@ for (const name of wanted) {
 const chosen = wanted.length ? wanted : backends;
 
 for (const backend of chosen) {
+    const from = pages.get(backend)!;
     const out = join(outRoot, backend);
     await mkdir(out, { recursive: true });
 
     const built = await Bun.build({
-        entrypoints: [join(here, backend, "main.ts")],
+        entrypoints: [join(from, "main.ts")],
         outdir: out,
         target: "browser",
         // Readable on purpose: the pages are small, and a stack trace that names the exact line beats a
@@ -45,7 +55,7 @@ for (const backend of chosen) {
     }
 
     for (const file of ["index.html", "manifest.json"]) {
-        await copyFile(join(here, backend, file), join(out, file));
+        await copyFile(join(from, file), join(out, file));
     }
     await copyFile(join(here, "libs/style.css"), join(out, "style.css"));
     console.log(`${backend} -> ${out}`);
