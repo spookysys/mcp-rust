@@ -63,6 +63,9 @@ Cockpit page ----------------------------> the same socket, directly (no mcpcat)
   A backend that reaches nobody does not depend on it, and so never builds a TLS stack.
 - `mcps/caldav/` - calendars and tasks on a CalDAV server. Nothing is mirrored: every read is a request.
 - `mcps/imap/` - mail on an IMAP server, several accounts, sending over SMTP. Nothing is mirrored either.
+- `mcps/mediacaption/` - captions for media files: prepared with ffmpeg, asked of a multimodal model
+  at a provider, kept in SQLite by content hash, so a client can delete the file once the daemon
+  holds the caption or the promise of one. Its `README.md` is the specification.
 - `mcps/<name>/` - `src/`, `deploy/` (the `.service` + `env.example`), `tests/`. Its views live in
   `ui/<name>/`.
 - `ui/` - one Bun source tree, built into one Cockpit package per MCP. All Cockpit contact lives in
@@ -466,7 +469,7 @@ and fails if it regresses past a millisecond.
 | `mcpcat`, per open connection | **0.5 MB** PSS (2.2 MB RSS) |
 | the same connection through `socat -t60` | 1.3 MB PSS (4.0 MB RSS), 8 libraries |
 | the same connection through `ncat -U` | 2.9 MB PSS (7.9 MB RSS), 12 libraries |
-| binaries | 0.63 MB a backend, 0.36 MB `mcpcat` |
+| binaries | 0.63 MB a plain backend, 2.8 MB with TLS (`imapd`), 4.7 MB with TLS and SQLite compiled in (`mediacaptiond`, re-measured 2026-08-24), 0.36 MB `mcpcat` |
 | for comparison, the sibling repo's daemons | 146 MB and 34 MB (Node), 8-29 MB (Python) |
 
 PSS is the column to read: RSS counts shared library pages, and `ncat` links twelve of them. Those three
@@ -496,6 +499,14 @@ binary and 1.85 MB PSS, against 2.63 MB PSS for OpenSSL through FFI and 2.86 MB 
 trust store rather than a bundle compiled in, so a CA the person added is trusted and nothing goes
 stale. Only the two backends that reach a server link it: the settings, the directories and the keyring
 are in `mcp`, so a backend that talks to nobody gets those without a TLS stack.
+
+`mcps/mediacaption` adds **`rusqlite`**, with `bundled`. The caption table is the product there: it
+is queried by state and by batch, several calls write it at once under WAL, and it is the only copy
+once a client deletes its file, so it is a database, not a JSON file rewritten on every caption.
+`bundled` compiles SQLite in, which wants the C compiler the workspace already needs for `ring`,
+keeps the daemon independent of whichever SQLite the distribution ships, and brings no `syn`. `net`
+also names **`ring`** directly, for `hash::sha256`: `rustls` already builds it, so that line adds no
+crate.
 
 Adding any dependency needs a paragraph here saying why, and a lib may never depend on a backend.
 `ui/` is the only directory with `node_modules`, and nothing in Rust may depend on it or need it to

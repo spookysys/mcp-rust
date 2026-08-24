@@ -444,7 +444,7 @@ made when the parts are made, not by a sweep later.
 | the item becomes `done` | the daemon, right after the commit |
 | `discard` or `forget` names the item | the client or a person |
 | 72 hours have passed since the parts were made, whatever the item's state | whoever reads the row next: `lookup`, `caption`, `batch`, `discard`, a poll that collects, `list_work`, the status count, or the start-up walk; `inspect` is the one reader that leaves the parts alone. `expires` on the row says when, and every reply with parts behind it carries it |
-| a crash left a directory behind | once, at the next start and before the first connection is accepted: the daemon walks `parts/` and removes a `.new`, a directory with no row, and one whose row is `done` or past `expires`; and it marks every `prepared` row as a stopped call |
+| a crash left a directory behind | once, at the next start and before the first connection is accepted: the daemon walks `parts/` and removes a `.new`, a directory with no row, and one whose row is `done` or past `expires`. Every `prepared` row then reads as a stopped call on its own, because reservations are live only in memory and no call survives a restart |
 
 A `batched` item whose parts expire stays `batched`: the provider already has the parts. The 72
 hours are chosen to outlive the longest a provider holds a batch (Gemini expires one after 48 hours)
@@ -904,7 +904,9 @@ before it answers, answering with `Content-Length`, recording every request, and
 answer for a set time or to hang. Media comes from ffmpeg itself (`-f lavfi -i color=c=red:s=64x64
 -frames:v 1`, `-f lavfi -i sine=d=2`, `testsrc` with `sine` for a video), so the tests need ffmpeg,
 and fail naming the package when it is missing. Where a test needs time to have passed (`expires`,
-`polled`), it writes the table directly rather than sleeping.
+`polled`), it writes the table directly rather than sleeping; where one needs the ten-minute ask
+wait to end, it sets `MEDIACAPTION_ASK_TIMEOUT_MS` for the daemon it spawns. That override exists
+for the tests and for nothing else.
 
 1. `--doors` lists `mcp-mediacaption` and `mcp-mediacaption-admin`, and binds nothing.
 2. The bare door has exactly `list_kinds`, `lookup`, `inspect`, `caption`, `batch`, `discard`; no
