@@ -39,6 +39,12 @@ For what a form cannot express - a live list, a message browser, a job log - add
 callback that returns a node, placed after the status card. `examples/demo/main.ts` shows one. A new configuration
 field is a new property in a tool's schema in Rust, never a line of HTML.
 
+A list of records in the status, such as `accounts`, gets a panel when a page asks for one:
+`recordPanel(mcp, status, tools, spec)` takes the heading, the status field, the argument that names
+one record, and which tools add, update and act on it. The library draws it and guesses nothing;
+which tool is which is knowledge that lives in the backend's page. `owned(spec)` lists those tools
+for `page()`'s `own`, so they are not drawn a second time in the generic cards.
+
 A schema arrives in name order, which is rarely the order a person reads in. A field with an
 `order` number goes where that number puts it, after the required fields; clients that do not know
 the key ignore it.
@@ -72,6 +78,7 @@ tables, from `libs/doors.ts`.
 | `libs/page.ts` | the free page |
 | `libs/card.ts`, `libs/form.ts`, `libs/dom.ts` | the status card, the schema-to-form, and DOM without a framework |
 | `libs/doors.ts` | the developers' fold: what each door serves, as tables |
+| `libs/panel.ts` | a panel over a list of records: a picker, the form that applies, the buttons |
 | `imap/` | the free page plus the accounts panel that backend draws itself |
 | `examples/hello/` | one `page()` call and nothing else |
 | `examples/demo/` | the free page plus a view of its own, for when a form is not enough |
