@@ -190,6 +190,7 @@ const EVENT_TOOLS: &[Tool] = &[
         },
         tools::delete_event,
     )
+    .confirming()
     .titled("Remove an appointment")
     .doing(Hints::DESTROYS.networked()),
 ];
@@ -312,6 +313,7 @@ const TASK_TOOLS: &[Tool] = &[
         },
         tools::delete_todo,
     )
+    .confirming()
     .titled("Remove a task")
     .doing(Hints::DESTROYS.networked()),
 ];
@@ -410,7 +412,8 @@ const ADMIN_TOOLS: &[Tool] = &[
         tools::forget,
     )
     .titled("Forget the account")
-    .doing(Hints::DESTROYS),
+    .doing(Hints::DESTROYS)
+    .confirming(),
 ];
 
 // ---- the slash commands a person picks -------------------------------------------------------------

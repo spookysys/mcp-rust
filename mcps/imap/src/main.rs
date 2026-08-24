@@ -26,6 +26,7 @@ mod lists;
 mod mail;
 mod markdown;
 mod mime;
+mod offered;
 mod prompts;
 mod smtp;
 mod spam;
@@ -33,12 +34,39 @@ mod tools;
 
 use mcp::{Arg, Door, Hints, Mcp, Prompt, Tool, Value, json};
 
-/// The `account` argument nearly every tool takes.
-fn account_arg() -> Value {
+/// One switch of `offer_tools`: a position, with the person-facing name of each beside its value.
+/// `order` is where it goes on the Cockpit page, because a schema arrives in name order.
+fn switch_arg(order: u32, description: &str) -> Value {
     json!({
         "type": "string",
-        "description": "Which account, by its id or its name. May be left out when only one is set up.",
+        "description": description,
+        "order": order,
+        "oneOf": [
+            { "const": "off", "title": "Disabled" },
+            { "const": "on", "title": "Enabled, soft consent" },
+            { "const": "ask", "title": "Enabled, enforced consent" },
+        ],
     })
+}
+
+/// The `account` argument nearly every tool takes.
+fn account_arg() -> Value {
+    // The schema is built on every listing, so the accounts that exist right now are the choices. A
+    // caller sees which ids are valid, and the Cockpit page draws a list to pick from rather than a
+    // box to type an id into.
+    let known: Vec<Value> = accounts::all()
+        .unwrap_or_default()
+        .iter()
+        .map(|account| json!({ "const": account.id, "title": account.name }))
+        .collect();
+    let mut arg = json!({
+        "type": "string",
+        "description": "Which account, by its id or its name. May be left out when only one is set up.",
+    });
+    if !known.is_empty() {
+        arg["oneOf"] = json!(known);
+    }
+    arg
 }
 
 /// A password argument. `format: "password"` is what makes the Cockpit form mask the box.
@@ -501,15 +529,6 @@ const MAIL_TOOLS: &[Tool] = &[
 
 const ADMIN_TOOLS: &[Tool] = &[
     Tool::new(
-        "list_accounts",
-        "Every account and its settings, including whether a password is stored. The password itself \
-         is never returned by anything.",
-        || json!({ "type": "object", "additionalProperties": false }),
-        admin::list_accounts,
-    )
-    .titled("List the accounts")
-    .doing(Hints::READS),
-    Tool::new(
         "add_account",
         "Add a mail account, with its password. The submission server is guessed from the IMAP one \
          when it is not given. Nothing ever reads a password back out: no tool returns one, and the \
@@ -544,7 +563,7 @@ const ADMIN_TOOLS: &[Tool] = &[
             json!({
                 "type": "object",
                 "properties": {
-                    "account": { "type": "string", "description": "Which account, by id or name." },
+                    "account": account_arg(),
                     "name": { "type": "string" },
                     "host": { "type": "string" },
                     "port": { "type": "integer" },
@@ -575,14 +594,15 @@ const ADMIN_TOOLS: &[Tool] = &[
         || {
             json!({
                 "type": "object",
-                "properties": { "account": { "type": "string", "description": "Which account, by id or name." } },
+                "properties": { "account": account_arg() },
                 "required": ["account"],
             })
         },
         admin::remove_account,
     )
     .titled("Remove an account")
-    .doing(Hints::DESTROYS),
+    .doing(Hints::DESTROYS)
+    .confirming(),
     Tool::new(
         "test_account",
         "Sign in and report what is there. This is the call that proves the host, the user name, and \
@@ -590,7 +610,7 @@ const ADMIN_TOOLS: &[Tool] = &[
         || {
             json!({
                 "type": "object",
-                "properties": { "account": { "type": "string", "description": "Which account, by id or name." } },
+                "properties": { "account": account_arg() },
                 "required": ["account"],
             })
         },
@@ -598,6 +618,32 @@ const ADMIN_TOOLS: &[Tool] = &[
     )
     .titled("Test an account")
     .doing(Hints::READS.networked()),
+    Tool::new(
+        "offer_tools",
+        "Which mail tools an agent gets. `sending` covers the tools that send mail. `filing` covers \
+         the tools that delete a message or move it. Each takes one of three values.\n\n\
+         `off` hides the tools. An agent does not see them, and a call to one fails.\n\n\
+         `on` is soft consent. The agent gets the tools, and each tool's own description tells it \
+         to show the person what it will do and to wait for a yes. Agents usually obey that. \
+         Nothing makes them.\n\n\
+         `ask` is enforced consent. The agent gets the tools, and each one is marked so that the \
+         client must put every call to the person, whatever the agent decides. Claude Code obeys \
+         the mark today; other clients ignore it.\n\n\
+         This tool changes only the values you give it.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "sending": switch_arg(1, "`send`, `reply`, and `forward`. A sent mail cannot be recalled. `save_draft` is always available, because it sends nothing."),
+                    "filing": switch_arg(2, "`delete` and `move`. A delete goes to the trash where the server has one."),
+                },
+            })
+        },
+        admin::offer_tools,
+    )
+    .titled("Active consent")
+    .doing(Hints::WRITES)
+    .grouped("Safety"),
     Tool::new(
         "spam_lists",
         "The two domain lists: always spam, and never spam. The allow list wins over every other check.",
@@ -612,12 +658,16 @@ const ADMIN_TOOLS: &[Tool] = &[
         "Add domains to one of the lists, or take them off. An address is accepted where a domain is \
          wanted, and its domain is used.",
         || {
+            // The schema is built on every listing, so `remove` offers the domains that are on the
+            // lists right now. A caller picks from them, and the Cockpit page shows them as a list.
+            let listed = lists::load().unwrap_or_default();
+            let known: Vec<&String> = listed.spam.iter().chain(listed.allowed.iter()).collect();
             json!({
                 "type": "object",
                 "properties": {
                     "list": { "type": "string", "enum": ["spam", "allowed"], "description": "Which list to change." },
                     "add": { "type": "array", "items": { "type": "string" }, "description": "Domains to add." },
-                    "remove": { "type": "array", "items": { "type": "string" }, "description": "Domains to take off." },
+                    "remove": { "type": "array", "items": { "type": "string", "enum": known }, "description": "Domains to take off, from those on the lists now." },
                 },
                 "required": ["list"],
             })
@@ -638,7 +688,7 @@ const ADMIN_TOOLS: &[Tool] = &[
             json!({
                 "type": "object",
                 "properties": {
-                    "account": { "type": "string", "description": "Which account, by id or name." },
+                    "account": account_arg(),
                     "folder": { "type": "string", "description": "Which folder. Defaults to INBOX." },
                     "confidence": { "type": "string", "enum": ["high", "medium", "low"], "description": "The weakest reason worth deleting on. Default high." },
                     "limit": { "type": "integer", "description": "How many of the newest to check. Default 500." },
@@ -650,7 +700,8 @@ const ADMIN_TOOLS: &[Tool] = &[
     )
     .titled("Delete the spam")
     .doing(Hints::DESTROYS.networked())
-    .grouped("Deleting"),
+    .confirming()
+    .grouped("Delete"),
     Tool::new(
         "delete_by_domain",
         ask_first!(
@@ -662,7 +713,7 @@ const ADMIN_TOOLS: &[Tool] = &[
             json!({
                 "type": "object",
                 "properties": {
-                    "account": { "type": "string", "description": "Which account, by id or name." },
+                    "account": account_arg(),
                     "folder": { "type": "string", "description": "Which folder. Defaults to INBOX." },
                     "domain": { "type": "string", "description": "The domain, such as newsletter.example.org." },
                     "preview": { "type": "boolean", "default": true, "description": "true, the default, shows what would go. false deletes." },
@@ -674,7 +725,8 @@ const ADMIN_TOOLS: &[Tool] = &[
     )
     .titled("Delete everything from a domain")
     .doing(Hints::DESTROYS.networked())
-    .grouped("Deleting"),
+    .confirming()
+    .grouped("Delete"),
     Tool::new(
         "delete_by_search",
         ask_first!(
@@ -687,7 +739,7 @@ const ADMIN_TOOLS: &[Tool] = &[
             json!({
                 "type": "object",
                 "properties": {
-                    "account": { "type": "string", "description": "Which account, by id or name." },
+                    "account": account_arg(),
                     "folder": { "type": "string", "description": "Which folder. Defaults to INBOX." },
                     "from": { "type": "string", "description": "Text in the sender." },
                     "to": { "type": "string", "description": "Text in the recipients." },
@@ -702,8 +754,40 @@ const ADMIN_TOOLS: &[Tool] = &[
     )
     .titled("Delete by a rule")
     .doing(Hints::DESTROYS.networked())
-    .grouped("Deleting"),
+    .confirming()
+    .grouped("Delete"),
+    Tool::new(
+        "list_accounts",
+        "Every account and its settings, including whether a password is stored. The password itself \
+         is never returned by anything.",
+        || json!({ "type": "object", "additionalProperties": false }),
+        admin::list_accounts,
+    )
+    .titled("List the accounts")
+    .doing(Hints::READS),
 ];
+
+/// What the mail door offers right now: every mail tool, minus the ones a switch turned off, and
+/// with the consent marker on the ones whose switch says `ask`.
+fn mail_tools() -> Vec<Tool> {
+    let offered = offered::offered();
+    MAIL_TOOLS
+        .iter()
+        .filter_map(|tool| {
+            let switch = match tool.name {
+                "send" | "reply" | "forward" => offered.sending,
+                "delete" | "move" => offered.filing,
+                _ => offered::Switch::On,
+            };
+            if switch == offered::Switch::Off {
+                return None;
+            }
+            let mut tool = tool.clone();
+            tool.confirm = switch == offered::Switch::Ask;
+            Some(tool)
+        })
+        .collect()
+}
 
 // ---- the slash commands a person picks -------------------------------------------------------------
 
@@ -770,7 +854,7 @@ const PROMPTS: &[Prompt] = &[
 // are different audiences, and each door says its own: a client that arrived at the admin door has no
 // `search` to be advised about, and one at the mail door cannot set a password.
 const DOORS: &[Door] = &[
-    Door::new(None, MAIL_TOOLS)
+    Door::asking(None, mail_tools)
         .described("imap MCP - reading, filing and sending mail, for an agent")
         .instructing(
             "Mail on an IMAP server, read live rather than from a local copy. Call `list_folders` \
@@ -783,7 +867,9 @@ const DOORS: &[Door] = &[
              without the person saying so: `send`, `reply` and `forward` need a yes to the exact \
              wording, shown word for word, and a second, separate yes to sending it. Neither yes \
              implies the other, and neither carries over to the next message. `save_draft` sends \
-             nothing, so use it while the wording is still being agreed.",
+             nothing, so use it while the wording is still being agreed. A missing send, delete or \
+             move tool means the person has switched it off on the Mail page; ask them, rather than \
+             look for another way.",
         )
         .prompts(PROMPTS),
     Door::new(Some("admin"), ADMIN_TOOLS)
@@ -812,7 +898,19 @@ impl Mcp for Imap {
     /// subscribes to it, so a status that signed in would make a mail server that is down into a page
     /// that hangs.
     fn status() -> Value {
-        accounts::status()
+        let mut out = accounts::status();
+        // Under the names `offer_tools` takes, so the Cockpit form's switches start at the truth.
+        if let Some(switches) = offered::describe(offered::offered()).as_object() {
+            for (key, value) in switches {
+                out[key] = value.clone();
+            }
+        }
+        // The two domain lists, so a person can read them without calling a tool.
+        if let Ok(listed) = lists::load() {
+            out["spam"] = json!(listed.spam);
+            out["allowed"] = json!(listed.allowed);
+        }
+        out
     }
 }
 

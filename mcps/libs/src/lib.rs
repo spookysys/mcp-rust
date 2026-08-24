@@ -100,7 +100,7 @@ pub trait Mcp {
     ///
     /// This is what every door says unless it says otherwise. A door with its own
     /// [`Door::instructing`] uses that instead, which is what a backend whose doors serve different
-    /// work wants: see `examples/demo`.
+    /// work wants: see `mcps/examples/demo`.
     fn instructions() -> Option<&'static str> {
         None
     }
@@ -356,6 +356,10 @@ pub struct Tool {
     /// Which tools this one sits with on the Cockpit page, set with [`Tool::grouped`]. Sent in the
     /// tool's `_meta`, where a client is free to ignore it, and the page makes one card per group.
     pub group: Option<&'static str>,
+    /// Whether every call must be put to the person by the client, set with [`Tool::confirming`].
+    /// Sent as `anthropic/requiresUserInteraction` in the tool's `_meta`. Claude Code then prompts on
+    /// every call, in every mode, with no way to allowlist past it; other clients ignore it today.
+    pub confirm: bool,
     pub call: CallFn,
 }
 
@@ -374,7 +378,18 @@ impl Tool {
             output: None,
             hints: Hints::NONE,
             group: None,
+            confirm: false,
             call,
+        }
+    }
+
+    /// Make the client put every call of this tool to the person first, where the client supports
+    /// that. For the tools whose consent rule says each action needs its own yes: a send, a delete.
+    /// The descriptions still carry the rule in words, for the clients that do not.
+    pub const fn confirming(self) -> Tool {
+        Tool {
+            confirm: true,
+            ..self
         }
     }
 
