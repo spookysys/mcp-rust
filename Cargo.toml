@@ -1,14 +1,26 @@
 [workspace]
 resolver = "3"
-members = ["mcpcat", "mcps/*", "examples/*", "net", "xtask"]
+# The backends are named one by one, because a `mcps/*` glob would try to read `mcps/examples` itself
+# as a crate, and excluding that directory would take the examples inside it along. A test in xtask
+# checks that every crate under `mcps/` is listed here, so a new backend cannot be left out quietly.
+members = [
+    "mcpcat",
+    "mcps/libs",
+    "mcps/caldav",
+    "mcps/imap",
+    "mcps/examples/*",
+    "net",
+    "xtask",
+]
 # xtask is dev tooling, not a deliverable - keep it out of a plain `cargo build`.
-default-members = ["mcpcat", "mcps/*", "examples/*"]
+default-members = ["mcpcat", "mcps/libs", "mcps/caldav", "mcps/imap", "mcps/examples/*"]
 
 [workspace.package]
 version = "0.1.1"
 edition = "2024"
 rust-version = "1.97"
 license = "MIT"
+repository = "https://github.com/spookysys/mcp-rust"
 
 [workspace.dependencies]
 serde_json = "1"
