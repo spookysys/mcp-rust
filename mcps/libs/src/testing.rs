@@ -6,7 +6,7 @@
 //! spot is that this is a client of ours: it cannot see what a third-party client makes of the bytes,
 //! which is what `cargo xtask verify` is for.
 //!
-//! ```ignore
+//! ```text
 //! let daemon = Daemon::start(env!("CARGO_BIN_EXE_demod"), "demo");
 //! let mut conn = daemon.connect();          // or door("admin") for a named door
 //! conn.open();
