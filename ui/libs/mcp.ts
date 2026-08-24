@@ -26,6 +26,11 @@ export interface Schema {
     description?: string;
     format?: string;
     enum?: string[];
+    /** JSON Schema's way to pair a value with a person-facing name: `{const, title}` per choice. */
+    oneOf?: { const: string; title?: string }[];
+    /** Where this field goes in a form, lowest first. A schema arrives in name order, which is
+     * rarely the order a person reads in. Clients that do not know the key ignore it. */
+    order?: number;
     items?: Schema;
     default?: unknown;
 }
@@ -67,6 +72,8 @@ export class Mcp {
     private modern = true;
     /** The handshake's result as it came: server info, capabilities, instructions. */
     handshake: any = {};
+    /** Why the connection closed, once it has. A request after that fails at once. */
+    private closed?: string;
 
     constructor(private wire: Wire) {
         wire.onMessage((msg) => this.receive(msg));
@@ -180,6 +187,13 @@ export class Mcp {
     }
 
     private request(method: string, params: Record<string, unknown>): Promise<any> {
+        // A daemon that restarts takes its sockets with it, and the page keeps its dead wire. Without
+        // this, every later call waits out the timeout instead of saying what happened.
+        if (this.closed) {
+            return Promise.reject(
+                new Error(`the connection to the daemon ${this.closed}. Reload the page.`),
+            );
+        }
         const id = this.nextId++;
         // The newer protocol has no handshake, so every request declares what it speaks. The older one
         // declared it once, in `initialize`.
