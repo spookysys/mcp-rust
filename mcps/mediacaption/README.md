@@ -246,6 +246,7 @@ work is recorded on the row and comes back from `inspect`, per item:
 | `request` | the exact request body, with each inline media part replaced by `{"part": "image.jpg"}`, so a record is kilobytes and not megabytes |
 | `response` | the provider's exact answer as received, with its usage and token counts when it reports them. Fields the provider sent as `null` are left out, because nothing on this wire may be null |
 | `asked`, `answered` | when the request went out and when the answer came back; for a batched item also `batch`, `submitted`, and `collected` |
+| `hits`, `asks`, `failures` | the item's counters: how often a call found the caption here instead of asking, how often the item went to a model, how often it ended in `failed`. Section 8 says when each counts |
 
 A failed item records the same for the attempt that failed. An item that was never sent has only what
 exists. `inspect` reads the table and touches nothing else. An unknown hash answers `missing`.
@@ -703,6 +704,10 @@ CREATE TABLE item (
   provider TEXT, dialect TEXT, model_version TEXT,
   request  TEXT, response TEXT,                      -- JSON, media replaced by {"part": name}
   asked    TEXT, answered TEXT,
+  -- what happened to this item, kept through a re-prepare, gone with the row
+  hits     INTEGER NOT NULL DEFAULT 0,   -- a call found the caption here instead of asking
+  asks     INTEGER NOT NULL DEFAULT 0,   -- sent to a model, in line or in a batch
+  failures INTEGER NOT NULL DEFAULT 0,   -- ended in `failed`, at any step
   created  TEXT NOT NULL, updated TEXT NOT NULL,
   PRIMARY KEY (kind, sha256));
 
@@ -713,6 +718,21 @@ CREATE TABLE batch (
   problem   TEXT,                    -- the last failed poll: class and message, cleared by a poll that works
   extra     TEXT);                   -- dialect notes, such as OpenAI's file ids
 ```
+
+Three counters ride on each row and say what happened to the item. `hits` counts the calls that
+found the caption in the table instead of asking for it: a `caption` or `batch` call on a done row,
+a `lookup` of one, and a `caption` call whose in-line poll collected it. A fresh answer is not a hit,
+and neither is anything a person reads: `inspect` and `list_work` leave the counters alone. `asks`
+counts the times the item went to a model, once per interactive ask and once per batch submission.
+`failures` counts the times the row went to `failed`, at whichever step. A re-prepare keeps the
+counters, `forget` and a `discard` with `drop_caption` take them with the row, and a hit moves only
+`hits`, so `updated` still says when the caption last changed. The status card sums the three over
+every row as `totals`.
+
+The file carries a `user_version`, and `UPGRADES` in `db.rs` holds one step per version, so a table
+made by an earlier daemon reaches the current shape in one transaction the first time the daemon
+opens it. A fresh file gets `SCHEMA` at once and runs no step. A file from a later daemon is refused,
+naming both versions, because this build cannot know what its rows need.
 
 Times in the table are UTC in `Stamp::iso()` form, which sorts as text; every time on the wire is
 the local wall clock with its offset through `tz::format`, as everywhere in this repo.
@@ -746,7 +766,8 @@ remaining tool, all from the schemas. So the page is decided by the status card 
 - The status card lists `providers` (each with `provider`, `dialect`, `url`, `models`, and `key:
   true|false` or `keyring: <reason>`), `kinds` (each with `kind`, its settings, its prompt, and
   `changed`, the names of the fields that differ from the default), and `slots` (each with `slot`,
-  `provider`, `model`), plus `items` with counts per state, `open_batches`, `journal` (the level
+  `provider`, `model`), plus `items` with counts per state, `totals` (`hits`, `asks`, `failures`, summed
+  over every row), `open_batches`, `journal` (the level
   in force), `problem` when the
   settings have a fault, and `ffmpeg` (checked at each read; a `which` is cheap). All of it comes from
   the settings and one SQLite count; nothing on the card touches the network.

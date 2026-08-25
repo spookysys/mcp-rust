@@ -35,6 +35,10 @@ CREATE TABLE IF NOT EXISTS item (
   provider TEXT, dialect TEXT, model_version TEXT,
   request  TEXT, response TEXT,                      -- JSON, media replaced by {\"part\": name}
   asked    TEXT, answered TEXT,
+  -- what happened to this item, kept through a re-prepare, gone with the row
+  hits     INTEGER NOT NULL DEFAULT 0,   -- a call found the caption here instead of asking
+  asks     INTEGER NOT NULL DEFAULT 0,   -- sent to a model, in line or in a batch
+  failures INTEGER NOT NULL DEFAULT 0,   -- ended in `failed`, at any step
   created  TEXT NOT NULL, updated TEXT NOT NULL,
   PRIMARY KEY (kind, sha256));
 
@@ -46,6 +50,48 @@ CREATE TABLE IF NOT EXISTS batch (
   extra     TEXT);                   -- dialect notes, such as OpenAI's file ids
 ";
 
+/// What a file made by an earlier daemon runs to reach the shape `SCHEMA` describes: one entry per
+/// version step, in order. The file's `user_version` says how many it has run already. A fresh file
+/// runs none, because `SCHEMA` makes the current shape at once.
+const UPGRADES: &[&str] = &[
+    // 0 -> 1: the counters
+    "ALTER TABLE item ADD COLUMN hits INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE item ADD COLUMN asks INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE item ADD COLUMN failures INTEGER NOT NULL DEFAULT 0;",
+];
+
+/// Make the tables, or bring ones made by an earlier daemon up to date, in one transaction. A
+/// file from a later daemon is refused: this build cannot know what its rows need.
+fn upgrade(conn: &mut Connection) -> Result<(), String> {
+    let said = |e: rusqlite::Error| e.to_string();
+    let tx = conn.transaction().map_err(said)?;
+    let version = tx
+        .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+        .map_err(said)? as usize;
+    let tables: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'",
+            (),
+            |row| row.get(0),
+        )
+        .map_err(said)?;
+    if tables == 0 {
+        tx.execute_batch(SCHEMA).map_err(said)?;
+    } else if version > UPGRADES.len() {
+        return Err(format!(
+            "the table is version {version}, and this daemon knows only {}",
+            UPGRADES.len()
+        ));
+    } else {
+        for step in &UPGRADES[version..] {
+            tx.execute_batch(step).map_err(said)?;
+        }
+    }
+    tx.pragma_update(None, "user_version", UPGRADES.len() as i64)
+        .map_err(said)?;
+    tx.commit().map_err(said)
+}
+
 /// Run one piece of work against the open connection, opening it on first use.
 pub fn with<T>(work: impl FnOnce(&mut Connection) -> rusqlite::Result<T>) -> Result<T, String> {
     let mut guard = mcp::lock(&DB, "the caption table");
@@ -53,12 +99,15 @@ pub fn with<T>(work: impl FnOnce(&mut Connection) -> rusqlite::Result<T>) -> Res
         let dir = xdg::data("mediacaption")?;
         std::fs::create_dir_all(&dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
         let path = dir.join("captions.sqlite");
-        let open = || -> rusqlite::Result<Connection> {
-            let conn = Connection::open(&path)?;
-            conn.pragma_update(None, "journal_mode", "WAL")?;
-            conn.pragma_update(None, "synchronous", "NORMAL")?;
-            conn.busy_timeout(std::time::Duration::from_millis(5000))?;
-            conn.execute_batch(SCHEMA)?;
+        let open = || -> Result<Connection, String> {
+            let mut conn = Connection::open(&path).map_err(|e| e.to_string())?;
+            let tune = || -> rusqlite::Result<()> {
+                conn.pragma_update(None, "journal_mode", "WAL")?;
+                conn.pragma_update(None, "synchronous", "NORMAL")?;
+                conn.busy_timeout(std::time::Duration::from_millis(5000))
+            };
+            tune().map_err(|e| e.to_string())?;
+            upgrade(&mut conn)?;
             Ok(conn)
         };
         *guard = Some(open().map_err(|e| format!("cannot open {}: {e}", path.display()))?);
@@ -107,6 +156,9 @@ pub struct Row {
     pub response: Option<String>,
     pub asked: Option<String>,
     pub answered: Option<String>,
+    pub hits: i64,
+    pub asks: i64,
+    pub failures: i64,
     pub created: String,
     pub updated: String,
 }
@@ -135,6 +187,9 @@ fn read_row(row: &rusqlite::Row) -> rusqlite::Result<Row> {
         response: row.get("response")?,
         asked: row.get("asked")?,
         answered: row.get("answered")?,
+        hits: row.get("hits")?,
+        asks: row.get("asks")?,
+        failures: row.get("failures")?,
         created: row.get("created")?,
         updated: row.get("updated")?,
     })
@@ -168,6 +223,36 @@ pub fn counts() -> Result<mcp::Value, String> {
             out[state] = mcp::json!(count);
         }
         Ok(out)
+    })
+}
+
+/// The three counters summed over every row, for the status card.
+pub fn totals() -> Result<mcp::Value, String> {
+    with(|conn| {
+        conn.query_row(
+            "SELECT COALESCE(SUM(hits), 0), COALESCE(SUM(asks), 0), COALESCE(SUM(failures), 0)
+             FROM item",
+            (),
+            |row| {
+                Ok(mcp::json!({
+                    "hits": row.get::<_, i64>(0)?,
+                    "asks": row.get::<_, i64>(1)?,
+                    "failures": row.get::<_, i64>(2)?,
+                }))
+            },
+        )
+    })
+}
+
+/// A call found this caption in the table instead of asking for it: count it. `updated` stays as
+/// it is, so the listings that sort by it still say when the caption last changed.
+pub fn hit(kind: &str, sha256: &str) -> Result<(), String> {
+    with(|conn| {
+        conn.execute(
+            "UPDATE item SET hits = hits + 1 WHERE kind = ?1 AND sha256 = ?2",
+            (kind, sha256),
+        )?;
+        Ok(())
     })
 }
 
@@ -235,11 +320,12 @@ pub fn record_failure(
 ) -> Result<(), String> {
     with(|conn| {
         conn.execute(
-            "INSERT INTO item (kind, sha256, name, state, step, class, error, created, updated)
-             VALUES (?1, ?2, ?3, 'failed', ?4, ?5, ?6, ?7, ?7)
+            "INSERT INTO item (kind, sha256, name, state, step, class, error, failures,
+                               created, updated)
+             VALUES (?1, ?2, ?3, 'failed', ?4, ?5, ?6, 1, ?7, ?7)
              ON CONFLICT (kind, sha256) DO UPDATE SET
                state = 'failed', step = excluded.step, class = excluded.class,
-               error = excluded.error, updated = excluded.updated",
+               error = excluded.error, failures = failures + 1, updated = excluded.updated",
             (kind, sha256, name, step, class, error, now()),
         )?;
         Ok(())
@@ -428,7 +514,7 @@ pub fn asked(
         conn.execute(
             "UPDATE item SET provider = ?3, dialect = ?4, model = ?5, prompt = ?6, request = ?7,
                              asked = ?8, answered = NULL, response = NULL, model_version = NULL,
-                             updated = ?8
+                             asks = asks + 1, updated = ?8
              WHERE kind = ?1 AND sha256 = ?2",
             (kind, sha256, provider, dialect, model, prompt, request, now()),
         )?;
@@ -462,7 +548,7 @@ pub fn ask_failed(kind: &str, sha256: &str, class: &str, error: &str) -> Result<
     with(|conn| {
         conn.execute(
             "UPDATE item SET state = 'failed', step = 'ask', class = ?3, error = ?4,
-                             answered = ?5, updated = ?5
+                             answered = ?5, failures = failures + 1, updated = ?5
              WHERE kind = ?1 AND sha256 = ?2",
             (kind, sha256, class, error, now()),
         )?;
@@ -494,7 +580,8 @@ pub fn submitted(
                                  provider = ?4, dialect = ?5, model = ?6,
                                  prompt = ?7, request = ?8, asked = ?9,
                                  answered = NULL, response = NULL, model_version = NULL,
-                                 step = NULL, class = NULL, error = NULL, updated = ?9
+                                 step = NULL, class = NULL, error = NULL,
+                                 asks = asks + 1, updated = ?9
                  WHERE kind = ?1 AND sha256 = ?2",
                 (kind, sha256, id, provider, dialect, &full, prompt, request, &moment),
             )?;
@@ -517,7 +604,7 @@ pub fn close_batch_failing_items(
         let tx = conn.transaction()?;
         tx.execute(
             "UPDATE item SET state = 'failed', step = ?2, class = ?3, error = ?4,
-                             answered = ?5, updated = ?5
+                             answered = ?5, failures = failures + 1, updated = ?5
              WHERE batch = ?1 AND state = 'batched'",
             (id, step, class, error, &moment),
         )?;
@@ -559,7 +646,7 @@ pub fn collect(
         for (kind, sha256, class, error) in failed {
             tx.execute(
                 "UPDATE item SET state = 'failed', step = 'collect', class = ?3, error = ?4,
-                                 answered = ?5, updated = ?5
+                                 answered = ?5, failures = failures + 1, updated = ?5
                  WHERE kind = ?1 AND sha256 = ?2 AND batch = ?6 AND state = 'batched'",
                 (kind, sha256, class, error, &moment, id),
             )?;
@@ -567,7 +654,7 @@ pub fn collect(
         tx.execute(
             "UPDATE item SET state = 'failed', step = 'collect', class = 'transient',
                              error = 'the provider did not answer this item',
-                             answered = ?2, updated = ?2
+                             answered = ?2, failures = failures + 1, updated = ?2
              WHERE batch = ?1 AND state = 'batched'",
             (id, &moment),
         )?;

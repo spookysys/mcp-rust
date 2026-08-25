@@ -57,6 +57,16 @@ fn daemon() -> Alone {
 /// Spawn a daemon with extra environment variables, and with the settings and data of the
 /// previous daemon kept when `keep` is set, for the tests about restarts.
 fn daemon_with(vars: &[(&str, &str)], keep: bool) -> Alone {
+    spawn(vars, keep, || {})
+}
+
+/// Spawn a daemon over a table that `write` makes first, for the tests about a file an earlier
+/// daemon left. `write` runs with the directories wiped and the lock held.
+fn daemon_over(write: impl FnOnce()) -> Alone {
+    spawn(&[], false, write)
+}
+
+fn spawn(vars: &[(&str, &str)], keep: bool, before: impl FnOnce()) -> Alone {
     static PREPARED: Once = Once::new();
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
@@ -74,6 +84,7 @@ fn daemon_with(vars: &[(&str, &str)], keep: bool) -> Alone {
         let _ = std::fs::remove_dir_all(config_dir());
         let _ = std::fs::remove_dir_all(data_dir());
     }
+    before();
     // SAFETY: as above - the lock is held, and the variables are read once, at the spawn.
     for (name, value) in vars {
         unsafe { std::env::set_var(name, value) };
@@ -395,6 +406,17 @@ fn table() -> rusqlite::Connection {
     sql
 }
 
+/// The counters of one image row: hits, asks, failures.
+fn counters(sha256: &str) -> (i64, i64, i64) {
+    table()
+        .query_row(
+            "SELECT hits, asks, failures FROM item WHERE kind = 'image' AND sha256 = ?1",
+            (sha256,),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("the row")
+}
+
 fn hours_ago(hours: i64) -> String {
     net::Stamp::from_unix(net::Stamp::now().unix() - hours * 3600).iso()
 }
@@ -505,6 +527,7 @@ fn caption_asks_the_openai_dialect_once_and_remembers() {
     assert_eq!(item["path"], json!(red.to_str().expect("UTF-8")), "{first}");
     assert_eq!(item["needs_original"], false, "{first}");
     assert!(!data_dir().join("parts").join(format!("{sha}-image")).exists());
+    assert_eq!(counters(&sha), (0, 1, 0), "asked once, never served from the table");
 
     // The request carried the picture as a data URL, the prompt last, and the token cap.
     let asks = fake.requests("/chat/completions");
@@ -530,6 +553,12 @@ fn caption_asks_the_openai_dialect_once_and_remembers() {
         "A red square.",
         "{looked}"
     );
+    // Both were hits. `inspect` reports the counters and is not one itself.
+    assert_eq!(counters(&sha), (2, 1, 0), "the second caption and the lookup were hits");
+    let inspected = agent.tool("inspect", json!({ "items": [{ "kind": "image", "sha256": sha }] }));
+    let record = &inspected["result"]["structuredContent"]["items"][0];
+    assert_eq!((&record["hits"], &record["asks"], &record["failures"]), (&json!(2), &json!(1), &json!(0)), "{record}");
+    assert_eq!(counters(&sha), (2, 1, 0), "inspect is not a hit");
 
     // A wrong hash with a path is refused naming both; an unknown hash alone is missing.
     let wrong = "0".repeat(64);
@@ -555,17 +584,25 @@ fn caption_asks_the_openai_dialect_once_and_remembers() {
     assert_eq!(item["state"], "failed", "{cut}");
     assert_eq!(item["class"], "rejected", "{cut}");
     assert!(item["error"].as_str().expect("an error").contains("cut"), "{cut}");
+    assert_eq!(counters(&sha_of(&green)), (0, 1, 1), "one ask, one failure");
 
-    // `forget` makes the next call do the work again.
-    fake.on("POST", "/chat/completions", 200, &openai_answer("A red square.", "stop"));
+    // The card sums the counters over every row: red, the GIF, and green.
     let mut admin = daemon.door("admin");
     admin.open();
+    let card = admin.resource("mcp://status");
+    assert_eq!(card["totals"], json!({ "hits": 2, "asks": 3, "failures": 1 }), "{card}");
+
+    // `forget` makes the next call do the work again, and takes the counters with the row.
+    fake.on("POST", "/chat/completions", 200, &openai_answer("A red square.", "stop"));
     let forgot = admin.tool("forget", json!({ "kind": "image", "sha256": sha }));
     assert_eq!(forgot["result"]["isError"], false, "{forgot}");
     let paid = fake.count("/chat/completions");
     let redone = agent.tool("caption", json!({ "kind": "image", "path": red.to_str().expect("UTF-8") }));
     assert_eq!(redone["result"]["structuredContent"]["state"], "done", "{redone}");
     assert_eq!(fake.count("/chat/completions"), paid + 1, "forgotten means paid again");
+    assert_eq!(counters(&sha), (0, 1, 0), "a forgotten row starts its counters over");
+    let card = admin.resource("mcp://status");
+    assert_eq!(card["totals"], json!({ "hits": 0, "asks": 3, "failures": 1 }), "{card}");
 }
 
 /// Test 7, the long half: submit to the gemini batch API, poll by listing, collect, close what
@@ -1354,4 +1391,81 @@ fn the_journal_gates_its_levels_and_keeps_secrets_out() {
     let mut admin = daemon.door("admin");
     admin.open();
     assert_eq!(admin.resource("mcp://status")["journal"], "trace");
+}
+
+/// The table as the daemon made it before the counters, verbatim, so the upgrade test starts from
+/// what a person's file holds.
+const OLD_SCHEMA: &str = "
+CREATE TABLE item (
+  kind     TEXT NOT NULL,
+  sha256   TEXT NOT NULL,
+  name     TEXT NOT NULL,
+  state    TEXT NOT NULL,
+  reserved TEXT,
+  batch    TEXT,
+  expires  TEXT,
+  model    TEXT,
+  caption  TEXT,
+  step     TEXT, class TEXT, error TEXT,
+  prompt   TEXT, settings TEXT, parts TEXT,
+  provider TEXT, dialect TEXT, model_version TEXT,
+  request  TEXT, response TEXT,
+  asked    TEXT, answered TEXT,
+  created  TEXT NOT NULL, updated TEXT NOT NULL,
+  PRIMARY KEY (kind, sha256));
+CREATE TABLE batch (
+  id        TEXT PRIMARY KEY,
+  provider  TEXT NOT NULL, model TEXT NOT NULL, dialect TEXT NOT NULL,
+  submitted TEXT NOT NULL, polled TEXT NOT NULL, closed TEXT,
+  problem   TEXT,
+  extra     TEXT);
+";
+
+/// Test 15: a table made before the counters is upgraded in place, its rows kept and served; a
+/// table from a later daemon is refused, and the card says so.
+#[test]
+fn an_older_table_is_upgraded_and_a_newer_one_refused() {
+    let sha = "d".repeat(64);
+    let daemon = daemon_over(|| {
+        std::fs::create_dir_all(data_dir()).expect("the data dir");
+        let old = rusqlite::Connection::open(data_dir().join("captions.sqlite")).expect("a table");
+        old.execute_batch(OLD_SCHEMA).expect("the old shape");
+        old.execute(
+            "INSERT INTO item (kind, sha256, name, state, model, caption, created, updated)
+             VALUES ('image', ?1, 'old.jpg', 'done', 'Gemini/g', 'An old caption.',
+                     '2026-08-01T00:00:00Z', '2026-08-01T00:00:00Z')",
+            (&sha,),
+        )
+        .expect("a row");
+    });
+    let mut agent = daemon.connect();
+    agent.open();
+    let looked = agent.tool("lookup", json!({ "items": [{ "kind": "image", "sha256": sha }] }));
+    assert_eq!(
+        looked["result"]["structuredContent"]["items"][0]["caption"],
+        "An old caption.",
+        "{looked}"
+    );
+    assert_eq!(counters(&sha), (1, 0, 0), "the old row counts from now on");
+    let version: i64 = table()
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .expect("the version");
+    assert_eq!(version, 1);
+    let mut admin = daemon.door("admin");
+    admin.open();
+    let card = admin.resource("mcp://status");
+    assert_eq!(card["totals"], json!({ "hits": 1, "asks": 0, "failures": 0 }), "{card}");
+    drop(daemon);
+
+    let daemon = daemon_over(|| {
+        std::fs::create_dir_all(data_dir()).expect("the data dir");
+        let newer = rusqlite::Connection::open(data_dir().join("captions.sqlite")).expect("a table");
+        newer.execute_batch(OLD_SCHEMA).expect("some shape");
+        newer.pragma_update(None, "user_version", 9).expect("a version from the future");
+    });
+    let mut admin = daemon.door("admin");
+    admin.open();
+    let card = admin.resource("mcp://status");
+    let problem = card["problem"].as_str().expect("a problem on the card");
+    assert!(problem.contains("version 9") && problem.contains("knows only 1"), "{card}");
 }

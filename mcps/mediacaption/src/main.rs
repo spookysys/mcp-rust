@@ -434,14 +434,18 @@ impl Mcp for Mediacaption {
         DOORS
     }
 
-    /// The settings, the item counts, and whether ffmpeg is here. Nothing on this card touches
-    /// the network, so the page loads whether the providers are up or not.
+    /// The settings, the item counts and totals, and whether ffmpeg is here. Nothing on this card
+    /// touches the network, so the page loads whether the providers are up or not.
     fn status() -> Value {
         work::piggyback();
         let mut out = settings::describe();
         let mut trouble = Vec::new();
         match db::counts() {
             Ok(counts) => out["items"] = counts,
+            Err(e) => trouble.push(e),
+        }
+        match db::totals() {
+            Ok(totals) => out["totals"] = totals,
             Err(e) => trouble.push(e),
         }
         match db::open_batches() {

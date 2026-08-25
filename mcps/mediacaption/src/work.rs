@@ -408,6 +408,15 @@ pub fn reply(row: Option<&mut db::Row>, kind: &str, sha256: &str, path: Option<&
     out
 }
 
+/// A caption a call found in the table instead of asking for it: count the hit, then the reply.
+/// Every hit passes here, so this is where a hit is defined: a caller named the item, and the
+/// caption was already there. A fresh answer and the page's list go through `reply` alone.
+fn served(row: &mut db::Row, path: Option<&str>) -> Result<Value, String> {
+    let (kind, sha256) = (row.kind.clone(), row.sha256.clone());
+    db::hit(&kind, &sha256)?;
+    Ok(reply(Some(row), &kind, &sha256, path))
+}
+
 /// An item that failed before it had a row: a bad entry in a list, or an unreadable file. The
 /// reply echoes what the request said, `path` alone when there is no hash to name.
 fn refused(named: &Named, step: &str, error: String) -> Value {
@@ -643,7 +652,6 @@ fn ask_now(kind: &'static prepare::Kind, sha256: &str, path: Option<&str>) -> Re
         );
         db::ask_failed(kind.name, sha256, failure.class, &failure.message)?;
     }
-    mcp::changed(mcp::STATUS);
     let mut row = db::item(kind.name, sha256)?;
     Ok(reply(row.as_mut(), kind.name, sha256, path))
 }
@@ -860,6 +868,7 @@ pub fn lookup(ctx: &Ctx) -> Result<Out, String> {
     let items = items_of(ctx, false)?;
     let mut replies = Vec::new();
     let mut batches: Vec<db::BatchRow> = Vec::new();
+    let mut hits = 0;
     for (named, well) in items {
         if let Err(e) = well {
             replies.push(refused(&named, "hash", e));
@@ -886,9 +895,19 @@ pub fn lookup(ctx: &Ctx) -> Result<Out, String> {
                 }
             }
         }
-        replies.push(reply(row.as_mut(), named.kind.name, sha256, None));
+        replies.push(match row.as_mut().filter(|r| r.state == "done") {
+            Some(row) => {
+                hits += 1;
+                served(row, None)?
+            }
+            None => reply(row.as_mut(), named.kind.name, sha256, None),
+        });
     }
     poll_providers(due_providers(&batches, &ago(POLL_SECONDS)));
+    // A hit moves the card's totals, and nothing else here writes the table.
+    if hits > 0 {
+        mcp::changed(mcp::STATUS);
+    }
     Ok(counted(replies).into())
 }
 
@@ -937,6 +956,9 @@ pub fn inspect(ctx: &Ctx) -> Result<Out, String> {
             if let Some(value) = value {
                 out[key] = json!(value);
             }
+        }
+        for (key, value) in [("hits", row.hits), ("asks", row.asks), ("failures", row.failures)] {
+            out[key] = json!(value);
         }
         for (key, value) in [("asked", &row.asked), ("answered", &row.answered)] {
             if let Some(time) = value {
@@ -994,8 +1016,15 @@ pub fn discard(ctx: &Ctx) -> Result<Out, String> {
 }
 
 /// One item, now: from the table if it is there, else prepared and asked of the `now` model,
-/// blocking until the caption is here.
+/// blocking until the caption is here. The card is pushed once at the end, whatever happened: a
+/// hit moves its totals, and everything else moves its counts.
 pub fn caption(ctx: &Ctx) -> Result<Out, String> {
+    let out = caption_now(ctx);
+    mcp::changed(mcp::STATUS);
+    out
+}
+
+fn caption_now(ctx: &Ctx) -> Result<Out, String> {
     piggyback();
     let named = named(ctx.args, true)?;
     let kind = named.kind;
@@ -1006,7 +1035,7 @@ pub fn caption(ctx: &Ctx) -> Result<Out, String> {
         if let Some(mut row) = db::item(kind.name, sha256)? {
             if row.state == "done" {
                 journal::info!("caption kind={} sha256={sha256} hit", kind.name);
-                return Ok(reply(Some(&mut row), kind.name, sha256, named.path.as_deref()).into());
+                return Ok(served(&mut row, named.path.as_deref())?.into());
             }
         }
     }
@@ -1040,7 +1069,8 @@ pub fn caption(ctx: &Ctx) -> Result<Out, String> {
         match row.as_ref().map(|r| r.state.as_str()) {
             Some("done") => {
                 journal::info!("caption kind={} sha256={sha256} hit", kind.name);
-                return Ok(reply(row.as_mut(), kind.name, &sha256, path).into());
+                let row = row.as_mut().expect("matched a row");
+                return Ok(served(row, path)?.into());
             }
             Some("batched") => {
                 let batch = row.as_ref().and_then(|r| r.batch.clone());
@@ -1060,10 +1090,8 @@ pub fn caption(ctx: &Ctx) -> Result<Out, String> {
                                 poll_one(&brow.provider);
                                 drop(polling);
                                 let mut fresh = db::item(kind.name, &sha256)?;
-                                if fresh.as_ref().is_some_and(|r| r.state == "done") {
-                                    return Ok(
-                                        reply(fresh.as_mut(), kind.name, &sha256, path).into()
-                                    );
+                                if let Some(done) = fresh.as_mut().filter(|r| r.state == "done") {
+                                    return Ok(served(done, path)?.into());
                                 }
                                 row = fresh;
                             }
@@ -1115,7 +1143,6 @@ pub fn caption(ctx: &Ctx) -> Result<Out, String> {
                     };
                     if prepare_parts(kind, &sha256, path, watched)?.is_some() {
                         let mut fresh = db::item(kind.name, &sha256)?;
-                        mcp::changed(mcp::STATUS);
                         return Ok(reply(fresh.as_mut(), kind.name, &sha256, Some(path)).into());
                     }
                 }
@@ -1206,7 +1233,8 @@ pub fn batch(ctx: &Ctx) -> Result<Out, String> {
         match row.as_ref().map(|r| r.state.as_str()) {
             Some("done") => {
                 step(&format!("{shown}: hit"));
-                replies[i] = Some(reply(row.as_mut(), kind.name, &sha256, named.path.as_deref()));
+                let row = row.as_mut().expect("matched a row");
+                replies[i] = Some(served(row, named.path.as_deref())?);
             }
             Some("batched") => {
                 step(&format!("{shown}: already batched"));
