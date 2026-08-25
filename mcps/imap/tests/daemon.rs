@@ -453,6 +453,36 @@ fn a_date_that_is_not_a_date_names_the_field_it_came_from() {
     );
 }
 
+/// A draft can answer a message or pass one on, and its schema says how. The two are exclusive, and
+/// a call that asks for both is refused naming both fields, before any account is looked up.
+#[test]
+fn a_draft_answers_a_message_or_passes_it_on_and_never_both() {
+    let daemon = daemon();
+    let mut agent = daemon.connect();
+    agent.open();
+
+    let tools = agent.list_all("tools/list", "tools");
+    let schema = &tools
+        .iter()
+        .find(|tool| tool["name"] == "save_draft")
+        .expect("`save_draft` is not listed")["inputSchema"];
+    for field in ["reply_to", "forward", "all", "folder", "keep_in"] {
+        assert!(
+            schema["properties"].get(field).is_some(),
+            "`{field}` is not in the schema"
+        );
+    }
+
+    let said = agent.text("save_draft", json!({ "reply_to": 1, "forward": 2 }));
+    assert!(
+        said.contains("`reply_to`") && said.contains("`forward`"),
+        "{said}"
+    );
+    // A message number that is not a number is refused by name too.
+    let said = agent.text("save_draft", json!({ "reply_to": "the last one" }));
+    assert!(said.contains("`reply_to`"), "{said}");
+}
+
 /// Every tool that reaches a mail server says so in its hints, and the ones that only read say that
 /// too. A client uses this to decide what to confirm with a person first.
 #[test]
