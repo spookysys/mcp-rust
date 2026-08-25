@@ -388,10 +388,10 @@ so it never means an extra adjective or a joke.
 **Depth is balanced.** Put the reasoning in the module comment (`//!`) and the item comment (`///`).
 Keep inline comments short, and use one only where a line is not clear on its own.
 
-**Mechanics.** Short sentences. Active voice. One word for one meaning. Use only keyboard characters:
-a plain hyphen, not an em-dash; straight quotes, not typographic ones; `microseconds`, not `µs`. When
-you rewrite the comments in a file, change only the comments and leave the code byte-for-byte the same.
-(These rules are most of ASD-STE100, if you want the longer version.)
+**Mechanics.** Write the comments in ASD-STE100 (Simplified Technical English). Use only keyboard
+characters: a plain hyphen, not an em-dash; straight quotes, not typographic ones; `microseconds`, not
+`µs`. When you rewrite the comments in a file, change only the comments and leave the code
+byte-for-byte the same.
 
 **One line, three ways.** The first restates the code and says nothing new:
 
