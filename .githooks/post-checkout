@@ -19,8 +19,8 @@ home=main
 [ "$3" = 1 ] || exit 0
 
 # The one command a person means to move this checkout with, and the switch back below.
-[ -z "$MCP_SWITCH" ] || exit 0
-[ -z "$MCP_SWITCH_BACK" ] || exit 0
+[ -z "$MOVE_PRIMARY" ] || exit 0
+[ -z "$MOVE_PRIMARY_BACK" ] || exit 0
 
 # A linked worktree keeps its own git directory inside the common one, and may switch freely.
 [ "$(git rev-parse --absolute-git-dir)" = "$(cd "$(git rev-parse --git-common-dir)" && pwd)" ] || exit 0
@@ -35,13 +35,13 @@ branch=$(git symbolic-ref --quiet --short HEAD) || exit 0
     echo "" >&2
     echo "    git worktree add worktrees/$branch $branch && cd worktrees/$branch" >&2
     echo "" >&2
-    if MCP_SWITCH_BACK=1 git checkout --quiet "$home"; then
+    if MOVE_PRIMARY_BACK=1 git checkout --quiet "$home"; then
         echo "This checkout is back on \`$home\`, and \`$branch\` is untouched." >&2
     else
         echo "The switch back failed. This checkout is on \`$branch\` and every agent sees that." >&2
         echo "Run \`git checkout $home\` yourself." >&2
     fi
-    echo "To move this checkout on purpose: \`MCP_SWITCH=1 git checkout <branch>\`." >&2
+    echo "To move this checkout on purpose: \`MOVE_PRIMARY=1 git checkout <branch>\`." >&2
     echo "" >&2
 }
 exit 0

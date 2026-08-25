@@ -96,7 +96,7 @@ own, each agent sees the branch it chose, and a commit lands on the branch it me
 `.githooks/post-checkout` switches the primary checkout back, and names the command to use instead.
 Its header says why it reverses a switch and cannot refuse one. Git finds the hook through
 `core.hooksPath`, which is local configuration, so each fresh clone runs
-`git config core.hooksPath .githooks` once. `MCP_SWITCH=1 git checkout <branch>` moves this checkout
+`git config core.hooksPath .githooks` once. `MOVE_PRIMARY=1 git checkout <branch>` moves this checkout
 on purpose.
 
 The nested checkout has its own `.git` file, and a command inside it finds that one first, as cargo
