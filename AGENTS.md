@@ -83,38 +83,25 @@ Cockpit page connects to a socket directly, with no `mcpcat`, and by convention 
 
 ### Worktrees
 
-The checkout at the top of this tree stays on `main`. A branch is worked on underneath it instead:
+The checkout at the top of this tree stays on `main`. Work on a branch in a worktree under it:
 
 ```
 git worktree add worktrees/<branch> <branch> && cd worktrees/<branch>
 ```
 
-**Several agents share this repository at the same time, and all of them read the primary checkout.**
-A branch switch there changes the files under every agent that did not ask for it, and an agent that
-meets unexpected files cannot tell why. In a worktree of its own, each agent sees the branch it chose,
-and a commit lands on the branch it thinks it does.
+Several agents share this repository at the same time, and all of them read the primary checkout. A
+branch switch there changes the files under every agent that did not ask for it. In a worktree of its
+own, each agent sees the branch it chose, and a commit lands on the branch it means.
 
-Git is at home with a worktree inside the working tree. The nested checkout has its own `.git` file,
-and a command run inside it finds that one first, as cargo finds the nested `Cargo.toml` first. Each
-worktree builds into its own `target/`. A tool that walks the tree on its own, such as `grep -r`,
-reads each branch once more; `git grep` and `rg` skip them.
+`.githooks/post-checkout` switches the primary checkout back, and names the command to use instead.
+Its header says why it reverses a switch and cannot refuse one. Git finds the hook through
+`core.hooksPath`, which is local configuration, so each fresh clone runs
+`git config core.hooksPath .githooks` once. `MCP_SWITCH=1 git checkout <branch>` moves this checkout
+on purpose.
 
-`.githooks/post-checkout` holds the rule. It switches the primary checkout back to `main` and names
-the worktree command. **Git has no hook that can refuse a checkout**, so the hook reverses one
-instead: `post-checkout` runs after the working tree is written, and a `reference-transaction` hook
-that refuses the ref update leaves the new branch's files in place with `HEAD` still on the old one,
-which is worse than the switch. Uncommitted work travels across and back with the two switches. A
-linked worktree may switch freely, a branch that is already in a worktree is refused by git itself,
-and `MCP_SWITCH=1 git checkout <branch>` moves the primary checkout on purpose. Git finds the hook
-through `core.hooksPath`, which is local configuration and does not come with a clone, so a fresh
-clone runs `git config core.hooksPath .githooks` once.
-
-**Nothing routine deletes a worktree.** `git reset --hard` touches tracked files only, and
-`git clean -xfd` skips each worktree and says `Skipping repository worktrees/<branch>`, because a
-worktree carries a `.git` file. Only the second force, `git clean -xff`, removes them, and no hook
-can stop that one: git has none for `clean`. It costs the uncommitted work in the worktree, because
-the branch and its commits are in the repository, and `git worktree prune` then clears the stale
-entry.
+The nested checkout has its own `.git` file, and a command inside it finds that one first, as cargo
+finds the nested `Cargo.toml` first. Each worktree builds into its own `target/`, so the first build
+in a new one starts from nothing.
 
 ### Naming
 
