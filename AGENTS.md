@@ -371,7 +371,7 @@ to reword. Rewording a confused comment keeps the confusion.
 not call them "the everyday tools" because the `const` is named `EVERYDAY`. A label with no content is
 worse than none.
 
-**Keep the register flat.** State the fact and stop. Write for the next person who reads the file, not
+**Write plainly.** State the fact and stop. Write for the next person who reads the file, not
 to impress them. Some things to avoid:
 
 - a build-up to a reveal, or the point held to the end of the sentence;
@@ -381,9 +381,9 @@ to impress them. Some things to avoid:
 
 Prefer the plainest sentence that is still accurate.
 
-**A little warmth is welcome.** Address the reader as "you", say "we" for a decision the project made,
-and name the person who meets a problem later. Keep it measured. Warmth is a register, not decoration,
-so it never means an extra adjective or a joke.
+**Write with warmth.** Address the reader as "you", say "we" for a decision the project made,
+and name the person who meets a problem later. Warmth is a register, so it never means an extra
+adjective or a joke.
 
 **Depth is balanced.** Put the reasoning in the module comment (`//!`) and the item comment (`///`).
 Keep inline comments short, and use one only where a line is not clear on its own.
