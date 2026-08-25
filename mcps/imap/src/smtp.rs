@@ -188,11 +188,28 @@ fn encode_address(address: &str) -> String {
             if name.is_empty() {
                 inside.to_owned()
             } else {
-                format!("{} {inside}", encode_header(name))
+                format!("{} {inside}", encode_name(name))
             }
         }
         _ => address.to_owned(),
     }
+}
+
+/// A display name as a header carries it. Plain words stay as they are. A name that is not ASCII, or
+/// that could break the header, goes as encoded words, which are atoms and need no quoting. Any other
+/// ASCII name goes as a quoted string: `Paege, Manuela <m@example.org>` written bare reads as two
+/// addresses.
+fn encode_name(name: &str) -> String {
+    let plain =
+        |c: char| c.is_ascii_alphanumeric() || c == ' ' || "!#$%&'*+-/=?^_`{|}~".contains(c);
+    if name.chars().all(plain) {
+        return name.to_owned();
+    }
+    if !name.is_ascii() || name.contains(['\r', '\n']) {
+        return encode_header(name);
+    }
+    let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
 }
 
 /// One MIME parameter carrying a filename, in the form that keeps the whole name.
@@ -648,6 +665,40 @@ mod tests {
         assert_eq!(
             message.headers.get("references"),
             Some("<grandparent@example.net> <parent@example.net>")
+        );
+    }
+
+    /// A display name with a comma or a dot in it is a quoted string in the header, or a reader takes
+    /// it for two addresses. Plain words stay bare, and a name that is not ASCII goes as encoded
+    /// words, which need no quotes. What is written reads back as one address.
+    #[test]
+    fn a_display_name_is_quoted_when_it_needs_to_be() {
+        assert_eq!(
+            address_header("To", &["Ann Example <ann@example.org>".to_owned()]),
+            "To: Ann Example <ann@example.org>\r\n"
+        );
+        assert_eq!(
+            address_header("To", &["\"Paege, Manuela\" <m@example.org>".to_owned()]),
+            "To: \"Paege, Manuela\" <m@example.org>\r\n"
+        );
+        assert_eq!(
+            address_header("To", &["Dr. Who <who@example.org>".to_owned()]),
+            "To: \"Dr. Who\" <who@example.org>\r\n"
+        );
+        assert_eq!(
+            address_header("To", &["Grüße, Ann <ann@example.org>".to_owned()]),
+            "To: =?utf-8?B?R3LDvMOfZSwgQW5u?= <ann@example.org>\r\n"
+        );
+
+        let draft = Draft {
+            to: vec!["\"Paege, Manuela\" <m@example.org>".to_owned()],
+            ..plain_draft()
+        };
+        let (_, bytes) = compose(&draft).expect("a message");
+        let message = mime::parse(&bytes);
+        assert_eq!(
+            crate::mail::addresses(message.headers.get("to")),
+            vec!["\"Paege, Manuela\" <m@example.org>"]
         );
     }
 

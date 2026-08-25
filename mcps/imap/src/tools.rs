@@ -97,6 +97,16 @@ fn strings(ctx: &Ctx, key: &str) -> Vec<String> {
     }
 }
 
+/// Addresses from one argument: a string with commas between them, or an array. The string is split
+/// on the commas outside quotes and angle brackets, so a display name written as
+/// `"Paege, Manuela" <m@example.org>` stays one address.
+fn addresses(ctx: &Ctx, key: &str) -> Vec<String> {
+    match ctx.args.get(key) {
+        Some(Value::String(one)) => mail::addresses(Some(one)),
+        _ => strings(ctx, key),
+    }
+}
+
 /// A date argument. A full timestamp is taken as the day it falls on here, because IMAP SEARCH
 /// compares dates and nothing finer.
 pub fn date(ctx: &Ctx, key: &str) -> Result<Option<Date>, String> {
@@ -672,7 +682,7 @@ pub fn delete(ctx: &Ctx) -> Result<Out, String> {
 
 /// Build the common parts of an outgoing message from the arguments.
 fn draft_from(ctx: &Ctx, account: &Account) -> Draft {
-    let mut bcc = strings(ctx, "bcc");
+    let mut bcc = addresses(ctx, "bcc");
     // The account's own quiet copy list, merged with whatever this call asked for.
     for address in &account.bcc {
         if !bcc.iter().any(|have| have.eq_ignore_ascii_case(address)) {
@@ -685,8 +695,8 @@ fn draft_from(ctx: &Ctx, account: &Account) -> Draft {
         } else {
             format!("{} <{}>", account.name, account.address)
         },
-        to: strings(ctx, "to"),
-        cc: strings(ctx, "cc"),
+        to: addresses(ctx, "to"),
+        cc: addresses(ctx, "cc"),
         bcc,
         subject: ctx.opt_str("subject").unwrap_or_default().to_owned(),
         text: ctx.opt_str("text").map(str::to_owned),
@@ -793,7 +803,7 @@ fn answering(ctx: &Ctx, account: &Account, original: &mime::Message) -> Draft {
 
     // Reply-To is what the sender asked replies to go to, and it wins over From. A `to` given in
     // the call wins over both: it is the recipient the person approved.
-    let mut to = strings(ctx, "to");
+    let mut to = addresses(ctx, "to");
     if to.is_empty() {
         to.push(
             headers
