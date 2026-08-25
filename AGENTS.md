@@ -78,6 +78,14 @@ Cockpit page connects to a socket directly, with no `mcpcat`, and by convention 
   the split in the Rust tree. `bun run build.ts` with no names builds the pages under `ui/`, the
   same set `cargo xtask install` installs; an example is built when it is named. All Cockpit contact
   lives in `ui/libs/transport.ts` and nowhere else, which is what keeps replacing Cockpit cheap.
+- `worktrees/` - gitignored. A feature branch is checked out here, with
+  `git worktree add worktrees/<branch> <branch>`, so this checkout stays on `main` and a commit lands
+  on the branch you think it does. Git is at home with a worktree inside the working tree: the nested
+  checkout has its own `.git` file, and a command run inside it finds that one first, as cargo finds
+  the nested `Cargo.toml` first. Each worktree builds into its own `target/`. Two cautions:
+  `git clean -x` in this checkout deletes the worktrees, because to it they are ignored files; and a
+  tool that walks the tree on its own, such as `grep -r`, reads each branch once more. `git grep` and
+  `rg` skip them.
 
 ### Naming
 
