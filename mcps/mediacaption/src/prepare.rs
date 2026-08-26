@@ -404,8 +404,17 @@ impl Part {
     }
 }
 
+/// `ffprobe` ships inside the `ffmpeg` package rather than one of its own, so a missing-binary
+/// message names that instead of itself. Every other binary here names its own package.
+fn package_for(binary: &str) -> &str {
+    match binary {
+        "ffprobe" => "ffmpeg",
+        other => other,
+    }
+}
+
 /// Run one command, with stderr in the error. A binary that is not there is `Blocked` naming the
-/// package, because no retry can install ffmpeg.
+/// package, because no retry can install it.
 fn run(binary: &str, args: &[&str]) -> Result<Vec<u8>, Fault> {
     let out = std::process::Command::new(binary)
         .args(args)
@@ -413,7 +422,10 @@ fn run(binary: &str, args: &[&str]) -> Result<Vec<u8>, Fault> {
         .output()
         .map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
-                Fault::Blocked(format!("`{binary}` is not installed; install the ffmpeg package"))
+                Fault::Blocked(format!(
+                    "`{binary}` is not installed; install the {} package",
+                    package_for(binary)
+                ))
             } else {
                 Fault::Blocked(format!("cannot run {binary}: {e}"))
             }
@@ -595,8 +607,9 @@ fn build(
                 return Err(Fault::Rejected("no picture in this file".to_owned()));
             }
             let out = into.join("image.jpg");
+            let label = ocr_label(text, into)?;
             picture(text, &out, setting(values, "long_edge"), setting(values, "quality"))?;
-            Ok(vec![part_of_picture(&out, "image.jpg", None)])
+            Ok(vec![part_of_picture(&out, "image.jpg", label)])
         }
         "document" => {
             // A PDF goes unchanged: the model reads its text, and re-rendering pages would only
@@ -631,8 +644,9 @@ fn build(
                 ));
             }
             let out = into.join("page.jpg");
+            let label = ocr_label(text, into)?;
             picture(text, &out, setting(values, "long_edge"), setting(values, "quality"))?;
-            Ok(vec![part_of_picture(&out, "page.jpg", None)])
+            Ok(vec![part_of_picture(&out, "page.jpg", label)])
         }
         "speech" | "music" => {
             if !probed.audio {
@@ -684,6 +698,22 @@ fn build(
         }
         _ => unreachable!("the five kinds are fixed"),
     }
+}
+
+/// The original's text, read from an unscaled first frame before `picture` scales one down and
+/// small print blurs away. ffmpeg takes the same first frame `picture` will use, but without its
+/// `-vf scale`, into a scratch file next to the parts: an animated GIF, for one, is a format
+/// tesseract refuses outright, and only `-frames:v 1` narrows an animation to one picture at all.
+/// `None` when the page carries nothing tesseract can read; a missing `tesseract` blocks the item,
+/// the same as a missing ffmpeg.
+fn ocr_label(from: &str, into: &std::path::Path) -> Result<Option<String>, Fault> {
+    let frame = into.join("ocr.jpg");
+    let path = frame.to_str().expect("made from UTF-8");
+    ffmpeg(&["-i", from, "-frames:v", "1", path])?;
+    let out = run("tesseract", &[path, "stdout"]);
+    let _ = std::fs::remove_file(&frame);
+    let text = String::from_utf8_lossy(&out?).trim().to_owned();
+    Ok((!text.is_empty()).then(|| format!("Text found on the original, before scaling:\n{text}")))
 }
 
 /// Scale and encode one picture, first frame only, so an animation gives its first frame instead

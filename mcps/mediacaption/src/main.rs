@@ -459,16 +459,18 @@ impl Mcp for Mediacaption {
             };
             out["problem"] = json!(said);
         }
-        out["ffmpeg"] = json!(ffmpeg_found());
+        out["ffmpeg"] = json!(on_path("ffmpeg"));
+        out["tesseract"] = json!(on_path("tesseract"));
         out
     }
 }
 
-/// Whether `ffmpeg` is on `PATH`. A `which` per status read is cheap, and the card saying `false`
-/// is how a person learns why every prepare fails.
-fn ffmpeg_found() -> bool {
+/// Whether a binary is on `PATH`. A `which` per status read is cheap, and the card saying `false`
+/// is how a person learns why every prepare fails, or why an image's or a document's caption
+/// never gets the text found on its original, full-resolution file.
+fn on_path(name: &str) -> bool {
     std::env::var_os("PATH")
-        .map(|path| std::env::split_paths(&path).any(|dir| dir.join("ffmpeg").is_file()))
+        .map(|path| std::env::split_paths(&path).any(|dir| dir.join(name).is_file()))
         .unwrap_or(false)
 }
 

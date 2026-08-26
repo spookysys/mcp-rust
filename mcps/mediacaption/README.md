@@ -25,7 +25,7 @@ Cockpit page ---------------------------> mcp-mediacaption-admin.sock --+--> med
    $XDG_DATA_HOME/mcp-mediacaption/parts/<sha256>-<kind>/   (the prepared parts, 72 hours at most)
    keyring service=mcp-mediacaption account=<provider>     (the API key)
                                                                         |
-                                  ffmpeg / ffprobe (prepare)            +--> https://<provider>
+                            ffmpeg / ffprobe / tesseract (prepare)      +--> https://<provider>
 ```
 
 Files never cross the socket. A caller names a path on this machine, and the daemon reads it. The
@@ -461,11 +461,18 @@ and mtime are read before the hash and compared after preparation; a change is `
 
 ## 5. Preparation
 
-Everything goes through `ffmpeg` and `ffprobe`, spawned with `std::process::Command` the way
-`mcp::secret` spawns `secret-tool`: arguments as a list, never a shell, stderr in the error message.
-ffmpeg runs with `-nostdin -hide_banner -loglevel error -y`, because the daemon's stdin is
-`/dev/null` and ffmpeg without `-nostdin` can stall on it. A missing `ffmpeg` is a `blocked`
-failure at step `prepare` that names the package.
+Everything goes through `ffmpeg`, `ffprobe`, and `tesseract`, spawned with `std::process::Command`
+the way `mcp::secret` spawns `secret-tool`: arguments as a list, never a shell, stderr in the error
+message. ffmpeg runs with `-nostdin -hide_banner -loglevel error -y`, because the daemon's stdin is
+`/dev/null` and ffmpeg without `-nostdin` can stall on it. A missing binary is a `blocked` failure
+at step `prepare` that names the package.
+
+Before `image` and a picture-of-a-page `document` are scaled down, `tesseract <path> stdout` reads
+the original, full-resolution file for any text on it. Shrinking a picture to `long_edge` can blur
+small print past what the model can read from the copy it is actually given; the reading taken from
+the original travels with it as a label, `Text found on the original, before scaling: ...`, sent to
+the model right before the picture. A page with nothing tesseract can read carries no such label. A
+PDF `document` skips this: it goes to the model unchanged, already carrying its own real text.
 
 | kind | takes | parts | settings, with the shipped defaults |
 |---|---|---|---|
@@ -615,7 +622,7 @@ decides what to do next; the daemon keeps the parts for 72 hours so that a secon
 | class | meaning | examples |
 |---|---|---|
 | `transient` | try again soon | connection refused, TLS error, a failure while sending or waiting, HTTP 408, 429, 500-504, 529; a batch the provider expired; an item the provider did not answer |
-| `blocked` | a person must act | 401, 402, 403, 404 (no such model); keyring locked; no model chosen for the slot; ffmpeg missing |
+| `blocked` | a person must act | 401, 402, 403, 404 (no such model); keyring locked; no model chosen for the slot; ffmpeg or tesseract missing |
 | `rejected` | this item, with this model, will not work | 400, 413; the model refused or answered nothing; an answer cut short; ffmpeg cannot decode the file; a part over the size cap; a wrong hash |
 
 A failed row records the `step` (`hash`, `prepare`, `ask`, `submit`, `collect`), the class, and the
@@ -769,8 +776,9 @@ remaining tool, all from the schemas. So the page is decided by the status card 
   `provider`, `model`), plus `items` with counts per state, `totals` (`hits`, `asks`, `failures`, summed
   over every row), `open_batches`, `journal` (the level
   in force), `problem` when the
-  settings have a fault, and `ffmpeg` (checked at each read; a `which` is cheap). All of it comes from
-  the settings and one SQLite count; nothing on the card touches the network.
+  settings have a fault, and `ffmpeg` and `tesseract` (each checked at each read; a `which` is
+  cheap). All of it comes from the settings and one SQLite count; nothing on the card touches the
+  network.
 - A record's fields carry the names the update tool takes (`url`, `models`, `long_edge`, ...), so
   the form for a picked record starts from what the card reports, with no table in between. This is
   the Mail page's rule (`Account::describe` in `mcps/imap/src/accounts.rs`), and `key` follows its
@@ -924,7 +932,9 @@ that writes the real login keyring. The provider is `tests/fake.rs`: a `TcpListe
 before it answers, answering with `Content-Length`, recording every request, and able to hold an
 answer for a set time or to hang. Media comes from ffmpeg itself (`-f lavfi -i color=c=red:s=64x64
 -frames:v 1`, `-f lavfi -i sine=d=2`, `testsrc` with `sine` for a video), so the tests need ffmpeg,
-and fail naming the package when it is missing. Where a test needs time to have passed (`expires`,
+and fail naming the package when it is missing. `image` and `document` also run `tesseract`, so
+those need it installed too; a plain colour test picture carries no text, so it answers with
+nothing to read rather than a failure. Where a test needs time to have passed (`expires`,
 `polled`), it writes the table directly rather than sleeping; where one needs the ten-minute ask
 wait to end, it sets `MEDIACAPTION_ASK_TIMEOUT_MS` for the daemon it spawns. That override exists
 for the tests and for nothing else.
@@ -932,7 +942,7 @@ for the tests and for nothing else.
 1. `--doors` lists `mcp-mediacaption` and `mcp-mediacaption-admin`, and binds nothing.
 2. The bare door has exactly `list_kinds`, `lookup`, `inspect`, `caption`, `batch`, `discard`; no
    tool is on both doors.
-3. The status card answers with no provider and no network, and reports `ffmpeg`; with the fake
+3. The status card answers with no provider and no network, and reports `ffmpeg` and `tesseract`; with the fake
    hung, `lookup` and the status card still answer within a second, and so does `lookup` on an
    item a `caption` call is asking the fake about.
 4. Kinds: `list_kinds` shows the five with their defaults and the bitrate table; `update_kind`
