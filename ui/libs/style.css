@@ -102,7 +102,12 @@ details.tool > form { padding-bottom: .5rem; }
 /* A record panel: the dropdown with the actions beside it, and the form that applies below. */
 .pick { align-items: center; display: flex; flex-wrap: wrap; gap: .75rem; margin-bottom: 1.25rem; }
 .pick select { flex: 1; max-width: 28rem; }
-.actions { display: flex; flex-wrap: wrap; gap: .5rem; }
+.actions { align-items: flex-start; display: flex; flex-wrap: wrap; gap: .5rem; }
+/* A button's own field, such as which model to test: bare, on the button's line, not the block a
+   folded or open form draws with a label above it and a hint below. */
+.action form { align-items: center; display: flex; gap: .5rem; }
+.action .inline { display: contents; }
+.action .inline > input, .action .inline > select { max-width: 12rem; width: auto; }
 /* The panel's answer line sits under the dropdown row and above the form. */
 .pick + .answer { margin: -.5rem 0 1.25rem; }
 

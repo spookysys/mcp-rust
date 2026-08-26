@@ -27,6 +27,8 @@ export interface Records {
     update?: string;
     /** A tool for the picked record, as a button beside the picker. */
     actions?: string[];
+    /** An action's field whose valid values are the picked record's own list; see `Under.choices`. */
+    choices?: Record<string, string>;
 }
 
 /** Draw one panel. `tools` is the door's listing, and `status` what `mcp://status` reported. */
@@ -62,7 +64,7 @@ export function recordPanel(
     options();
 
     const answer = el("p", { class: "answer" });
-    const under: Under = { key: spec.key, select, record: picked, answer };
+    const under: Under = { key: spec.key, select, record: picked, answer, choices: spec.choices };
 
     const add = named(spec.add);
     const update = named(spec.update);

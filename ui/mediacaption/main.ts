@@ -20,6 +20,7 @@ const PROVIDERS: Records = {
     add: "add_provider",
     update: "update_provider",
     actions: ["test_provider", "remove_provider"],
+    choices: { model: "models" },
 };
 
 const KINDS: Records = {

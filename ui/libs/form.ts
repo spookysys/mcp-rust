@@ -20,6 +20,11 @@ export interface Under {
     record: () => Record<string, unknown>;
     /** The one line under the panel's buttons where a button's answer goes. */
     answer: HTMLElement;
+    /**
+     * A field whose valid values are the picked record's own list, such as `{ model: "models" }` for
+     * a provider's model list. The panel declares this, because only it knows a record carries one.
+     */
+    choices?: Record<string, string>;
 }
 
 /** How a tool is shown: folded under its title, open as the panel's own form, or as one button. */
@@ -55,7 +60,10 @@ export function toolForm(
         );
     const schemas = Object.fromEntries(properties);
 
-    const fields = el("div");
+    // A button sits in a row of other buttons, so its field is the bare control with no label or
+    // hint: the button's own title carries those, and the row stays one line tall.
+    const compact = shape === "button";
+    const fields = el("div", compact ? { class: "inline" } : {});
     let initial: Record<string, unknown> = {};
     const render = () => {
         const preset = { ...status, ...under?.record() };
@@ -64,9 +72,13 @@ export function toolForm(
         );
         fill(
             fields,
-            ...properties.map(([name, schema]) =>
-                field(name, schema, required.has(name), initial[name]),
-            ),
+            ...properties.map(([name, schema]) => {
+                const choices = under?.choices?.[name] && preset[under.choices[name]];
+                const effective = Array.isArray(choices) ? { ...schema, enum: choices } : schema;
+                return compact
+                    ? input(name, effective, required.has(name), initial[name])
+                    : field(name, effective, required.has(name), initial[name]);
+            }),
         );
     };
     render();
@@ -125,7 +137,7 @@ export function toolForm(
                 setTimeout(() => document.addEventListener("click", away), 0);
             });
         }
-        fill(form, button, under ? null : answer);
+        fill(form, properties.length ? fields : null, button, under ? null : answer);
         return el("div", { class: "action", title: tool.description ?? "" }, form);
     }
     fill(
