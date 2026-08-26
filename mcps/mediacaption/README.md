@@ -85,7 +85,7 @@ page's convention: `add_<record>`, `update_<record>`, and a verb per button.
 | `update_slot` | writes | `slot` (enum `now`, `batch`), `provider`, `model`. The model must be in the provider's list. |
 | `set_journal` | writes | `level` (enum `info`, `debug`, `trace`). How much the daemon writes to its journal (section 7); errors and warnings are always written. Stored with the settings, applied at once. |
 | `collect` | writes, networked | Starts a poll of every open batch now, behind its answer, and answers with the counts of providers and batches. What the polls find lands on the status card, which the page watches. The page's "Check batches" button. |
-| `list_work` | reads | Items by state: `batched`, `failed`, and the last `done`. For the page. |
+| `list_work` | reads | Items by state: `batched`, `failed`, and the last `done`. For the page. Each also carries `asked`, `answered`, and `batch` when set, which a caption reply omits (section 4) but a person reading the page wants. |
 | `forget` | destroys | `kind`, `sha256`. Deletes the row and its parts, so the next request does the work again. |
 
 A provider's name is its id. It is matched case-insensitively on input and stored once, in the

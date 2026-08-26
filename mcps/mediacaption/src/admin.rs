@@ -153,6 +153,21 @@ pub fn collect(_: &Ctx) -> Result<Out, String> {
     Ok(json!({ "providers": providers, "batches": batches }).into())
 }
 
+/// A caption reply stays small (README, "What a reply contains"); a person reading this page wants
+/// more, so this adds when the item was asked and answered, and which batch carried it, if any.
+fn admin_facts(item: &mut Value, row: &db::Row) {
+    item["name"] = json!(row.name);
+    if let Some(asked) = &row.asked {
+        item["asked"] = work::wire_time(asked);
+    }
+    if let Some(answered) = &row.answered {
+        item["answered"] = work::wire_time(answered);
+    }
+    if let Some(batch) = &row.batch {
+        item["batch"] = json!(batch);
+    }
+}
+
 /// The items a person may want to act on: the batched, the failed, and the last finished one.
 pub fn list_work(_: &Ctx) -> Result<Out, String> {
     work::piggyback();
@@ -161,20 +176,18 @@ pub fn list_work(_: &Ctx) -> Result<Out, String> {
         let items: Vec<Value> = db::in_state(state)?
             .into_iter()
             .map(|mut row| {
-                let name = row.name.clone();
                 let (kind, sha256) = (row.kind.clone(), row.sha256.clone());
                 let mut item = work::reply(Some(&mut row), &kind, &sha256, None);
-                item["name"] = json!(name);
+                admin_facts(&mut item, &row);
                 item
             })
             .collect();
         out[state] = json!(items);
     }
     if let Some(mut row) = db::last_done()? {
-        let name = row.name.clone();
         let (kind, sha256) = (row.kind.clone(), row.sha256.clone());
         let mut item = work::reply(Some(&mut row), &kind, &sha256, None);
-        item["name"] = json!(name);
+        admin_facts(&mut item, &row);
         out["done"] = json!([item]);
     } else {
         out["done"] = json!([]);

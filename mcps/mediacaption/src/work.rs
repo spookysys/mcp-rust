@@ -63,7 +63,7 @@ fn scrub_nulls(value: Value) -> Value {
 }
 
 /// A stored UTC time, written for the wire: this machine's wall clock with its offset.
-fn wire_time(stored: &str) -> Value {
+pub fn wire_time(stored: &str) -> Value {
     match tz::parse(stored) {
         Ok(when) => json!(tz::format(when)),
         Err(_) => json!(stored),
