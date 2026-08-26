@@ -315,13 +315,13 @@ fn a_provider_is_added_chosen_and_removed() {
     // A name typed in another case reaches the same provider, and the card shows the slot.
     let chosen = admin.tool(
         "update_slot",
-        json!({ "slot": "now", "provider": "fake", "model": "m1" }),
+        json!({ "slot": "immediate", "provider": "fake", "model": "m1" }),
     );
     assert_eq!(chosen["result"]["isError"], false, "{chosen}");
     let card = admin.resource("mcp://status");
     assert_eq!(
         card["slots"],
-        json!([{ "slot": "now", "provider": "Fake", "model": "m1" }]),
+        json!([{ "slot": "immediate", "provider": "Fake", "model": "m1" }]),
         "{card}"
     );
 
@@ -336,7 +336,7 @@ fn a_provider_is_added_chosen_and_removed() {
     let narrowed = admin.tool("update_provider", json!({ "provider": "FAKE", "models": ["m2"] }));
     assert_eq!(narrowed["result"]["isError"], false, "{narrowed}");
     let said = narrowed["result"]["content"][0]["text"].as_str().expect("text");
-    assert!(said.contains("emptied the now slot"), "{said}");
+    assert!(said.contains("emptied the immediate slot"), "{said}");
     let card = admin.resource("mcp://status");
     assert_eq!(card["slots"], json!([]), "{card}");
 
@@ -509,7 +509,7 @@ fn caption_asks_the_openai_dialect_once_and_remembers() {
     let daemon = daemon();
     let fake = Fake::start();
     fake.on("POST", "/chat/completions", 200, &openai_answer("A red square.", "stop"));
-    let _admin = wire_up(&daemon, &fake, "openai", &["now"]);
+    let _admin = wire_up(&daemon, &fake, "openai", &["immediate"]);
     let mut agent = daemon.connect();
     agent.open();
     let mdir = scratch().join("media-t6");
@@ -759,7 +759,7 @@ fn a_batch_is_submitted_polled_collected_and_closed() {
 fn caption_checks_the_batch_before_paying_twice() {
     let daemon = daemon();
     let fake = Fake::start();
-    let _admin = wire_up(&daemon, &fake, "gemini", &["now", "batch"]);
+    let _admin = wire_up(&daemon, &fake, "gemini", &["immediate", "batch"]);
     let mut agent = daemon.connect();
     agent.open();
     let mdir = scratch().join("media-t7c");
@@ -780,7 +780,7 @@ fn caption_checks_the_batch_before_paying_twice() {
     assert_eq!(item["caption"], "From the batch.", "{now}");
     assert_eq!(fake.count(":generateContent"), 0, "paid once, through the batch");
 
-    // A batch still running does not hold the call: the now model answers, the batch stays open.
+    // A batch still running does not hold the call: the immediate model answers, the batch stays open.
     let s7 = media(&mdir, "seven.mp3", &["-f", "lavfi", "-i", "sine=f=450:d=1"]);
     let sha7 = sha_of(&s7);
     fake.on("POST", ":batchGenerateContent", 200, &op("batches/b7", false));
@@ -817,7 +817,7 @@ fn a_refused_connection_is_retried_and_a_timeout_is_not() {
     let daemon = daemon();
     let fake = Fake::start();
     fake.on("POST", "/chat/completions", 200, &openai_answer("Patience.", "stop"));
-    let _admin = wire_up(&daemon, &fake, "openai", &["now"]);
+    let _admin = wire_up(&daemon, &fake, "openai", &["immediate"]);
     let mut agent = daemon.connect();
     agent.open();
     let mdir = scratch().join("media-t8a");
@@ -842,7 +842,7 @@ fn a_held_answer_fails_transient_and_is_not_retried() {
         &openai_answer("Too late.", "stop"),
         std::time::Duration::from_secs(4),
     );
-    let _admin = wire_up(&daemon, &fake, "openai", &["now"]);
+    let _admin = wire_up(&daemon, &fake, "openai", &["immediate"]);
     let mut agent = daemon.connect();
     agent.open();
     let mdir = scratch().join("media-t8b");
@@ -884,7 +884,7 @@ fn a_failed_item_keeps_its_parts_and_recovers_by_hash() {
     let daemon = daemon();
     let fake = Fake::start();
     fake.on("POST", "/chat/completions", 401, &json!({ "error": { "message": "bad key" } }));
-    let _admin = wire_up(&daemon, &fake, "openai", &["now", "batch"]);
+    let _admin = wire_up(&daemon, &fake, "openai", &["immediate", "batch"]);
     let mut agent = daemon.connect();
     agent.open();
     let mdir = scratch().join("media-t8c");
@@ -998,7 +998,7 @@ fn discard_and_expiry_let_go_exactly_what_they_name() {
     let daemon = daemon();
     let fake = Fake::start();
     fake.on("POST", "/chat/completions", 400, &json!({ "error": { "message": "not for me" } }));
-    let _admin = wire_up(&daemon, &fake, "openai", &["now", "batch"]);
+    let _admin = wire_up(&daemon, &fake, "openai", &["immediate", "batch"]);
     let mut agent = daemon.connect();
     agent.open();
     let mdir = scratch().join("media-t8e");
@@ -1058,7 +1058,7 @@ fn three_connections_on_one_item_pay_once() {
         &openai_answer("Same.", "stop"),
         std::time::Duration::from_millis(500),
     );
-    let _admin = wire_up(&daemon, &fake, "openai", &["now", "batch"]);
+    let _admin = wire_up(&daemon, &fake, "openai", &["immediate", "batch"]);
     let mdir = scratch().join("media-t10");
     let red = media(&mdir, "red.png", &["-f", "lavfi", "-i", "color=c=red:s=64x64", "-frames:v", "1"]);
     let sha = sha_of(&red);
@@ -1112,7 +1112,7 @@ fn caption_takes_a_reservation_from_a_running_batch() {
     fake.on("POST", "/chat/completions", 200, &openai_answer("Stolen.", "stop"));
     fake.on("POST", "/files", 200, &json!({ "id": "file-1" }));
     fake.on("POST", "/batches", 200, &json!({ "id": "batch_s", "status": "validating" }));
-    let _admin = wire_up(&daemon, &fake, "openai", &["now", "batch"]);
+    let _admin = wire_up(&daemon, &fake, "openai", &["immediate", "batch"]);
     let mdir = scratch().join("media-t10b");
     // The batch meets the picture first (the items are claimed in sorted order, image before
     // video) and then spends a while preparing the clip, which is the window the caption uses.
@@ -1167,7 +1167,7 @@ fn forget_waits_for_the_claim_and_then_removes() {
         &openai_answer("Slow.", "stop"),
         std::time::Duration::from_millis(400),
     );
-    let _admin = wire_up(&daemon, &fake, "openai", &["now"]);
+    let _admin = wire_up(&daemon, &fake, "openai", &["immediate"]);
     let mdir = scratch().join("media-t11");
     let red = media(&mdir, "red.png", &["-f", "lavfi", "-i", "color=c=red:s=64x64", "-frames:v", "1"]);
     let sha = sha_of(&red);
@@ -1208,7 +1208,7 @@ fn the_loops_close_after_rejections_and_restarts() {
         let daemon = daemon();
         let fake = Fake::start();
         fake.on("POST", "/chat/completions", 400, &json!({ "error": { "message": "not for me" } }));
-        let _admin = wire_up(&daemon, &fake, "openai", &["now", "batch"]);
+        let _admin = wire_up(&daemon, &fake, "openai", &["immediate", "batch"]);
         let mut agent = daemon.connect();
         agent.open();
         let mdir = scratch().join("media-t12");
@@ -1293,7 +1293,7 @@ fn inspect_returns_the_record_and_never_the_bytes() {
     let daemon = daemon();
     let fake = Fake::start();
     fake.on("POST", "/chat/completions", 200, &openai_answer("A red square.", "stop"));
-    let _admin = wire_up(&daemon, &fake, "openai", &["now"]);
+    let _admin = wire_up(&daemon, &fake, "openai", &["immediate"]);
     let mut agent = daemon.connect();
     agent.open();
     let mdir = scratch().join("media-t13");
@@ -1347,7 +1347,7 @@ fn the_journal_gates_its_levels_and_keeps_secrets_out() {
         let daemon = daemon();
         let fake = Fake::start();
         fake.on("POST", "/chat/completions", 200, &openai_answer("Purple caption text.", "stop"));
-        let mut admin = wire_up(&daemon, &fake, "openai", &["now"]);
+        let mut admin = wire_up(&daemon, &fake, "openai", &["immediate"]);
         let mut agent = daemon.connect();
         agent.open();
         let mdir = scratch().join("media-t14");

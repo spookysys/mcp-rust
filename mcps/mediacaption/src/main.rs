@@ -132,9 +132,9 @@ const MAIN_TOOLS: &[Tool] = &[
     Tool::new(
         "caption",
         leaves_machine!(
-            "One item, now: from the table if it is there, else prepared and asked of the `now` \
-             model, blocking until the caption is here. Give `path`, `sha256`, or both; the reply \
-             carries the hash to use from then on."
+            "One item, now: from the table if it is there, else prepared and asked of the \
+             `immediate` model, blocking until the caption is here. Give `path`, `sha256`, or \
+             both; the reply carries the hash to use from then on."
         ),
         || {
             json!({
@@ -320,13 +320,13 @@ const ADMIN_TOOLS: &[Tool] = &[
     .doing(Hints::DESTROYS),
     Tool::new(
         "update_slot",
-        "Choose which provider and model answer `caption` (the `now` slot) and which answer \
+        "Choose which provider and model answer `caption` (the `immediate` slot) and which answer \
          `batch` (the `batch` slot).",
         || {
             json!({
                 "type": "object",
                 "properties": {
-                    "slot": { "type": "string", "enum": ["now", "batch"],
+                    "slot": { "type": "string", "enum": ["immediate", "batch"],
                               "description": "Which slot to point." },
                     "provider": { "type": "string", "description": "Which provider, by name." },
                     "model": { "type": "string", "description": "One of that provider's models." },
@@ -417,7 +417,7 @@ const DOORS: &[Door] = &[
         .described("mediacaption MCP - the admin door, where a person configures providers and kinds")
         .instructing(
             "The providers, the kinds, the two slots, and the journal. To set up: `add_provider` \
-             with the key, then `update_slot` for `now` and for `batch`, then `test_provider`. \
+             with the key, then `update_slot` for `immediate` and for `batch`, then `test_provider`. \
              `remove_provider` refuses while the provider has an open batch; `collect` first. No \
              tool here returns a key. `set_journal` chooses how much the daemon writes to the \
              journal.",

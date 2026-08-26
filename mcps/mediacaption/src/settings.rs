@@ -53,7 +53,7 @@ pub struct Settings {
     /// Kind name to the overrides a person made, kept as JSON: `{"long_edge": 1280, "prompt": ...}`.
     pub kinds: Map<String, Value>,
     pub providers: Vec<Provider>,
-    pub now: Option<Slot>,
+    pub immediate: Option<Slot>,
     pub batch: Option<Slot>,
     /// The journal level as saved. Missing means `info`.
     pub journal: Option<String>,
@@ -97,7 +97,7 @@ impl Settings {
             })).collect::<Vec<_>>(),
         });
         let mut slots = json!({});
-        for (name, slot) in [("now", &self.now), ("batch", &self.batch)] {
+        for (name, slot) in [("immediate", &self.immediate), ("batch", &self.batch)] {
             if let Some(slot) = slot {
                 slots[name] = json!({ "provider": slot.provider, "model": slot.model });
             }
@@ -164,7 +164,7 @@ impl Settings {
                 .cloned()
                 .unwrap_or_default(),
             providers,
-            now: slot("now"),
+            immediate: slot("immediate"),
             batch: slot("batch"),
             journal: value
                 .get("journal")
@@ -274,7 +274,7 @@ pub fn effective(kind: &'static Kind, settings: &Settings, problems: &mut Vec<St
 pub fn slot(which: &str) -> Result<(Provider, String), String> {
     let settings = all()?;
     let chosen = match which {
-        "now" => &settings.now,
+        "immediate" => &settings.immediate,
         "batch" => &settings.batch,
         _ => return Err(format!("`{which}` is not a slot")),
     };
@@ -345,7 +345,7 @@ pub fn describe() -> Value {
         .collect();
 
     let mut slots = Vec::new();
-    for (name, chosen) in [("now", &settings.now), ("batch", &settings.batch)] {
+    for (name, chosen) in [("immediate", &settings.immediate), ("batch", &settings.batch)] {
         let Some(chosen) = chosen else { continue };
         match find_provider(&settings, &chosen.provider) {
             Some(provider) if provider.models.contains(&chosen.model) => slots.push(json!({
@@ -545,7 +545,7 @@ pub fn update_provider(
     }
     let models = entry.models.clone();
     let mut emptied = Vec::new();
-    for (slot_name, slot) in [("now", &mut settings.now), ("batch", &mut settings.batch)] {
+    for (slot_name, slot) in [("immediate", &mut settings.immediate), ("batch", &mut settings.batch)] {
         let dangling = slot
             .as_ref()
             .is_some_and(|s| s.provider.eq_ignore_ascii_case(&stored) && !models.contains(&s.model));
@@ -579,7 +579,7 @@ pub fn remove_provider(name: &str) -> Result<Option<String>, String> {
         journal::warn!("remove_provider provider={stored} keyring not cleared: {reason}");
     }
     settings.providers.retain(|p| p.provider != stored);
-    for slot in [&mut settings.now, &mut settings.batch] {
+    for slot in [&mut settings.immediate, &mut settings.batch] {
         if slot
             .as_ref()
             .is_some_and(|s| s.provider.eq_ignore_ascii_case(&stored))
@@ -609,9 +609,9 @@ pub fn update_slot(which: &str, provider: &str, model: &str) -> Result<(), Strin
         model: model.to_owned(),
     };
     match which {
-        "now" => settings.now = Some(slot),
+        "immediate" => settings.immediate = Some(slot),
         "batch" => settings.batch = Some(slot),
-        _ => return Err(format!("`{which}` is not a slot; the slots are now, batch")),
+        _ => return Err(format!("`{which}` is not a slot; the slots are immediate, batch")),
     }
     write(&settings)
 }

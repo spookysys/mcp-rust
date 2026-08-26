@@ -578,11 +578,11 @@ fn parts_from_record(row: &db::Row) -> Result<Vec<prepare::Part>, String> {
 
 // ---- asking the interactive model ------------------------------------------------------------------
 
-/// Ask the `now` model for one item whose parts are on disk, with the item's claim held by the
-/// caller. Records the attempt, stores the outcome, answers the fresh row, and deletes the parts
-/// right after a caption lands.
-fn ask_now(kind: &'static prepare::Kind, sha256: &str, path: Option<&str>) -> Result<Value, String> {
-    let (provider, model) = match settings::slot("now") {
+/// Ask the `immediate` model for one item whose parts are on disk, with the item's claim held by
+/// the caller. Records the attempt, stores the outcome, answers the fresh row, and deletes the
+/// parts right after a caption lands.
+fn ask_immediate(kind: &'static prepare::Kind, sha256: &str, path: Option<&str>) -> Result<Value, String> {
+    let (provider, model) = match settings::slot("immediate") {
         Ok(chosen) => chosen,
         Err(e) => {
             journal::info!("ask kind={} sha256={sha256} blocked: {e}", kind.name);
@@ -1015,9 +1015,9 @@ pub fn discard(ctx: &Ctx) -> Result<Out, String> {
     Ok(counted(replies).into())
 }
 
-/// One item, now: from the table if it is there, else prepared and asked of the `now` model,
-/// blocking until the caption is here. The card is pushed once at the end, whatever happened: a
-/// hit moves its totals, and everything else moves its counts.
+/// One item, now: from the table if it is there, else prepared and asked of the `immediate`
+/// model, blocking until the caption is here. The card is pushed once at the end, whatever
+/// happened: a hit moves its totals, and everything else moves its counts.
 pub fn caption(ctx: &Ctx) -> Result<Out, String> {
     let out = caption_now(ctx);
     mcp::changed(mcp::STATUS);
@@ -1123,7 +1123,7 @@ fn caption_now(ctx: &Ctx) -> Result<Out, String> {
                         }
                     }
                 }
-                return Ok(ask_now(kind, &sha256, path)?.into());
+                return Ok(ask_immediate(kind, &sha256, path)?.into());
             }
             other => {
                 // `none`, `failed`, or `prepared`: the ask path. A live reservation is taken away;
@@ -1146,7 +1146,7 @@ fn caption_now(ctx: &Ctx) -> Result<Out, String> {
                         return Ok(reply(fresh.as_mut(), kind.name, &sha256, Some(path)).into());
                     }
                 }
-                return Ok(ask_now(kind, &sha256, path)?.into());
+                return Ok(ask_immediate(kind, &sha256, path)?.into());
             }
         }
     }
