@@ -87,19 +87,27 @@ impl Daemon {
     }
 
     fn dial(&self, sock: &std::path::Path) -> Conn {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match UnixStream::connect(sock) {
-                Ok(stream) => return Conn::on(stream),
-                Err(e) => assert!(
-                    Instant::now() < deadline,
-                    "{} never accepted on {}: {e}",
-                    self.name,
-                    sock.display()
-                ),
-            }
-            thread::sleep(Duration::from_millis(10));
+        dial(sock)
+    }
+}
+
+/// Open a connection on a socket, waiting up to 5 s for something to accept there.
+///
+/// [`Daemon::door`] and [`Daemon::connect`] call this for a socket they just spawned; a program
+/// that instead dials the daemon already running under this user's session - the one systemd
+/// starts on the first real connection - calls it directly, with no [`Daemon`] involved at all.
+pub fn dial(sock: &std::path::Path) -> Conn {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match UnixStream::connect(sock) {
+            Ok(stream) => return Conn::on(stream),
+            Err(e) => assert!(
+                Instant::now() < deadline,
+                "nothing accepted on {}: {e}",
+                sock.display()
+            ),
         }
+        thread::sleep(Duration::from_millis(10));
     }
 }
 
