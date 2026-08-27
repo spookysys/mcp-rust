@@ -194,17 +194,42 @@ fn the_two_doors_share_no_tool() {
     }
 }
 
-/// Test 3, the half with no network in it: the status card answers with no provider set up, and
-/// reports whether ffmpeg is here. The half with a hung provider arrives with the dialect step.
+/// Test 3, the half with no network in it: the status card answers on a fresh install, before
+/// anybody has done anything, and reports whether ffmpeg is here. The half with a hung provider
+/// arrives with the dialect step.
 #[test]
-fn the_status_card_answers_with_nothing_set_up() {
+fn the_status_card_answers_on_a_fresh_install() {
     let daemon = daemon();
     let mut conn = daemon.connect();
     conn.open();
 
     let card = conn.resource("mcp://status");
-    assert_eq!(card["providers"], json!([]), "{card}");
-    assert_eq!(card["slots"], json!([]), "{card}");
+    // A fresh install is already set up, bar the keys: three providers with their URLs and models,
+    // and both slots pointed at a pair that works. The only thing missing is a key.
+    let seeded: Vec<&str> = card["providers"]
+        .as_array()
+        .expect("providers")
+        .iter()
+        .map(|p| p["provider"].as_str().expect("a name"))
+        .collect();
+    assert_eq!(seeded, ["OpenRouter", "OpenAI", "Gemini"], "{card}");
+    let gemini = &card["providers"][2];
+    assert_eq!(gemini["url"], "https://generativelanguage.googleapis.com/v1beta", "{card}");
+    assert_eq!(gemini["immediate_models"], json!(["gemini-3.7-flash"]), "{card}");
+    assert_eq!(gemini["batch_models"], json!(["gemini-3.7-flash"]), "{card}");
+    // OpenRouter has no batch API, so its batch list is empty and the batch slot cannot name it.
+    assert_eq!(card["providers"][0]["batch_models"], json!([]), "{card}");
+    // `key` is left alone here: the keyring is this machine's, not the test's, so a developer with
+    // a key already filed under one of these names would fail an assertion about a key nobody in
+    // this test put anywhere.
+    assert_eq!(
+        card["slots"],
+        json!([
+            { "slot": "immediate", "provider": "OpenRouter", "model": "xiaomi/mimo-v2.5" },
+            { "slot": "batch", "provider": "Gemini", "model": "gemini-3.7-flash" },
+        ]),
+        "{card}"
+    );
     assert_eq!(card["items"]["done"], 0, "{card}");
     assert_eq!(card["open_batches"], 0, "{card}");
     assert_eq!(card["journal"], "info", "{card}");
@@ -307,7 +332,8 @@ fn a_provider_is_added_chosen_and_removed() {
         "add_provider",
         json!({
             "provider": "Fake", "dialect": "openai",
-            "url": "http://127.0.0.1:9/v1", "models": ["m1", "m2"],
+            "url": "http://127.0.0.1:9/v1",
+            "immediate_models": ["m1", "m2"], "batch_models": ["m1", "m2"],
         }),
     );
     assert_eq!(added["result"]["isError"], false, "{added}");
@@ -321,7 +347,10 @@ fn a_provider_is_added_chosen_and_removed() {
     let card = admin.resource("mcp://status");
     assert_eq!(
         card["slots"],
-        json!([{ "slot": "immediate", "provider": "Fake", "model": "m1" }]),
+        json!([
+            { "slot": "immediate", "provider": "Fake", "model": "m1" },
+            { "slot": "batch", "provider": "Gemini", "model": "gemini-3.7-flash" },
+        ]),
         "{card}"
     );
 
@@ -333,12 +362,22 @@ fn a_provider_is_added_chosen_and_removed() {
     assert!(refused.contains("model list"), "{refused}");
 
     // Dropping the chosen model from the list empties the slot, and the reply says so.
-    let narrowed = admin.tool("update_provider", json!({ "provider": "FAKE", "models": ["m2"] }));
+    let narrowed = admin.tool(
+        "update_provider",
+        json!({ "provider": "FAKE", "immediate_models": ["m2"], "batch_models": ["m2"] }),
+    );
     assert_eq!(narrowed["result"]["isError"], false, "{narrowed}");
     let said = narrowed["result"]["content"][0]["text"].as_str().expect("text");
     assert!(said.contains("emptied the immediate slot"), "{said}");
     let card = admin.resource("mcp://status");
-    assert_eq!(card["slots"], json!([]), "{card}");
+    assert_eq!(
+        card["slots"],
+        json!([
+            { "slot": "immediate" },
+            { "slot": "batch", "provider": "Gemini", "model": "gemini-3.7-flash" },
+        ]),
+        "{card}"
+    );
 
     // With an open batch, removal is refused: the provider holds paid answers nobody could fetch
     // afterwards. The card is read first so the daemon has made its table.
@@ -365,8 +404,136 @@ fn a_provider_is_added_chosen_and_removed() {
     let removed = admin.tool("remove_provider", json!({ "provider": "fake" }));
     assert_eq!(removed["result"]["isError"], false, "{removed}");
     let card = admin.resource("mcp://status");
-    assert_eq!(card["providers"], json!([]), "{card}");
-    assert_eq!(card["slots"], json!([]), "{card}");
+    // Only the added one goes; the seeded providers are not this call's business.
+    let left: Vec<&str> = card["providers"]
+        .as_array()
+        .expect("providers")
+        .iter()
+        .map(|p| p["provider"].as_str().expect("a name"))
+        .collect();
+    assert_eq!(left, ["OpenRouter", "OpenAI", "Gemini"], "{card}");
+    assert_eq!(
+        card["slots"],
+        json!([{ "slot": "immediate" }, { "slot": "batch" }]),
+        "{card}"
+    );
+}
+
+/// A provider serves `caption` and `batch` from different endpoints, so it keeps a list for each
+/// and a slot may only name a model from its own. A provider with no batch API has no batch
+/// models, and the `batch` slot cannot be pointed at it at all.
+#[test]
+fn each_slot_takes_a_model_from_its_own_list() {
+    let daemon = daemon();
+    let mut admin = daemon.door("admin");
+    admin.open();
+    let added = admin.tool(
+        "add_provider",
+        json!({
+            "provider": "Two", "dialect": "openai", "url": "http://127.0.0.1:9/v1",
+            "immediate_models": ["quick"], "batch_models": ["slow"],
+        }),
+    );
+    assert_eq!(added["result"]["isError"], false, "{added}");
+
+    // Each slot refuses the other's model by name, and takes its own.
+    let refused = admin.text(
+        "update_slot",
+        json!({ "slot": "batch", "provider": "Two", "model": "quick" }),
+    );
+    assert!(refused.contains("batch model list"), "{refused}");
+    let refused = admin.text(
+        "update_slot",
+        json!({ "slot": "immediate", "provider": "Two", "model": "slow" }),
+    );
+    assert!(refused.contains("immediate model list"), "{refused}");
+    for (slot, model) in [("immediate", "quick"), ("batch", "slow")] {
+        let chosen = admin.tool(
+            "update_slot",
+            json!({ "slot": slot, "provider": "Two", "model": model }),
+        );
+        assert_eq!(chosen["result"]["isError"], false, "{chosen}");
+    }
+
+    // Dropping a model from one list empties that slot and leaves the other alone.
+    let narrowed = admin.tool(
+        "update_provider",
+        json!({ "provider": "Two", "batch_models": [] }),
+    );
+    let said = narrowed["result"]["content"][0]["text"].as_str().expect("text");
+    assert!(said.contains("emptied the batch slot"), "{said}");
+    let card = admin.resource("mcp://status");
+    assert_eq!(
+        card["slots"],
+        json!([
+            { "slot": "immediate", "provider": "Two", "model": "quick" },
+            { "slot": "batch" },
+        ]),
+        "{card}"
+    );
+
+    // With no batch models left, the batch slot cannot be pointed at it at all.
+    let refused = admin.text(
+        "update_slot",
+        json!({ "slot": "batch", "provider": "Two", "model": "slow" }),
+    );
+    assert!(refused.contains("no batch models"), "{refused}");
+}
+
+/// Two admin calls at once, on their own connections, each changing a different setting: both
+/// must survive. Every admin tool reads the settings, changes its own part, and writes the whole
+/// file back, so one that read before the other wrote used to overwrite it - seen live when an
+/// `add_provider` outlived an `update_slot` and put the slot back to unset.
+#[test]
+fn two_admin_calls_at_once_do_not_overwrite_each_other() {
+    let daemon = daemon();
+    let mut admin = daemon.door("admin");
+    admin.open();
+    admin.tool(
+        "add_provider",
+        json!({
+            "provider": "First", "dialect": "openai",
+            "url": "http://127.0.0.1:9/v1", "immediate_models": ["m1"],
+        }),
+    );
+
+    // One call points a slot, the other adds a second provider. Neither touches what the other
+    // changes, so a run that loses either one lost it to the write, not to the tools disagreeing.
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut conn = daemon.door("admin");
+            conn.open();
+            conn.tool(
+                "update_slot",
+                json!({ "slot": "immediate", "provider": "First", "model": "m1" }),
+            );
+        });
+        scope.spawn(|| {
+            let mut conn = daemon.door("admin");
+            conn.open();
+            conn.tool(
+                "add_provider",
+                json!({
+                    "provider": "Second", "dialect": "openai",
+                    "url": "http://127.0.0.1:9/v2", "immediate_models": ["m2"],
+                }),
+            );
+        });
+    });
+
+    let card = admin.resource("mcp://status");
+    let names: Vec<&str> = card["providers"]
+        .as_array()
+        .expect("providers")
+        .iter()
+        .filter_map(|p| p["provider"].as_str())
+        .collect();
+    assert!(names.contains(&"First") && names.contains(&"Second"), "{card}");
+    assert_eq!(
+        card["slots"][0],
+        json!({ "slot": "immediate", "provider": "First", "model": "m1" }),
+        "the slot was overwritten by the other call: {card}"
+    );
 }
 
 // ---- what the provider tests share -----------------------------------------------------------------
@@ -427,7 +594,10 @@ fn wire_up(daemon: &Daemon, fake: &Fake, dialect: &str, slots: &[&str]) -> Conn 
     admin.open();
     let added = admin.tool(
         "add_provider",
-        json!({ "provider": "Fake", "dialect": dialect, "url": fake.url, "models": ["m1"] }),
+        json!({
+            "provider": "Fake", "dialect": dialect, "url": fake.url,
+            "immediate_models": ["m1"], "batch_models": ["m1"],
+        }),
     );
     assert_eq!(added["result"]["isError"], false, "{added}");
     for slot in slots {

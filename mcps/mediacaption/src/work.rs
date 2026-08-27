@@ -1500,6 +1500,22 @@ pub fn startup_walk() {
     }
 }
 
+/// Ask the provider's batch API for one page of its batches, for `test_provider`'s `batch` check.
+///
+/// It lists rather than submits, so it spends nothing and leaves nothing behind, and it is the same
+/// call the poller makes, so a provider that passes this is one `collect` can work with. What it
+/// proves is that the endpoint is there and this key may use it: a provider serving the dialect's
+/// chat path but no batch API - OpenRouter, today - answers 404 here, which is worth knowing before
+/// a `batch` call queues a thousand items against it.
+pub fn probe_batch(provider: &settings::Provider) -> Result<(), Failure> {
+    let wire = Wire::open(provider)?;
+    // No ids to look for, so each dialect's listing fetches one page and returns.
+    match wire.dialect {
+        dialect::Dialect::Gemini => gemini::list(&wire, &[]).map(|_| ()),
+        dialect::Dialect::OpenAi => openai::list(&wire, &[]).map(|_| ()),
+    }
+}
+
 /// A short text question to one provider and model, for `test_provider`: proof that the URL, the
 /// key, and the model name work together, within 20 s.
 pub fn probe(provider: &settings::Provider, model: &str) -> Result<String, Failure> {

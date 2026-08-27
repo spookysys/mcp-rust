@@ -55,6 +55,16 @@ macro_rules! ask_first {
 
 // ---- the arguments the schemas share ---------------------------------------------------------------
 
+/// `add_provider` and `update_provider` share these three fields, and the same field means the
+/// same thing in both: one description each, not a slightly different sentence per tool.
+const URL_DESCRIPTION: &str = "The base URL: https://generativelanguage.googleapis.com/v1beta \
+                                for Gemini, https://api.openai.com/v1 for OpenAI; a local server \
+                                works too.";
+const MODELS_DESCRIPTION: &str = "Models for `caption`, comma-separated.";
+const BATCH_MODELS_DESCRIPTION: &str = "Models for `batch`, comma-separated.";
+const KEY_DESCRIPTION: &str = "The API key. It goes to the login keyring, never into a file, and \
+                                nothing reads one back.";
+
 /// The `kind` argument: an enum of the five, so a client's cached list never goes stale.
 fn kind_arg() -> Value {
     json!({
@@ -243,18 +253,23 @@ const ADMIN_TOOLS: &[Tool] = &[
             json!({
                 "type": "object",
                 "properties": {
-                    "provider": { "type": "string", "description": "A name of your choosing; it is the id." },
-                    "dialect": { "type": "string", "enum": settings::DIALECTS,
+                    "provider": { "type": "string", "order": 1,
+                                  "description": "A name of your choosing; it is the id." },
+                    "dialect": { "type": "string", "enum": settings::DIALECTS, "order": 2,
                                  "description": "Which wire format the server speaks." },
-                    "url": { "type": "string",
-                             "description": "The base URL. Gemini's is https://generativelanguage.googleapis.com/v1beta, \
-                                             the OpenAI dialect's is https://api.openai.com/v1; a local server works too." },
-                    "models": { "type": "array", "items": { "type": "string" },
-                                "description": "The model names this provider offers." },
-                    "key": { "type": "string", "format": "password",
-                             "description": "The API key. Leave out for a local server that wants none." },
+                    "url": { "type": "string", "order": 3, "description": URL_DESCRIPTION },
+                    "immediate_models": { "type": "array", "items": { "type": "string" }, "order": 4,
+                                          "description": MODELS_DESCRIPTION },
+                    "batch_models": { "type": "array", "items": { "type": "string" }, "order": 5,
+                                      "description": BATCH_MODELS_DESCRIPTION },
+                    "key": { "type": "string", "format": "password", "order": 6,
+                             "description": KEY_DESCRIPTION },
                 },
-                "required": ["provider", "dialect", "url", "models"],
+                // Neither model list is required. What a provider must have is where to reach it;
+                // the models are names a person copies from the provider's own page, often after
+                // adding it, and the seeded providers start with both lists empty. A slot cannot
+                // name a provider whose list for that slot is empty, and `update_slot` says so.
+                "required": ["provider", "dialect", "url"],
             })
         },
         admin::add_provider,
@@ -269,11 +284,14 @@ const ADMIN_TOOLS: &[Tool] = &[
             json!({
                 "type": "object",
                 "properties": {
-                    "provider": { "type": "string", "description": "Which provider, by name." },
-                    "url": { "type": "string", "description": "The new base URL." },
-                    "models": { "type": "array", "items": { "type": "string" },
-                                "description": "The full model list as it should be." },
-                    "key": { "type": "string", "format": "password", "description": "The new API key." },
+                    "provider": { "type": "string", "order": 1, "description": "Which provider." },
+                    "url": { "type": "string", "order": 2, "description": URL_DESCRIPTION },
+                    "immediate_models": { "type": "array", "items": { "type": "string" }, "order": 3,
+                                          "description": MODELS_DESCRIPTION },
+                    "batch_models": { "type": "array", "items": { "type": "string" }, "order": 4,
+                                      "description": BATCH_MODELS_DESCRIPTION },
+                    "key": { "type": "string", "format": "password", "order": 5,
+                             "description": KEY_DESCRIPTION },
                 },
                 "required": ["provider"],
             })
@@ -285,13 +303,18 @@ const ADMIN_TOOLS: &[Tool] = &[
     Tool::new(
         "test_provider",
         "Send one short text request to prove the URL, the key, and the model name work together. \
-         Waits 20 s at most.",
+         Waits 20 s at most. With `batch`, it also asks the provider's batch API for one listing, \
+         which spends nothing and proves that `batch` can use this provider at all.",
         || {
             json!({
                 "type": "object",
                 "properties": {
-                    "provider": { "type": "string", "description": "Which provider, by name." },
-                    "model": { "type": "string", "description": "Which of its models to ask." },
+                    "provider": { "type": "string", "order": 1, "description": "Which provider." },
+                    "model": { "type": "string", "order": 2,
+                               "description": "Which of its models to ask." },
+                    "batch": { "type": "boolean", "order": 3,
+                               "description": "Check the batch API too, and take the model from \
+                                               the batch list rather than the immediate one." },
                 },
                 "required": ["provider", "model"],
             })
@@ -310,7 +333,7 @@ const ADMIN_TOOLS: &[Tool] = &[
         || {
             json!({
                 "type": "object",
-                "properties": { "provider": { "type": "string", "description": "Which provider, by name." } },
+                "properties": { "provider": { "type": "string", "description": "Which provider." } },
                 "required": ["provider"],
             })
         },
@@ -323,13 +346,35 @@ const ADMIN_TOOLS: &[Tool] = &[
         "Choose which provider and model answer `caption` (the `immediate` slot) and which answer \
          `batch` (the `batch` slot).",
         || {
+            // The schema is built on every listing, so the providers that exist right now are the
+            // choices, and a person picks one rather than typing a name to match. `model` lists
+            // every model of every provider; the Cockpit page narrows it to the picked provider's
+            // own list once one is chosen, which is its own concern and does not belong here.
+            let known = settings::all().map(|all| all.providers).unwrap_or_default();
+            let mut provider = json!({ "type": "string", "order": 2,
+                                        "description": "Which provider." });
+            if !known.is_empty() {
+                provider["oneOf"] = json!(known.iter().map(|p| json!({ "const": p.provider })).collect::<Vec<_>>());
+            }
+            let mut models: Vec<&str> = known
+                .iter()
+                .flat_map(|p| p.immediate_models.iter().chain(&p.batch_models))
+                .map(String::as_str)
+                .collect();
+            models.sort_unstable();
+            models.dedup();
+            let mut model = json!({ "type": "string", "order": 3,
+                                     "description": "One of that provider's models for this slot." });
+            if !models.is_empty() {
+                model["enum"] = json!(models);
+            }
             json!({
                 "type": "object",
                 "properties": {
-                    "slot": { "type": "string", "enum": ["immediate", "batch"],
+                    "slot": { "type": "string", "enum": ["immediate", "batch"], "order": 1,
                               "description": "Which slot to point." },
-                    "provider": { "type": "string", "description": "Which provider, by name." },
-                    "model": { "type": "string", "description": "One of that provider's models." },
+                    "provider": provider,
+                    "model": model,
                 },
                 "required": ["slot", "provider", "model"],
             })

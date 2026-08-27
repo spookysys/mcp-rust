@@ -26,13 +26,13 @@ pub fn reset_kind(ctx: &Ctx) -> Result<Out, String> {
     Ok(format!("`{}` is back to the shipped prompt and settings", kind.name).into())
 }
 
-fn models_of(ctx: &Ctx) -> Result<Option<Vec<String>>, String> {
-    match ctx.args.get("models") {
+fn models_of(ctx: &Ctx, field: &str) -> Result<Option<Vec<String>>, String> {
+    match ctx.args.get(field) {
         None => Ok(None),
         Some(value) => {
             let list = value
                 .as_array()
-                .ok_or("`models` must be a list of model names")?;
+                .ok_or_else(|| format!("`{field}` must be a list of model names"))?;
             Ok(Some(
                 list.iter()
                     .filter_map(|m| m.as_str().map(str::to_owned))
@@ -49,7 +49,8 @@ pub fn add_provider(ctx: &Ctx) -> Result<Out, String> {
         name,
         ctx.str("dialect")?,
         ctx.str("url")?,
-        models_of(ctx)?.ok_or("`models` is required: a list of model names")?,
+        models_of(ctx, "immediate_models")?.unwrap_or_default(),
+        models_of(ctx, "batch_models")?.unwrap_or_default(),
         ctx.opt_str("key"),
     )?;
     mcp::changed(mcp::STATUS);
@@ -57,13 +58,14 @@ pub fn add_provider(ctx: &Ctx) -> Result<Out, String> {
     Ok(format!("added the provider `{}`", name.trim()).into())
 }
 
-/// Change a provider's URL, key, or model list.
+/// Change a provider's URL, key, or model lists.
 pub fn update_provider(ctx: &Ctx) -> Result<Out, String> {
     let name = ctx.str("provider")?;
     let emptied = settings::update_provider(
         name,
         ctx.opt_str("url"),
-        models_of(ctx)?,
+        models_of(ctx, "immediate_models")?,
+        models_of(ctx, "batch_models")?,
         ctx.opt_str("key"),
     )?;
     mcp::changed(mcp::STATUS);
@@ -86,17 +88,40 @@ pub fn test_provider(ctx: &Ctx) -> Result<Out, String> {
     let provider = settings::find_provider(&all, name)
         .ok_or_else(|| format!("there is no provider `{name}`"))?;
     let model = ctx.str("model")?;
-    if !provider.models.iter().any(|m| m == model) {
+    // Whichever list the caller means to use it from: a model may be on one and not the other.
+    let batch = ctx
+        .args
+        .get("batch")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let slot = if batch { "batch" } else { "immediate" };
+    let offered = settings::models_for(provider, slot);
+    if !offered.iter().any(|m| m == model) {
         return Err(format!(
-            "`{model}` is not in `{}`'s model list ({})",
+            "`{model}` is not in `{}`'s {slot} model list ({})",
             provider.provider,
-            provider.models.join(", ")
+            offered.join(", ")
         ));
     }
-    match work::probe(provider, model) {
-        Ok(said) => Ok(format!("{}/{model} answered: {said}", provider.provider).into()),
-        Err(f) => Err(format!("{}: {}", f.class, f.message)),
+    let said = match work::probe(provider, model) {
+        Ok(said) => said,
+        Err(f) => return Err(format!("{}: {}", f.class, f.message)),
+    };
+    let answered = format!("{}/{model} answered: {said}", provider.provider);
+    if !batch {
+        return Ok(answered.into());
     }
+    // The batch half is reported as its own sentence rather than as a failure: the model answered,
+    // and a provider with no batch API is still perfectly good for `caption`.
+    Ok(match work::probe_batch(provider) {
+        Ok(()) => format!("{answered}\n\nIts batch API answered too, so `batch` can use it."),
+        Err(f) => format!(
+            "{answered}\n\nIts batch API did not answer ({}: {}), so this provider serves \
+             `caption` but not `batch`.",
+            f.class, f.message
+        ),
+    }
+    .into())
 }
 
 /// Remove a provider, unless it still has open batches nobody collected.

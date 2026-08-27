@@ -37,7 +37,12 @@ pub struct Provider {
     pub provider: String,
     pub dialect: String,
     pub url: String,
-    pub models: Vec<String>,
+    /// The models this provider answers `caption` with.
+    pub immediate_models: Vec<String>,
+    /// The models it takes through its batch API, which is a different endpoint and often a
+    /// different, shorter list - and empty for a provider with no batch API at all, such as
+    /// OpenRouter today. The `batch` slot can only name one of these.
+    pub batch_models: Vec<String>,
 }
 
 /// What one slot names: which provider and which model answer that slot's calls.
@@ -62,30 +67,49 @@ pub struct Settings {
 /// The settings, once read. `None` means not read yet, not that there are none.
 static SETTINGS: Mutex<Option<Settings>> = Mutex::new(None);
 
-/// The settings as they are now, read on first use.
-pub fn all() -> Result<Settings, String> {
-    let mut cached = mcp::lock(&SETTINGS, "the settings");
-    if let Some(known) = cached.as_ref() {
-        return Ok(known.clone());
+/// Load the file into the cache if nothing is there yet. The journal level is a setting, so the
+/// gate follows the file from the first read on; an unknown word stays at `info` and shows as a
+/// problem on the card.
+fn ensure_loaded(cached: &mut Option<Settings>) -> Result<(), String> {
+    if cached.is_some() {
+        return Ok(());
     }
     let loaded = match store::load(&xdg::config("mediacaption")?, FILE)? {
-        None => Settings::default(),
+        // No file yet, so nobody has removed anything and nobody has chosen anything: a fresh
+        // install starts set up. Nothing is written here - a read never writes - so this stands
+        // again on each start until the first change a person makes saves it.
+        None => fresh(),
         Some(saved) => Settings::from_json(&saved)?,
     };
-    // The journal level is a setting, so the gate follows the file from the first read on. An
-    // unknown word stays at `info` and shows as a problem on the card.
     if let Some(level) = loaded.journal.as_deref().and_then(journal::Level::parse) {
         journal::set(level);
     }
-    *cached = Some(loaded.clone());
-    Ok(loaded)
+    *cached = Some(loaded);
+    Ok(())
 }
 
-/// Write the settings and refresh the cache. The caller pushes the status card afterwards.
-fn write(settings: &Settings) -> Result<(), String> {
+/// The settings as they are now, read on first use.
+pub fn all() -> Result<Settings, String> {
+    let mut cached = mcp::lock(&SETTINGS, "the settings");
+    ensure_loaded(&mut cached)?;
+    Ok(cached.as_ref().expect("just loaded above").clone())
+}
+
+/// Read the settings, run `change` on a clone, and on success save that clone to disk and put it
+/// in the cache - all under the one lock, so two admin calls can never interleave a read from one
+/// with a write from the other. That interleaving is a real bug this replaces: `all()` and the old
+/// `write()` each took the lock only for their own moment, so a slower call's write could silently
+/// overwrite a faster one's, once observed live when `add_provider` outlived an `update_slot` and
+/// put the slot back to unset. `change` sees the settings a person or an agent is acting on right
+/// now, not a snapshot that might already be stale by the time it finishes.
+fn edit<T>(change: impl FnOnce(&mut Settings) -> Result<T, String>) -> Result<T, String> {
+    let mut cached = mcp::lock(&SETTINGS, "the settings");
+    ensure_loaded(&mut cached)?;
+    let mut settings = cached.as_ref().expect("just loaded above").clone();
+    let result = change(&mut settings)?;
     store::save(&xdg::config("mediacaption")?, FILE, &settings.to_json())?;
-    *mcp::lock(&SETTINGS, "the settings") = Some(settings.clone());
-    Ok(())
+    *cached = Some(settings);
+    Ok(result)
 }
 
 impl Settings {
@@ -93,7 +117,8 @@ impl Settings {
         let mut out = json!({
             "kinds": Value::Object(self.kinds.clone()),
             "providers": self.providers.iter().map(|p| json!({
-                "provider": p.provider, "dialect": p.dialect, "url": p.url, "models": p.models,
+                "provider": p.provider, "dialect": p.dialect, "url": p.url,
+                "immediate_models": p.immediate_models, "batch_models": p.batch_models,
             })).collect::<Vec<_>>(),
         });
         let mut slots = json!({});
@@ -109,16 +134,39 @@ impl Settings {
         out
     }
 
+    /// One list of names off a saved provider, or `None` when the key is not there at all.
+    fn names_of(entry: &Value, key: &str) -> Option<Vec<String>> {
+        Some(
+            entry
+                .get(key)?
+                .as_array()?
+                .iter()
+                .filter_map(|m| m.as_str().map(str::to_owned))
+                .collect(),
+        )
+    }
+
     /// Read the settings back. A provider missing a required field is an error, never a default:
     /// a guessed URL is a guessed place to send a person's files.
     fn from_json(value: &Value) -> Result<Settings, String> {
         let mut providers = Vec::new();
-        for entry in value
-            .get("providers")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or_default()
-        {
+        // No `providers` key at all means nobody has touched the list, so the seeded ones stand,
+        // and the seeded slots with them unless the file named its own. An empty list is a person's
+        // own doing and stays empty: every file this daemon writes carries the key, so a provider
+        // removed cannot come back.
+        let saved = match value.get("providers").and_then(Value::as_array) {
+            None => {
+                let named = Settings::from_rest(value);
+                return Ok(Settings {
+                    providers: seeded(),
+                    immediate: named.immediate.or_else(|| seeded_slot(SEEDED_IMMEDIATE)),
+                    batch: named.batch.or_else(|| seeded_slot(SEEDED_BATCH)),
+                    ..named
+                });
+            }
+            Some(list) => list,
+        };
+        for entry in saved {
             let text = |key: &str| -> Result<String, String> {
                 entry
                     .get(key)
@@ -130,13 +178,14 @@ impl Settings {
                 provider: text("provider")?,
                 dialect: text("dialect")?,
                 url: text("url")?,
-                models: entry
-                    .get("models")
-                    .and_then(Value::as_array)
-                    .ok_or("a saved provider has no `models` list")?
-                    .iter()
-                    .filter_map(|m| m.as_str().map(str::to_owned))
-                    .collect(),
+                // A file from before the lists were split carries one `models`, which both kinds of
+                // call used; it becomes both lists, so nothing a person set up stops working.
+                immediate_models: Settings::names_of(entry, "immediate_models")
+                    .or_else(|| Settings::names_of(entry, "models"))
+                    .unwrap_or_default(),
+                batch_models: Settings::names_of(entry, "batch_models")
+                    .or_else(|| Settings::names_of(entry, "models"))
+                    .unwrap_or_default(),
             };
             if !DIALECTS.contains(&provider.dialect.as_str()) {
                 return Err(format!(
@@ -149,6 +198,15 @@ impl Settings {
             providers.push(provider);
         }
 
+        Ok(Settings {
+            providers,
+            ..Settings::from_rest(value)
+        })
+    }
+
+    /// Everything but the providers, which are read separately because a missing list is seeded
+    /// rather than empty.
+    fn from_rest(value: &Value) -> Settings {
         let slot = |name: &str| -> Option<Slot> {
             let entry = value.get("slots")?.get(name)?;
             Some(Slot {
@@ -157,20 +215,99 @@ impl Settings {
             })
         };
 
-        Ok(Settings {
+        Settings {
             kinds: value
                 .get("kinds")
                 .and_then(Value::as_object)
                 .cloned()
                 .unwrap_or_default(),
-            providers,
+            providers: Vec::new(),
             immediate: slot("immediate"),
             batch: slot("batch"),
             journal: value
                 .get("journal")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
-        })
+        }
+    }
+}
+
+/// What a fresh install starts with, so that the first thing a person does here is paste a key
+/// rather than look up three base URLs and a model name.
+///
+/// The models are named, not left blank: a working pair beats an empty list a person has to fill in
+/// before anything works at all. They do go stale - a model retired at the provider becomes a name
+/// that fails when it is asked - and the cure is the same either way, `update_provider` with the
+/// name that replaced it. `batch_models` is empty where the provider has no batch API, which is how
+/// the `batch` slot knows not to offer it.
+const SEEDED: &[(&str, &str, &str, &[&str], &[&str])] = &[
+    (
+        "OpenRouter",
+        "openai",
+        "https://openrouter.ai/api/v1",
+        &["openrouter/free", "deepseek/deepseek-v4-flash-vision-exp", "xiaomi/mimo-v2.5"],
+        &[],
+    ),
+    (
+        "OpenAI",
+        "openai",
+        "https://api.openai.com/v1",
+        &["gpt-5.6-luna"],
+        &["gpt-5.6-luna"],
+    ),
+    (
+        "Gemini",
+        "gemini",
+        "https://generativelanguage.googleapis.com/v1beta",
+        &["gemini-3.7-flash"],
+        &["gemini-3.7-flash"],
+    ),
+];
+
+/// Where the two slots point on a fresh install: `caption` at a provider with no batch API but a
+/// cheap model, and `batch` at one whose batch API works.
+const SEEDED_IMMEDIATE: (&str, &str) = ("OpenRouter", "xiaomi/mimo-v2.5");
+const SEEDED_BATCH: (&str, &str) = ("Gemini", "gemini-3.7-flash");
+
+fn seeded() -> Vec<Provider> {
+    SEEDED
+        .iter()
+        .map(
+            |(provider, dialect, url, immediate, batch)| Provider {
+                provider: (*provider).to_owned(),
+                dialect: (*dialect).to_owned(),
+                url: (*url).to_owned(),
+                immediate_models: immediate.iter().map(|m| (*m).to_owned()).collect(),
+                batch_models: batch.iter().map(|m| (*m).to_owned()).collect(),
+            },
+        )
+        .collect()
+}
+
+fn seeded_slot((provider, model): (&str, &str)) -> Option<Slot> {
+    Some(Slot {
+        provider: provider.to_owned(),
+        model: model.to_owned(),
+    })
+}
+
+/// The whole of a fresh install: the providers and both slots, with no key anywhere. A person who
+/// pastes one key into one provider can caption with it and nothing else to set up.
+fn fresh() -> Settings {
+    Settings {
+        providers: seeded(),
+        immediate: seeded_slot(SEEDED_IMMEDIATE),
+        batch: seeded_slot(SEEDED_BATCH),
+        ..Settings::default()
+    }
+}
+
+/// The models a slot may name: a provider serves `caption` and `batch` from different endpoints,
+/// and often from different lists.
+pub fn models_for<'a>(provider: &'a Provider, slot: &str) -> &'a [String] {
+    match slot {
+        "batch" => &provider.batch_models,
+        _ => &provider.immediate_models,
     }
 }
 
@@ -289,9 +426,9 @@ pub fn slot(which: &str) -> Result<(Provider, String), String> {
             chosen.provider
         ));
     };
-    if !provider.models.contains(&chosen.model) {
+    if !models_for(provider, which).contains(&chosen.model) {
         return Err(format!(
-            "the `{which}` slot names `{}`, which is not in `{}`'s model list any more; choose one with `update_slot`",
+            "the `{which}` slot names `{}`, which is not in `{}`'s {which} model list any more; choose one with `update_slot`",
             chosen.model, provider.provider
         ));
     }
@@ -317,7 +454,8 @@ pub fn describe() -> Value {
         .iter()
         .map(|p| {
             let mut out = json!({
-                "provider": p.provider, "dialect": p.dialect, "url": p.url, "models": p.models,
+                "provider": p.provider, "dialect": p.dialect, "url": p.url,
+                "immediate_models": p.immediate_models, "batch_models": p.batch_models,
             });
             // `key` only when the keyring answered: an account with no key and a keyring that will
             // not say are different states, and reporting the second as the first tells a person to
@@ -334,7 +472,7 @@ pub fn describe() -> Value {
         .iter()
         .map(|kind| {
             let effective = effective(kind, &settings, &mut problems);
-            let mut out = json!({ "kind": kind.name });
+            let mut out = json!({ "kind": kind.name, "takes": kind.takes });
             for (field, value) in &effective.values {
                 out[*field] = json!(value);
             }
@@ -344,22 +482,28 @@ pub fn describe() -> Value {
         })
         .collect();
 
+    // A slot is one of exactly two, always listed even before a person has pointed it anywhere -
+    // like a kind, and unlike a provider, its picker offers nothing to add.
     let mut slots = Vec::new();
     for (name, chosen) in [("immediate", &settings.immediate), ("batch", &settings.batch)] {
-        let Some(chosen) = chosen else { continue };
-        match find_provider(&settings, &chosen.provider) {
-            Some(provider) if provider.models.contains(&chosen.model) => slots.push(json!({
-                "slot": name, "provider": provider.provider, "model": chosen.model,
-            })),
-            Some(provider) => problems.push(format!(
-                "the `{name}` slot names `{}`, which is not in `{}`'s model list",
-                chosen.model, provider.provider
-            )),
-            None => problems.push(format!(
-                "the `{name}` slot names `{}`, which is not a provider",
-                chosen.provider
-            )),
+        let mut out = json!({ "slot": name });
+        if let Some(chosen) = chosen {
+            match find_provider(&settings, &chosen.provider) {
+                Some(provider) if models_for(provider, name).contains(&chosen.model) => {
+                    out["provider"] = json!(provider.provider);
+                    out["model"] = json!(chosen.model);
+                }
+                Some(provider) => problems.push(format!(
+                    "the `{name}` slot names `{}`, which is not in `{}`'s {name} model list",
+                    chosen.model, provider.provider
+                )),
+                None => problems.push(format!(
+                    "the `{name}` slot names `{}`, which is not a provider",
+                    chosen.provider
+                )),
+            }
         }
+        slots.push(out);
     }
 
     if let Some(word) = &settings.journal {
@@ -384,94 +528,92 @@ pub fn describe() -> Value {
 /// the default removes the override, so `changed` on the card stays honest. Returns the fields
 /// changed, for the reply.
 pub fn update_kind(kind: &'static Kind, args: &Value) -> Result<Vec<String>, String> {
-    let mut settings = all()?;
-    let mut overrides = settings
-        .kinds
-        .get(kind.name)
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let mut touched = Vec::new();
-
-    // The rate in force after this change, settled first because the bitrate table depends on it.
-    let mut problems = Vec::new();
-    let standing = effective(kind, &settings, &mut problems);
-    let rate = args
-        .get("sample_rate")
-        .and_then(Value::as_i64)
-        .unwrap_or_else(|| {
-            standing
-                .values
-                .iter()
-                .find(|(name, _)| *name == "sample_rate")
-                .map(|(_, v)| *v)
-                .unwrap_or(0)
-        });
-
-    if let Some(prompt) = args.get("prompt") {
-        let prompt = prompt
-            .as_str()
-            .ok_or("`prompt` must be text")?;
-        if prompt == kind.prompt {
-            overrides.remove("prompt");
-        } else {
-            overrides.insert("prompt".to_owned(), json!(prompt));
-        }
-        touched.push("prompt".to_owned());
-    }
-    for (field, default) in kind.fields {
-        let Some(value) = args.get(*field) else {
-            continue;
-        };
-        let value = value
-            .as_i64()
-            .ok_or_else(|| format!("`{field}` must be a whole number"))?;
-        prepare::check(field, value, rate)?;
-        if value == *default {
-            overrides.remove(*field);
-        } else {
-            overrides.insert((*field).to_owned(), json!(value));
-        }
-        touched.push((*field).to_owned());
-    }
-    // A field the kind does not have is refused by name, so a caller learns the shape rather than
-    // silently changing nothing.
-    for (key, _) in args.as_object().map(Map::iter).into_iter().flatten() {
-        let known = key == "kind"
-            || key == "prompt"
-            || kind.fields.iter().any(|(name, _)| name == key);
-        if !known {
-            return Err(format!(
-                "`{}` has no `{key}` setting; it has {}",
-                kind.name,
-                kind.fields
-                    .iter()
-                    .map(|(name, _)| *name)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
-        }
-    }
-    if touched.is_empty() {
-        return Err("nothing to change: give `prompt` or a setting".to_owned());
-    }
-
-    if overrides.is_empty() {
-        settings.kinds.remove(kind.name);
-    } else {
-        settings
+    edit(|settings| {
+        let mut overrides = settings
             .kinds
-            .insert(kind.name.to_owned(), Value::Object(overrides));
-    }
-    write(&settings)?;
-    Ok(touched)
+            .get(kind.name)
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut touched = Vec::new();
+
+        // The rate in force after this change, settled first because the bitrate table depends on it.
+        let mut problems = Vec::new();
+        let standing = effective(kind, settings, &mut problems);
+        let rate = args
+            .get("sample_rate")
+            .and_then(Value::as_i64)
+            .unwrap_or_else(|| {
+                standing
+                    .values
+                    .iter()
+                    .find(|(name, _)| *name == "sample_rate")
+                    .map(|(_, v)| *v)
+                    .unwrap_or(0)
+            });
+
+        if let Some(prompt) = args.get("prompt") {
+            let prompt = prompt.as_str().ok_or("`prompt` must be text")?;
+            if prompt == kind.prompt {
+                overrides.remove("prompt");
+            } else {
+                overrides.insert("prompt".to_owned(), json!(prompt));
+            }
+            touched.push("prompt".to_owned());
+        }
+        for (field, default) in kind.fields {
+            let Some(value) = args.get(*field) else {
+                continue;
+            };
+            let value = value
+                .as_i64()
+                .ok_or_else(|| format!("`{field}` must be a whole number"))?;
+            prepare::check(field, value, rate)?;
+            if value == *default {
+                overrides.remove(*field);
+            } else {
+                overrides.insert((*field).to_owned(), json!(value));
+            }
+            touched.push((*field).to_owned());
+        }
+        // A field the kind does not have is refused by name, so a caller learns the shape rather
+        // than silently changing nothing.
+        for (key, _) in args.as_object().map(Map::iter).into_iter().flatten() {
+            let known =
+                key == "kind" || key == "prompt" || kind.fields.iter().any(|(name, _)| name == key);
+            if !known {
+                return Err(format!(
+                    "`{}` has no `{key}` setting; it has {}",
+                    kind.name,
+                    kind.fields
+                        .iter()
+                        .map(|(name, _)| *name)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+        }
+        if touched.is_empty() {
+            return Err("nothing to change: give `prompt` or a setting".to_owned());
+        }
+
+        if overrides.is_empty() {
+            settings.kinds.remove(kind.name);
+        } else {
+            settings
+                .kinds
+                .insert(kind.name.to_owned(), Value::Object(overrides));
+        }
+        Ok(touched)
+    })
 }
 
 /// Back to the shipped prompt and settings: remove the kind's overrides.
 pub fn reset_kind(kind: &'static Kind) -> Result<(), String> {
-    let mut settings = all()?;
-    settings.kinds.remove(kind.name);
-    write(&settings)
+    edit(|settings| {
+        settings.kinds.remove(kind.name);
+        Ok(())
+    })
 }
 
 /// Add a provider. The name must be new, the dialect one of the two, and the URL absolute; the key,
@@ -480,7 +622,8 @@ pub fn add_provider(
     name: &str,
     dialect: &str,
     url: &str,
-    models: Vec<String>,
+    immediate_models: Vec<String>,
+    batch_models: Vec<String>,
     key: Option<&str>,
 ) -> Result<(), String> {
     let name = name.trim();
@@ -494,20 +637,22 @@ pub fn add_provider(
         ));
     }
     net::http::Url::parse(url)?;
-    let mut settings = all()?;
-    if find_provider(&settings, name).is_some() {
-        return Err(format!("there is already a provider named `{name}`"));
-    }
-    if let Some(key) = key {
-        secret::save(SERVICE, name, &format!("mediacaption provider {name}"), key)?;
-    }
-    settings.providers.push(Provider {
-        provider: name.to_owned(),
-        dialect: dialect.to_owned(),
-        url: url.trim().to_owned(),
-        models,
-    });
-    write(&settings)
+    edit(|settings| {
+        if find_provider(settings, name).is_some() {
+            return Err(format!("there is already a provider named `{name}`"));
+        }
+        if let Some(key) = key {
+            secret::save(SERVICE, name, &format!("mediacaption provider {name}"), key)?;
+        }
+        settings.providers.push(Provider {
+            provider: name.to_owned(),
+            dialect: dialect.to_owned(),
+            url: url.trim().to_owned(),
+            immediate_models,
+            batch_models,
+        });
+        Ok(())
+    })
 }
 
 /// Change a provider's URL, key, or model list. A model removed from the list empties any slot
@@ -515,114 +660,140 @@ pub fn add_provider(
 pub fn update_provider(
     name: &str,
     url: Option<&str>,
-    models: Option<Vec<String>>,
+    immediate_models: Option<Vec<String>>,
+    batch_models: Option<Vec<String>>,
     key: Option<&str>,
 ) -> Result<Vec<&'static str>, String> {
-    let mut settings = all()?;
-    let stored = find_provider(&settings, name)
-        .ok_or_else(|| format!("there is no provider `{name}`"))?
-        .provider
-        .clone();
-    if let Some(key) = key {
-        secret::save(
-            SERVICE,
-            &stored,
-            &format!("mediacaption provider {stored}"),
-            key,
-        )?;
-    }
-    let entry = settings
-        .providers
-        .iter_mut()
-        .find(|p| p.provider == stored)
-        .expect("just found");
-    if let Some(url) = url {
-        net::http::Url::parse(url)?;
-        entry.url = url.trim().to_owned();
-    }
-    if let Some(models) = models {
-        entry.models = models;
-    }
-    let models = entry.models.clone();
-    let mut emptied = Vec::new();
-    for (slot_name, slot) in [("immediate", &mut settings.immediate), ("batch", &mut settings.batch)] {
-        let dangling = slot
-            .as_ref()
-            .is_some_and(|s| s.provider.eq_ignore_ascii_case(&stored) && !models.contains(&s.model));
-        if dangling {
-            *slot = None;
-            emptied.push(slot_name);
+    edit(|settings| {
+        let stored = find_provider(settings, name)
+            .ok_or_else(|| format!("there is no provider `{name}`"))?
+            .provider
+            .clone();
+        if let Some(key) = key {
+            secret::save(
+                SERVICE,
+                &stored,
+                &format!("mediacaption provider {stored}"),
+                key,
+            )?;
         }
-    }
-    write(&settings)?;
-    Ok(emptied)
+        let entry = settings
+            .providers
+            .iter_mut()
+            .find(|p| p.provider == stored)
+            .expect("just found");
+        if let Some(url) = url {
+            net::http::Url::parse(url)?;
+            entry.url = url.trim().to_owned();
+        }
+        if let Some(models) = immediate_models {
+            entry.immediate_models = models;
+        }
+        if let Some(models) = batch_models {
+            entry.batch_models = models;
+        }
+        // Each slot is checked against its own list, so dropping a model from the batch list
+        // empties the batch slot and leaves the immediate one alone.
+        let left = [entry.immediate_models.clone(), entry.batch_models.clone()];
+        let mut emptied = Vec::new();
+        for ((slot_name, slot), models) in [
+            ("immediate", &mut settings.immediate),
+            ("batch", &mut settings.batch),
+        ]
+        .into_iter()
+        .zip(left)
+        {
+            let dangling = slot.as_ref().is_some_and(|s| {
+                s.provider.eq_ignore_ascii_case(&stored) && !models.contains(&s.model)
+            });
+            if dangling {
+                *slot = None;
+                emptied.push(slot_name);
+            }
+        }
+        Ok(emptied)
+    })
 }
 
 /// Remove a provider, its key, and any slot naming it. The caller has already refused this while
 /// the provider has an open batch. Returns a note when the keyring could not be asked, so the
 /// reply can say the key may still be filed there.
 pub fn remove_provider(name: &str) -> Result<Option<String>, String> {
-    let mut settings = all()?;
-    let stored = find_provider(&settings, name)
-        .ok_or_else(|| format!("there is no provider `{name}`"))?
-        .provider
-        .clone();
-    // Clear the key only when the keyring says one is there. A keyring that cannot be asked must
-    // not stop the removal: the person is taking the provider away, and the note tells them what
-    // may be left behind.
-    let keyring = match secret::present(SERVICE, &stored) {
-        Ok(true) => secret::clear(SERVICE, &stored).err(),
-        Ok(false) => None,
-        Err(e) => Some(e),
-    };
-    if let Some(reason) = &keyring {
-        journal::warn!("remove_provider provider={stored} keyring not cleared: {reason}");
-    }
-    settings.providers.retain(|p| p.provider != stored);
-    for slot in [&mut settings.immediate, &mut settings.batch] {
-        if slot
-            .as_ref()
-            .is_some_and(|s| s.provider.eq_ignore_ascii_case(&stored))
-        {
-            *slot = None;
+    edit(|settings| {
+        let stored = find_provider(settings, name)
+            .ok_or_else(|| format!("there is no provider `{name}`"))?
+            .provider
+            .clone();
+        // Clear the key only when the keyring says one is there. A keyring that cannot be asked
+        // must not stop the removal: the person is taking the provider away, and the note tells
+        // them what may be left behind.
+        let keyring = match secret::present(SERVICE, &stored) {
+            Ok(true) => secret::clear(SERVICE, &stored).err(),
+            Ok(false) => None,
+            Err(e) => Some(e),
+        };
+        if let Some(reason) = &keyring {
+            journal::warn!("remove_provider provider={stored} keyring not cleared: {reason}");
         }
-    }
-    write(&settings)?;
-    Ok(keyring)
+        settings.providers.retain(|p| p.provider != stored);
+        for slot in [&mut settings.immediate, &mut settings.batch] {
+            if slot
+                .as_ref()
+                .is_some_and(|s| s.provider.eq_ignore_ascii_case(&stored))
+            {
+                *slot = None;
+            }
+        }
+        Ok(keyring)
+    })
 }
 
 /// Point a slot at a provider and one of its models.
 pub fn update_slot(which: &str, provider: &str, model: &str) -> Result<(), String> {
-    let mut settings = all()?;
-    let found = find_provider(&settings, provider)
-        .ok_or_else(|| format!("there is no provider `{provider}`"))?
-        .clone();
-    if !found.models.iter().any(|m| m == model) {
-        return Err(format!(
-            "`{model}` is not in `{}`'s model list ({})",
-            found.provider,
-            found.models.join(", ")
-        ));
-    }
-    let slot = Slot {
-        provider: found.provider,
-        model: model.to_owned(),
-    };
-    match which {
-        "immediate" => settings.immediate = Some(slot),
-        "batch" => settings.batch = Some(slot),
-        _ => return Err(format!("`{which}` is not a slot; the slots are immediate, batch")),
-    }
-    write(&settings)
+    edit(|settings| {
+        let found = find_provider(settings, provider)
+            .ok_or_else(|| format!("there is no provider `{provider}`"))?
+            .clone();
+        let offered = models_for(&found, which);
+        if !offered.iter().any(|m| m == model) {
+            return Err(if offered.is_empty() {
+                format!(
+                    "`{}` has no {which} models; add some to it first, or choose another provider",
+                    found.provider
+                )
+            } else {
+                format!(
+                    "`{model}` is not in `{}`'s {which} model list ({})",
+                    found.provider,
+                    offered.join(", ")
+                )
+            });
+        }
+        let slot = Slot {
+            provider: found.provider,
+            model: model.to_owned(),
+        };
+        match which {
+            "immediate" => settings.immediate = Some(slot),
+            "batch" => settings.batch = Some(slot),
+            _ => {
+                return Err(format!(
+                    "`{which}` is not a slot; the slots are immediate, batch"
+                ));
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Choose the journal level, applied at once and kept across restarts.
 pub fn set_journal(level: &str) -> Result<(), String> {
     let parsed = journal::Level::parse(level)
         .ok_or_else(|| format!("`{level}` is not a level; the levels are info, debug, trace"))?;
-    let mut settings = all()?;
-    settings.journal = Some(level.to_owned());
-    write(&settings)?;
+    edit(|settings| {
+        settings.journal = Some(level.to_owned());
+        Ok(())
+    })?;
     journal::set(parsed);
     Ok(())
 }

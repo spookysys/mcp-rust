@@ -78,11 +78,11 @@ page's convention: `add_<record>`, `update_<record>`, and a verb per button.
 |---|---|---|
 | `update_kind` | writes | `kind` (enum of the five), then any of `prompt`, `long_edge`, `quality`, `channels`, `sample_rate`, `bitrate`, `frames`. Only the fields given change. A field the kind does not have is refused by name (section 5 says which kind has which). |
 | `reset_kind` | writes | `kind`. Back to the shipped prompt and settings. |
-| `add_provider` | writes | `provider` (the name), `dialect` (enum `gemini`, `openai`), `url` (the base URL; the page fills the dialect's default), `key` (`"format": "password"`, optional), `models` (a list of model names). The key goes to the keyring, never into a file. |
-| `update_provider` | writes | `provider`, then any of `url`, `key`, `models`. A model removed from the list empties any slot that named it, and the reply says so. |
-| `test_provider` | reads, networked | `provider`, `model`. Sends one short text request and reports the answer or the failure class. Waits 20 s at most. |
+| `add_provider` | writes | `provider` (the name), `dialect` (enum `gemini`, `openai`), `url` (the base URL; the page fills the dialect's default), `immediate_models` and `batch_models` (lists of model names, one per slot, both optional: a provider is reachable without them, and a slot simply cannot name one whose list for that slot is empty), `key` (`"format": "password"`, optional). The key goes to the keyring, never into a file. |
+| `update_provider` | writes | `provider`, then any of `url`, `immediate_models`, `batch_models`, `key`. A model removed from a list empties the slot that named it - each slot is checked against its own list - and the reply says so. |
+| `test_provider` | reads, networked | `provider`, `model`, `batch` (default false). Sends one short text request and reports the answer or the failure class. Waits 20 s at most. With `batch`, the model is taken from the batch list rather than the immediate one, and the provider's batch API is asked for one listing afterwards: that spends nothing, and it is what says whether `batch` can use this provider at all. A provider that answers the chat path but has no batch API - OpenRouter today - passes the first half and fails the second, which is reported as a sentence rather than as a failure. |
 | `remove_provider` | destroys | `provider`. Refuses while the provider has an open batch, naming the count and `collect`: the provider holds paid answers nobody could fetch afterwards. Otherwise removes it, clears its key from the keyring, and empties any slot that named it. |
-| `update_slot` | writes | `slot` (enum `immediate`, `batch`), `provider`, `model`. The model must be in the provider's list. |
+| `update_slot` | writes | `slot` (enum `immediate`, `batch`), `provider`, `model`. The model must be in that slot's own list on the provider: `immediate_models` for `immediate`, `batch_models` for `batch`. |
 | `set_journal` | writes | `level` (enum `info`, `debug`, `trace`). How much the daemon writes to its journal (section 7); errors and warnings are always written. Stored with the settings, applied at once. |
 | `collect` | writes, networked | Starts a poll of every open batch now, behind its answer, and answers with the counts of providers and batches. What the polls find lands on the status card, which the page watches. The page's "Check batches" button. |
 | `list_work` | reads | Items by state: `batched`, `failed`, and the last `done`. For the page. Each also carries `asked`, `answered`, and `batch` when set, which a caption reply omits (section 4) but a person reading the page wants. |
@@ -674,7 +674,8 @@ A panic in a tool is a failed call, as everywhere in this repo. A poisoned lock 
            "music": {"bitrate": 96}},
  "providers": [{"provider": "Gemini", "dialect": "gemini",
                 "url": "https://generativelanguage.googleapis.com/v1beta",
-                "models": ["gemini-2.5-flash", "gemini-2.5-pro"]}],
+                "immediate_models": ["gemini-2.5-flash", "gemini-2.5-pro"],
+                "batch_models": ["gemini-2.5-flash"]}],
  "slots": {"immediate": {"provider": "Gemini", "model": "gemini-2.5-flash"},
            "batch":     {"provider": "Gemini", "model": "gemini-2.5-flash"}},
  "journal": "debug"}
@@ -682,7 +683,27 @@ A panic in a tool is a failed call, as everywhere in this repo. A poisoned lock 
 
 `kinds` holds only what a person changed; every other field is the shipped default, so a new
 default in a later release reaches everybody who did not override it, and `reset_kind` is "remove
-the entry". A missing file means every default and no provider; a missing `journal` means `info`.
+the entry". A missing `journal` means `info`.
+
+A provider keeps two model lists, because `caption` and `batch` are different endpoints and often
+take different models: `immediate_models` and `batch_models`. A slot may only name a model from its
+own list, and an empty `batch_models` is how a provider with no batch API at all - OpenRouter today
+- says so, which is what stops the `batch` slot being pointed at it. A file from before the split
+carries one `models`, and it becomes both lists, so nothing set up earlier stops working.
+
+**With no file at all, a fresh install is already set up, bar the keys.** Three providers are
+seeded - OpenRouter, OpenAI, and Gemini - each with its base URL, its dialect, and its models, and
+both slots are pointed at a pair that works: `immediate` at OpenRouter's `xiaomi/mimo-v2.5`, `batch`
+at Gemini's `gemini-3.7-flash`. OpenRouter's `batch_models` is empty because it has no batch API, so
+the `batch` slot will not offer it. The one thing missing is a key, which is the one thing this
+daemon will not invent.
+
+The model names do go stale, since a provider retires a model every few months, and a retired one
+becomes a name that fails when it is asked; `update_provider` with the name that replaced it is the
+cure, and it is the same cure whether the name was shipped here or typed by a person. Nothing is
+written until a person changes something, so the seeded settings stand again on each start until
+then; after that the file carries them, and a provider removed stays removed. A file whose
+`providers` is an empty list is a person's own doing and is left alone.
 
 Validation on read follows `mcps/imap/src/accounts.rs`, with one difference. A file that does not
 parse, or a provider with a required field missing, is an error naming the path, never an empty
@@ -770,10 +791,11 @@ Written as `<id>.new/` and renamed, so a directory that exists is complete. Prep
 today. `page()` builds a status card, one panel per kind of record the status lists, and a card per
 remaining tool, all from the schemas. So the page is decided by the status card and the tool names:
 
-- The status card lists `providers` (each with `provider`, `dialect`, `url`, `models`, and `key:
-  true|false` or `keyring: <reason>`), `kinds` (each with `kind`, its settings, its prompt, and
-  `changed`, the names of the fields that differ from the default), and `slots` (each with `slot`,
-  `provider`, `model`), plus `items` with counts per state, `totals` (`hits`, `asks`, `failures`, summed
+- The status card lists `providers` (each with `provider`, `dialect`, `url`, `immediate_models`,
+  `batch_models`, and `key: true|false` or `keyring: <reason>`), `kinds` (each with `kind`, its settings, its prompt, and
+  `changed`, the names of the fields that differ from the default), and `slots`, always the two of
+  them, each with `slot` and, once a person has pointed it somewhere, `provider` and `model`, plus
+  `items` with counts per state, `totals` (`hits`, `asks`, `failures`, summed
   over every row), `open_batches`, `journal` (the level
   in force), `problem` when the
   settings have a fault, and `ffmpeg` and `tesseract` (each checked at each read; a `which` is
@@ -785,11 +807,17 @@ remaining tool, all from the schemas. So the page is decided by the status card 
   `password`: the record says whether one is stored, and the form's password box always starts
   empty.
 - `providers` gets a panel with New (`add_provider`), the form for a picked one (`update_provider`),
-  and Test and Remove buttons. `kinds` gets a panel with the form (`update_kind`) and a Reset button.
-  `slots` gets a panel with the form (`update_slot`).
+  and a Remove button. `kinds` gets a panel with the form (`update_kind`) and a Reset button.
+  `slots` gets a panel with the form (`update_slot`) and a Test button: `test_provider` needs a
+  provider *and* a model, which is what that panel already has picked, so it has no panel of its
+  own and the page lists it in `own` to keep a second way in off the page.
 - `collect`, `list_work`, and `forget` go under the heading "Work" (`Tool::grouped("Work")`).
-- `set_journal` goes under the heading "Logging", and its card says where the journal is read:
-  Cockpit's own log viewer, or `journalctl --user -u mcp-mediacaption`.
+- `set_journal` goes under the heading "Logging", and its own description says what the levels mean
+  and where the journal is read, so that card needs nothing above it.
+- "Work" opens with a paragraph the page passes as `notes`, because what those tools are *for* is
+  about the group and no one tool can carry it: batches collect themselves behind later calls, so
+  in normal use there is nothing to press there at all, and nothing under that heading captions
+  anything or spends money.
 - The foot of the page lists what each door serves, as every page here does.
 
 Two small things in `ui/libs`: `form.ts` gains a `format: "multiline"` branch that renders a
@@ -942,7 +970,8 @@ for the tests and for nothing else.
 1. `--doors` lists `mcp-mediacaption` and `mcp-mediacaption-admin`, and binds nothing.
 2. The bare door has exactly `list_kinds`, `lookup`, `inspect`, `caption`, `batch`, `discard`; no
    tool is on both doors.
-3. The status card answers with no provider and no network, and reports `ffmpeg` and `tesseract`; with the fake
+3. The status card answers on a fresh install and with no network, showing the three seeded
+   providers with their models and both slots pointed, and reports `ffmpeg` and `tesseract`; with the fake
    hung, `lookup` and the status card still answer within a second, and so does `lookup` on an
    item a `caption` call is asking the fake about.
 4. Kinds: `list_kinds` shows the five with their defaults and the bitrate table; `update_kind`
@@ -954,8 +983,12 @@ for the tests and for nothing else.
 5. Providers: `add_provider` with models; `update_slot` fills a slot and the card shows it;
    `update_slot` with a model not on the list is refused; `update_provider` that drops the chosen
    model empties the slot and says so; `remove_provider` with an open batch is refused naming
-   `collect`; `remove_provider` otherwise empties the slot; a name typed in another case reaches the
-   same provider.
+   `collect`; `remove_provider` otherwise empties the slot and leaves the seeded three; a name typed
+   in another case reaches the same provider. Each slot takes a model from its own list: the batch
+   slot refuses an immediate-only model and the other way round, dropping a model from one list
+   empties only that slot, and a provider with an empty `batch_models` cannot be named by the batch
+   slot at all. Two admin calls at once, on their own connections, both
+   survive: one reading before the other wrote used to overwrite it.
 6. `caption`, `image`, against the fake `openai`: the request carried one `image_url` data URL of
    `image/jpeg`, the prompt last, and `max_completion_tokens`; the reply is `done` with the caption,
    the path echoed, and a `sha256` equal to `sha256sum` of the file; the parts directory is gone; a
@@ -1028,8 +1061,8 @@ for the tests and for nothing else.
     restart of the daemon. At `trace`, the whole journal of a `caption` run contains neither the
     caption text, nor the prompt, nor any base64 of the parts.
 
-Then: `cargo xtask install mediacaption`, open the Cockpit page, add a real Gemini provider with
-its key and a model, choose it for both slots, and
+Then: `cargo xtask install mediacaption`, open the Cockpit page, paste a key into one of the three
+seeded providers - the slots already name one - and
 `echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"caption","arguments":{"kind":"image","path":"/home/.../photo.jpg"}}}' | mcpcat mediacaption`.
 `cargo xtask verify mediacaption` checks both clients connect and list the tools.
 
