@@ -814,6 +814,12 @@ fn caption_checks_the_batch_before_paying_twice() {
 #[test]
 fn a_refused_connection_is_retried_and_a_timeout_is_not() {
     // Refused twice, then served: the waits are 2 s and 8 s, so the caption lands after ~10 s.
+    //
+    // The refusal has to outlast preparation, because `caption` prepares before it asks and the
+    // window starts before both. It is 6 s rather than the two waits' 2 s, so that the second
+    // attempt is still refused however long ffmpeg and tesseract take: at 3 s the window closed
+    // during preparation on a machine where an image takes over a second, the second attempt was
+    // served, and only one wait happened.
     let daemon = daemon();
     let fake = Fake::start();
     fake.on("POST", "/chat/completions", 200, &openai_answer("Patience.", "stop"));
@@ -822,7 +828,7 @@ fn a_refused_connection_is_retried_and_a_timeout_is_not() {
     agent.open();
     let mdir = scratch().join("media-t8a");
     let red = media(&mdir, "red.png", &["-f", "lavfi", "-i", "color=c=red:s=64x64", "-frames:v", "1"]);
-    fake.refuse_for(std::time::Duration::from_secs(3));
+    fake.refuse_for(std::time::Duration::from_secs(6));
     let began = std::time::Instant::now();
     let answered = agent.tool("caption", json!({ "kind": "image", "path": red.to_str().expect("UTF-8") }));
     assert_eq!(answered["result"]["structuredContent"]["state"], "done", "{answered}");
