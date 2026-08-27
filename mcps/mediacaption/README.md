@@ -476,8 +476,8 @@ PDF `document` skips this: it goes to the model unchanged, already carrying its 
 
 | kind | takes | parts | settings, with the shipped defaults |
 |---|---|---|---|
-| `image` | anything ffmpeg decodes as a picture; of an animation, the first frame | `image.jpg` | `long_edge` 1024 px, `quality` 80 |
-| `document` | a PDF, or a picture | a PDF is `document.pdf`, unchanged; a picture is `page.jpg` | `long_edge` 2048 px, `quality` 85, so text stays legible |
+| `image` | anything ffmpeg decodes as a picture; of an animation, the first frame | `image.jpg` | `long_edge` 512 px, `quality` 80 |
+| `document` | a PDF, or a picture | a PDF is `document.pdf`, unchanged; a picture is `page.jpg` | `long_edge` 1024 px, `quality` 85, so text stays legible |
 | `speech` | anything with an audio stream | `audio.mp3` | `channels` 1, `sample_rate` 16000 Hz, `bitrate` 32 kbit/s |
 | `music` | anything with an audio stream | `audio.mp3` | `channels` 1, `sample_rate` 24000 Hz, `bitrate` 64 kbit/s. Gemini documents that it downsamples audio to 16 kbit/s and combines the channels into one whatever you send, so stereo at 96 kbit/s costs bytes and buys nothing. Raise it for a model that listens better |
 | `video` | anything with a video stream that is a moving picture; an album cover attached to an MP3 (`attached_pic`) does not count | `frame-1.jpg` to `frame-N.jpg`, plus `audio.mp3` when there is an audio stream | `frames` 5, `long_edge` 640 px, `quality` 75, and for the audio `channels` 1, `sample_rate` 16000, `bitrate` 32 |
@@ -998,7 +998,7 @@ for the tests and for nothing else.
 9. Preparation: a 2 s video with sound yields five frames under 640 px and an `audio.mp3`, with the
    frame instants inside the clip; a 0.2 s clip yields one frame; an MP3 with a cover picture under
    `video` is `rejected`, "no moving picture"; a picture under `document` yields `page.jpg` at most
-   2048 px with `-q:v` mapped from 85; a text file under `image` is `rejected` at step `prepare`;
+   1024 px with `-q:v` mapped from 85; a text file under `image` is `rejected` at step `prepare`;
    `quality` 1 and 100 give `-q:v` 31 and 2.
 10. Three connections at once on the same new item: `caption` with the path, `batch` with the
     path, and `lookup` with the hash. The fake holds its answer for 500 ms. The fake is reached

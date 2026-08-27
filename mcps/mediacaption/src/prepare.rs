@@ -25,7 +25,7 @@ pub const KINDS: &[Kind] = &[
     Kind {
         name: "image",
         takes: "anything ffmpeg decodes as a picture; of an animation, the first frame",
-        fields: &[("long_edge", 1024), ("quality", 80)],
+        fields: &[("long_edge", 512), ("quality", 80)],
         prompt: "Describe this image for a search index. Write three short paragraphs. 1: what is \
                  in the picture: the subject, the setting, the people by role rather than name, the \
                  objects, and the time of day if you can tell. 2: the mood and the style: the \
@@ -36,7 +36,7 @@ pub const KINDS: &[Kind] = &[
     Kind {
         name: "document",
         takes: "a PDF, or a picture of a page",
-        fields: &[("long_edge", 2048), ("quality", 85)],
+        fields: &[("long_edge", 1024), ("quality", 85)],
         prompt: "Summarise this document for a search index. Say what it is (a letter, an invoice, \
                  a contract, an article, a form), who it is from and to, and what it is about. List \
                  every date, amount, reference number, and name in it. Then give a one-paragraph \
@@ -324,8 +324,8 @@ mod tests {
         let kind = kind_named("document");
         let parts = prepare(kind, &picture, kind.fields, &scratch.path("parts")).expect("a page");
         assert_eq!(parts[0].name, "page.jpg");
-        assert_eq!(parts[0].width, Some(2048), "{:?}", parts[0]);
-        assert_eq!(parts[0].height, Some(1152), "{:?}", parts[0]);
+        assert_eq!(parts[0].width, Some(1024), "{:?}", parts[0]);
+        assert_eq!(parts[0].height, Some(576), "{:?}", parts[0]);
     }
 
     /// A file ffmpeg cannot decode is rejected, and the failed attempt leaves no directory.

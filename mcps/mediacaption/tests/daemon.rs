@@ -235,7 +235,7 @@ fn a_kind_is_edited_within_its_ranges_and_reset() {
             .iter()
             .find(|k| k["kind"] == "image")
             .expect("image");
-        assert_eq!(image["long_edge"], 1024, "{listed}");
+        assert_eq!(image["long_edge"], 512, "{listed}");
         assert_eq!(image["quality"], 80, "{listed}");
         assert!(image["prompt"].as_str().expect("a prompt").contains("search index"));
         let tables = &listed["result"]["structuredContent"];
@@ -263,7 +263,7 @@ fn a_kind_is_edited_within_its_ranges_and_reset() {
         assert_eq!(reset["result"]["isError"], false, "{reset}");
         let card = admin.resource("mcp://status");
         let image = kind_on_card(&card, "image");
-        assert_eq!(image["long_edge"], 1024, "{card}");
+        assert_eq!(image["long_edge"], 512, "{card}");
         assert_eq!(image["changed"], json!([]), "{card}");
 
         // An unknown kind is refused naming the five, wherever it arrives.
@@ -1305,7 +1305,7 @@ fn inspect_returns_the_record_and_never_the_bytes() {
     assert_eq!(inspected["result"]["isError"], false, "{inspected}");
     let record = &inspected["result"]["structuredContent"]["items"][0];
     assert!(record["prompt"].as_str().expect("the prompt").contains("search index"));
-    assert_eq!(record["settings"]["long_edge"], 1024, "{record}");
+    assert_eq!(record["settings"]["long_edge"], 512, "{record}");
     let part = &record["parts"][0];
     assert_eq!(part["name"], "image.jpg", "{record}");
     assert!(part["bytes"].as_u64().expect("bytes") > 0, "{record}");
