@@ -23,12 +23,27 @@ export interface Records {
     shows?: string;
     /** The tool that adds one, behind the picker's first entry. Leave it out for a fixed set. */
     add?: string;
+    /**
+     * Open on that "New" entry rather than on the first record. Off by default, because a panel
+     * over things a person keeps is usually opened to read or change one of them, and the add form
+     * unfolds itself over the page for a record nobody asked to make. Set it where adding is what
+     * a person came to do.
+     */
+    startsNew?: boolean;
     /** The tool that changes the picked one. Its form is filled from the record. */
     update?: string;
     /** A tool for the picked record, as a button beside the picker. */
     actions?: string[];
-    /** An action's field whose valid values are the picked record's own list; see `Under.choices`. */
-    choices?: Record<string, string>;
+    /**
+     * The tool that resets the picked record to its shipped default, run from a button beside the
+     * update form's own submit button rather than up with `actions` - it is another ending for that
+     * form, not an act on the whole record the way Remove is.
+     */
+    reset?: string;
+    /** The update form hides a field the picked record does not carry; see `Under.sparse`. */
+    sparse?: boolean;
+    /** A record field shown as a one-line caption under the picker, such as what a kind takes. */
+    hint?: string;
 }
 
 /** Draw one panel. `tools` is the door's listing, and `status` what `mcp://status` reported. */
@@ -49,13 +64,21 @@ export function recordPanel(
         records().find((record) => String(record[spec.key]) === select.value) ?? {};
     const options = () => {
         const was = select.value;
+        const list = records();
+        // Before the first fill, the select has no options and `was` is only ever "". Starting
+        // there on the first record rather than "New" means opening the page shows what is already
+        // set up, unless the panel asked for "New"; either way it is the first draw that decides,
+        // so a person's own pick survives every later redraw.
+        const first = select.options.length === 0;
+        const start =
+            first && list.length && !spec.startsNew ? String(list[0][spec.key]) : was;
         fill(
             select,
-            spec.add ? el("option", { value: NEW, selected: was === NEW }, `New ${spec.key}`) : null,
-            ...records().map((record) =>
+            spec.add ? el("option", { value: NEW, selected: start === NEW }, `New ${spec.key}`) : null,
+            ...list.map((record) =>
                 el(
                     "option",
-                    { value: String(record[spec.key]), selected: String(record[spec.key]) === was },
+                    { value: String(record[spec.key]), selected: String(record[spec.key]) === start },
                     shown(record),
                 ),
             ),
@@ -64,12 +87,49 @@ export function recordPanel(
     options();
 
     const answer = el("p", { class: "answer" });
-    const under: Under = { key: spec.key, select, record: picked, answer, choices: spec.choices };
+    // A person just asked for this, unlike the push below, which may be about a record nobody here
+    // is looking at - so this always re-reads and always redraws, never holding back for an edit in
+    // progress the way the push does.
+    const refresh = () => {
+        mcp.resource(STATUS)
+            .then((latest) => {
+                status[spec.list] = latest?.[spec.list] ?? [];
+                select.dispatchEvent(new Event("change"));
+            })
+            .catch((e) => console.error(`${spec.list}: could not re-read after a change:`, e));
+    };
+    const under: Under = {
+        key: spec.key,
+        select,
+        record: picked,
+        answer,
+        sparse: spec.sparse,
+        refresh,
+    };
+
+    // What the picked record means, such as what a kind takes, right under the picker.
+    const hint = spec.hint ? el("p", { class: "hint" }) : null;
+    const showHint = () => {
+        if (hint) fill(hint, String(picked()[spec.hint!] ?? ""));
+    };
+    select.addEventListener("change", showHint);
+    showHint();
 
     const add = named(spec.add);
     const update = named(spec.update);
+    const reset = named(spec.reset);
     const adding = add ? toolForm(mcp, add, status, "open", undefined, `Add ${spec.key}`) : null;
-    const editing = update ? toolForm(mcp, update, status, "open", under, "Save changes") : null;
+    const editing = update
+        ? toolForm(
+              mcp,
+              update,
+              status,
+              "open",
+              under,
+              "Save changes",
+              reset ? { tool: reset, label: capital(reset.name.split("_")[0]) } : undefined,
+          )
+        : null;
     const buttons = el(
         "div",
         { class: "actions" },
@@ -97,6 +157,7 @@ export function recordPanel(
         { class: "card" },
         el("h2", {}, spec.title),
         el("div", { class: "pick" }, select, buttons),
+        hint,
         answer,
         adding,
         editing,
@@ -121,7 +182,9 @@ export function recordPanel(
 /** Every tool a panel names, which is what `page()` takes as `own`. */
 export function owned(...specs: Records[]): string[] {
     return specs.flatMap((spec) =>
-        [spec.add, spec.update, ...(spec.actions ?? [])].filter((name): name is string => !!name),
+        [spec.add, spec.update, spec.reset, ...(spec.actions ?? [])].filter(
+            (name): name is string => !!name,
+        ),
     );
 }
 

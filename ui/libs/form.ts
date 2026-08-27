@@ -21,10 +21,20 @@ export interface Under {
     /** The one line under the panel's buttons where a button's answer goes. */
     answer: HTMLElement;
     /**
-     * A field whose valid values are the picked record's own list, such as `{ model: "models" }` for
-     * a provider's model list. The panel declares this, because only it knows a record carries one.
+     * The picked records do not all have the same fields, such as one kind's settings against
+     * another's: a field absent from the picked record does not apply to it, and is left out of the
+     * form. Off by default, because most panels report every field on every record, set or not - an
+     * account with no `sent_folder` still has one to fill in, and hiding it would make that
+     * permanent. A required field and a password always show, since their absence never means that.
      */
-    choices?: Record<string, string>;
+    sparse?: boolean;
+    /**
+     * Re-read the picked record after one of its own tools succeeds, such as `reset_kind` handing a
+     * kind back its shipped settings. A kind picked before and after a reset is the same kind, so the
+     * picker never fires its own `change`, and without this the form would go on showing what a
+     * person typed rather than what the reset just put there.
+     */
+    refresh?: () => void;
 }
 
 /** How a tool is shown: folded under its title, open as the panel's own form, or as one button. */
@@ -35,6 +45,11 @@ export type Shape = "folded" | "open" | "button";
  * name. Under a picker, the picker's argument is not a field: it is read from the picker on submit,
  * and the other fields start from the picked record, again on every pick. `label` is the button's
  * text when the tool's title would read wrong on a button.
+ *
+ * `also`, on a folded or open form, is a second tool with no field of its own beyond the picker's
+ * argument, run from a plain button beside the first - `reset_kind` beside `update_kind`'s Apply,
+ * because resetting is another ending for that same form, not an act on the whole record the way a
+ * panel's own action buttons are.
  */
 export function toolForm(
     mcp: Mcp,
@@ -43,48 +58,62 @@ export function toolForm(
     shape: Shape = "folded",
     under?: Under,
     label?: string,
+    also?: { tool: Tool; label: string },
 ): HTMLElement {
     // A button under a panel answers on the panel's line, so the buttons' row keeps its shape.
     const answer = shape === "button" && under ? under.answer : el("p", { class: "answer" });
     const required = new Set(tool.inputSchema?.required ?? []);
-    // The daemon sends the properties in name order, so the schema cannot say which come first. The
-    // required ones do: they are the fields a person cannot skip.
-    // A schema arrives in name order. The required fields come first, because a person cannot skip
-    // them, and a field's own `order` decides the rest where a backend cared to say.
-    const properties = Object.entries(tool.inputSchema?.properties ?? {})
-        .filter(([name]) => name !== under?.key)
-        .sort(
-            ([a, one], [b, two]) =>
-                Number(required.has(b)) - Number(required.has(a)) ||
-                (one.order ?? 0) - (two.order ?? 0),
-        );
-    const schemas = Object.fromEntries(properties);
+    const all = Object.entries(tool.inputSchema?.properties ?? {}).filter(([name]) => name !== under?.key);
 
     // A button sits in a row of other buttons, so its field is the bare control with no label or
     // hint: the button's own title carries those, and the row stays one line tall.
     const compact = shape === "button";
     const fields = el("div", compact ? { class: "inline" } : {});
     let initial: Record<string, unknown> = {};
+    // Recomputed on every pick, because `sparse` makes which fields apply depend on the record.
+    let properties: [string, Schema][] = [];
+    let schemas: Record<string, Schema> = {};
     const render = () => {
         const preset = { ...status, ...under?.record() };
+        // A schema arrives in name order, so it cannot say which field comes first on its own. The
+        // required ones do, because a person cannot skip them; a field's own `order` decides the
+        // rest where a backend cared to say.
+        properties = all
+            .filter(
+                ([name, schema]) =>
+                    !under?.sparse ||
+                    required.has(name) ||
+                    schema.format === "password" ||
+                    name in preset,
+            )
+            .sort(
+                ([a, one], [b, two]) =>
+                    Number(required.has(b)) - Number(required.has(a)) ||
+                    (one.order ?? 0) - (two.order ?? 0),
+            );
+        schemas = Object.fromEntries(properties);
         initial = Object.fromEntries(
             properties.map(([name, schema]) => [name, start(schema, preset[name])]),
         );
         fill(
             fields,
-            ...properties.map(([name, schema]) => {
-                const choices = under?.choices?.[name] && preset[under.choices[name]];
-                const effective = Array.isArray(choices) ? { ...schema, enum: choices } : schema;
-                return compact
-                    ? input(name, effective, required.has(name), initial[name])
-                    : field(name, effective, required.has(name), initial[name]);
-            }),
+            ...properties.map(([name, schema]) =>
+                compact
+                    ? input(name, schema, required.has(name), initial[name])
+                    : field(name, schema, required.has(name), initial[name]),
+            ),
         );
     };
     render();
     under?.select.addEventListener("change", render);
 
     const title = tool.title ?? tool.name;
+    // A button already carries a short verb ("Reset"), and the running text is that same verb
+    // happening now ("Resetting..."), not the full title with its ending cut off ("Reset a
+    // kind..."). A folded or open form with no button `label` falls back to the title, which is
+    // already a phrase and reads fine as one, so only a bare one-word label is turned into one.
+    const base = label ?? title;
+    const busy = /^\S+$/.test(base) ? progressing(base) : base;
     const form = el("form", {
         onsubmit: (event: Event) => {
             event.preventDefault();
@@ -100,9 +129,15 @@ export function toolForm(
             // answer line says what is running, so a second click is neither possible nor needed.
             const button = form.querySelector("button[type=submit]") as HTMLButtonElement | null;
             if (button) button.disabled = true;
-            say(answer, `${title}...`, false, true);
+            say(answer, `${busy}...`, false, true);
             mcp.call(tool.name, args)
-                .then(({ text, failed }) => say(answer, text, failed))
+                .then(({ text, failed }) => {
+                    say(answer, text, failed);
+                    // The picked record is the same record before and after, such as a kind before
+                    // and after `reset_kind`, so the picker fires no `change` of its own. Without
+                    // this the form would go on showing what a person typed, not what just landed.
+                    if (!failed) under?.refresh?.();
+                })
                 .catch((e) => say(answer, String(e), true))
                 .finally(() => {
                     if (button) button.disabled = false;
@@ -111,7 +146,7 @@ export function toolForm(
     });
 
     if (shape === "button") {
-        const button = el("button", { type: "submit" }, label ?? title);
+        const button = el("button", { type: "submit" }, base);
         // A button that destroys something asks with a second click. The first changes the words, the
         // second submits and puts them back, and a click anywhere else puts them back too.
         if (tool.annotations?.destructiveHint) {
@@ -119,7 +154,7 @@ export function toolForm(
             const disarm = () => {
                 armed = false;
                 button.classList.remove("danger");
-                fill(button, label ?? title);
+                fill(button, base);
                 document.removeEventListener("click", away);
             };
             const away = (event: Event) => {
@@ -133,21 +168,41 @@ export function toolForm(
                 event.preventDefault();
                 armed = true;
                 button.classList.add("danger");
-                fill(button, `${label ?? title}?`);
+                fill(button, `${base}?`);
                 setTimeout(() => document.addEventListener("click", away), 0);
             });
         }
         fill(form, properties.length ? fields : null, button, under ? null : answer);
         return el("div", { class: "action", title: tool.description ?? "" }, form);
     }
+    const secondary = also
+        ? el("button", {
+              type: "button",
+              onclick: () => {
+                  const args = under ? { [under.key]: under.select.value } : {};
+                  say(answer, `${progressing(also.label)}...`, false, true);
+                  mcp.call(also.tool.name, args)
+                      .then(({ text, failed }) => {
+                          say(answer, text, failed);
+                          if (!failed) under?.refresh?.();
+                      })
+                      .catch((e) => say(answer, String(e), true));
+              },
+          }, also.label)
+        : null;
     fill(
         form,
         tool.description ? el("p", { class: "hint" }, tool.description) : null,
         fields,
         el(
-            "button",
-            { type: "submit", class: "primary" },
-            label ?? (properties.length ? "Apply" : "Run"),
+            "div",
+            { class: "row" },
+            el(
+                "button",
+                { type: "submit", class: "primary" },
+                label ?? (properties.length ? "Apply" : "Run"),
+            ),
+            secondary,
         ),
         answer,
     );
@@ -210,21 +265,25 @@ function same(a: unknown, b: unknown): boolean {
     return (a ?? undefined) === (b ?? undefined);
 }
 
+/**
+ * A checkbox with the key beside it. A boolean carries its name in the control itself, because a
+ * lone box says nothing about what ticking it does - which is also why `input` refuses one: on a
+ * button's line there is no label anywhere else to carry it.
+ */
+function check(name: string, initial: unknown): HTMLElement {
+    return el(
+        "label",
+        { class: "check" },
+        el("input", { name, type: "checkbox", checked: initial === true }),
+        el("span", {}, label(name)),
+    );
+}
+
 /** The key is the label, and the schema's sentence about it goes under the control. */
 function field(name: string, schema: Schema, required: boolean, initial: unknown): HTMLElement {
     const hint = schema.description ? el("p", { class: "hint" }, schema.description) : null;
     if (schema.type === "boolean") {
-        return el(
-            "div",
-            { class: "field" },
-            el(
-                "label",
-                { class: "check" },
-                el("input", { name, type: "checkbox", checked: initial === true }),
-                el("span", {}, label(name)),
-            ),
-            hint,
-        );
+        return el("div", { class: "field" }, check(name, initial), hint);
     }
     return el(
         "label",
@@ -236,6 +295,11 @@ function field(name: string, schema: Schema, required: boolean, initial: unknown
 }
 
 function input(name: string, schema: Schema, required: boolean, initial: unknown): HTMLElement {
+    // A boolean is a checkbox, never a box holding the word "false", which is what the fall-through
+    // below would otherwise make of it.
+    if (schema.type === "boolean") {
+        return check(name, initial);
+    }
     if (schema.enum) {
         return el(
             "select",
@@ -310,6 +374,31 @@ const EYE_OFF =
     '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" ' +
     'stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/>' +
     '<circle cx="12" cy="12" r="3"/><path d="M4 4l16 16"/></svg>';
+
+/**
+ * A bare verb's progress form: "Reset" while it runs is "Resetting". The set of one-word button
+ * labels here is small and fixed - the button names on the tools this file draws - so a table
+ * beats English's irregular doubling and dropped-e rules; a verb not yet in it falls back to a
+ * plain "ing" suffix, wrong for some verbs but never yet asked for one that needs it.
+ */
+const GERUNDS: Record<string, string> = {
+    add: "Adding",
+    change: "Changing",
+    check: "Checking",
+    choose: "Choosing",
+    collect: "Collecting",
+    forget: "Forgetting",
+    remove: "Removing",
+    reset: "Resetting",
+    run: "Running",
+    save: "Saving",
+    set: "Setting",
+    test: "Testing",
+};
+
+function progressing(verb: string): string {
+    return GERUNDS[verb.toLowerCase()] ?? `${verb}ing`;
+}
 
 /** Show a tool's answer, or that it is still running. Every tool here answers in JSON or in one sentence. */
 function say(answer: HTMLElement, text: string, failed: boolean, running = false): void {

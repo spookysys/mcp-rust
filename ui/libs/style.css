@@ -37,6 +37,9 @@ h3 { font-size: 1.125rem; margin: 0; }
 p { margin: 0 0 .75rem; }
 .muted, .hint, .empty { color: var(--subtle); }
 .hint { font-size: .875rem; }
+/* A card's opening paragraph: what its tools are for, before the first of them. Full size and full
+   colour, unlike a `.hint`, because it is read first rather than glanced at. */
+.note { margin-bottom: 1.25rem; max-width: 60ch; }
 
 .card, .problem { background: var(--card); border-radius: 16px; box-shadow: var(--shadow); margin-bottom: 1rem;
     padding: 1.5rem; }
@@ -108,8 +111,13 @@ details.tool > form { padding-bottom: .5rem; }
 .action form { align-items: center; display: flex; gap: .5rem; }
 .action .inline { display: contents; }
 .action .inline > input, .action .inline > select { max-width: 12rem; width: auto; }
+/* A checkbox on a button's line keeps its own name beside it and does not stretch. */
+.action .inline > label.check { white-space: nowrap; }
+.action .inline > label.check > input { width: auto; }
 /* The panel's answer line sits under the dropdown row and above the form. */
 .pick + .answer { margin: -.5rem 0 1.25rem; }
+/* A form's own submit button and its `also`, such as Apply beside Reset. */
+.row { align-items: center; display: flex; flex-wrap: wrap; gap: .5rem; }
 
 /* Buttons are PatternFly 6's: a filled primary, an outlined secondary. */
 button { background: transparent; border: 1px solid var(--brand); border-radius: 999px; color: var(--brand);
