@@ -24,6 +24,7 @@
 mod api;
 mod config;
 mod oauth;
+mod offered;
 mod tools;
 
 use mcp::{Door, Hints, Mcp, Tool, Value, json};
@@ -46,6 +47,45 @@ macro_rules! ask_first {
              it changes and where, then wait for a clear yes. \"ok\" or no objection is not a yes."
         )
     };
+}
+
+/// One switch of `offer_tools`: a position, with the person-facing name of each beside its value.
+fn switch_arg(order: u32, description: &str) -> Value {
+    json!({
+        "type": "string",
+        "description": description,
+        "order": order,
+        "oneOf": [
+            { "const": "off", "title": "Disabled" },
+            { "const": "on", "title": "Enabled, soft consent" },
+            { "const": "ask", "title": "Enabled, enforced consent" },
+        ],
+    })
+}
+
+/// What the drive door serves right now.
+///
+/// Asked for on each request, so a switch takes effect at once. Nothing here announces the change:
+/// the lib asks this again after every tool call and tells the drive door's clients when the answer
+/// moves.
+fn drive_tools() -> Vec<Tool> {
+    let offered = offered::offered();
+    DRIVE_TOOLS
+        .iter()
+        .filter_map(|tool| {
+            let switch = match tool.name {
+                "update_cell" => offered.writing,
+                "download_file" => offered.saving,
+                _ => offered::Switch::On,
+            };
+            if switch == offered::Switch::Off {
+                return None;
+            }
+            let mut tool = tool.clone();
+            tool.confirm = switch == offered::Switch::Ask;
+            Some(tool)
+        })
+        .collect()
 }
 
 /// The `file_id` argument every tool that addresses one file takes.
@@ -201,6 +241,32 @@ const ADMIN_TOOLS: &[Tool] = &[
     .titled("Test the connection")
     .doing(Hints::READS.networked()),
     Tool::new(
+        "offer_tools",
+        "Which of the Drive tools that change something an agent gets. `writing` covers \
+         `update_cell`. `saving` covers `download_file`. Each takes one of three values.\n\n\
+         `off` hides the tool. An agent does not see it, and a call to it fails.\n\n\
+         `on` is soft consent. The agent gets the tool, and the tool's own description tells it to \
+         show the person what it will do and to wait for a yes. Agents usually obey that. Nothing \
+         makes them.\n\n\
+         `ask` is enforced consent. The agent gets the tool, and it is marked so that the client \
+         must put every call to the person, whatever the agent decides. Claude Code obeys the mark \
+         today; other clients ignore it.\n\n\
+         This tool changes only the values you give it. The tools that only read are always offered.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "writing": switch_arg(1, "`update_cell`, which replaces what is in a spreadsheet cell. The old value is not kept anywhere this daemon can reach."),
+                    "saving": switch_arg(2, "`download_file`, which puts a copy of something from Drive on this machine's disk. It never writes over an existing file."),
+                },
+            })
+        },
+        tools::offer_tools,
+    )
+    .titled("Active consent")
+    .doing(Hints::WRITES)
+    .grouped("Safety"),
+    Tool::new(
         "set_service_account",
         "Act as a service account, which is the way that keeps working. Paste the whole JSON key file \
          Google gives you when you create a key for one. A service account has no consent screen and \
@@ -299,7 +365,7 @@ const ADMIN_TOOLS: &[Tool] = &[
 // are different audiences, and each door says its own, because a client that arrived at the admin door
 // should not be told to begin by searching files it cannot reach from there.
 const DOORS: &[Door] = &[
-    Door::new(None, DRIVE_TOOLS)
+    Door::asking(None, drive_tools)
         .described("gdrive MCP - files on Google Drive, for an agent")
         .instructing(
             "Files on Google Drive and the cells in a Google spreadsheet, read live rather than from \
@@ -343,7 +409,14 @@ impl Mcp for GDrive {
     /// and subscribes to it, so a status that signed in would make a slow network into a page that
     /// hangs.
     fn status() -> Value {
-        config::status()
+        let mut out = config::status();
+        // Under the names `offer_tools` takes, so the Cockpit form's switches start at the truth.
+        if let Some(switches) = offered::describe(offered::offered()).as_object() {
+            for (key, value) in switches {
+                out[key] = value.clone();
+            }
+        }
+        out
     }
 }
 

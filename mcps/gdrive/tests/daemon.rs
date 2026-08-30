@@ -107,6 +107,7 @@ fn the_admin_door_serves_the_account_and_nothing_else() {
         tool_names(&mut admin),
         [
             "test_connection",
+            "offer_tools",
             "set_service_account",
             "set_client",
             "set_account",
@@ -135,6 +136,87 @@ fn neither_door_can_call_the_other_ones_tools() {
     assert_eq!(
         admin.tool("search_files", json!({ "query": "roof" }))["error"]["message"],
         "no such tool: search_files"
+    );
+}
+
+/// The two tools that change something can be hidden, offered with the question forced, or offered
+/// plainly, and the reads are never touched by any of it.
+///
+/// Three positions rather than a switch, because "off" and "ask" are different answers to different
+/// worries: one is "an agent should not have this at all", the other is "it may, if the person says
+/// so each time".
+#[test]
+fn the_tools_that_change_something_can_be_hidden_forced_or_offered_plainly() {
+    let daemon = daemon();
+    let mut drive = daemon.connect();
+    drive.open();
+    // The lib tells a door's clients when its list moves, and this is the door whose list moves.
+    drive.wants_list_changes();
+    let mut admin = daemon.door("admin");
+    admin.open();
+
+    let marked = |conn: &mut Conn, name: &str| -> Option<mcp::Value> {
+        conn.list_all("tools/list", "tools")
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .map(|tool| tool["_meta"]["anthropic/requiresUserInteraction"].clone())
+    };
+
+    // The defaults, which differ on purpose: writing a cell cannot be undone, and saving a file
+    // reaches nobody.
+    assert_eq!(marked(&mut drive, "update_cell"), Some(json!(true)));
+    assert_eq!(marked(&mut drive, "download_file"), Some(mcp::Value::Null));
+
+    // Off takes the tool away entirely, so an agent does not see it and cannot call it.
+    admin.tool("offer_tools", json!({ "writing": "off", "saving": "off" }));
+    assert_eq!(marked(&mut drive, "update_cell"), None);
+    assert_eq!(marked(&mut drive, "download_file"), None);
+    assert_eq!(
+        drive.tool(
+            "update_cell",
+            json!({ "spreadsheet_id": "a", "cell": "A1", "value": "x" })
+        )["error"]["message"],
+        "no such tool: update_cell"
+    );
+
+    // On offers them with nothing forced; ask offers them with every call put to the person.
+    admin.tool("offer_tools", json!({ "writing": "on", "saving": "ask" }));
+    assert_eq!(marked(&mut drive, "update_cell"), Some(mcp::Value::Null));
+    assert_eq!(marked(&mut drive, "download_file"), Some(json!(true)));
+
+    // The reads were never in this, whatever the switches said.
+    for reading in ["search_files", "read_file", "read_sheet"] {
+        assert_eq!(
+            marked(&mut drive, reading),
+            Some(mcp::Value::Null),
+            "{reading} must be offered and unforced throughout"
+        );
+    }
+
+    // The card reports the positions under the names the tool takes, which is what lets the Cockpit
+    // form start at the truth instead of at a guess.
+    let status = admin.resource(mcp::STATUS);
+    assert_eq!(status["writing"], "on", "{status}");
+    assert_eq!(status["saving"], "ask", "{status}");
+
+    admin.tool("offer_tools", json!({ "writing": "ask", "saving": "on" }));
+}
+
+/// A position that is not one is refused by name, and nothing changes.
+#[test]
+fn a_switch_position_that_does_not_exist_is_refused_and_changes_nothing() {
+    let daemon = daemon();
+    let mut admin = daemon.door("admin");
+    admin.open();
+
+    let said = failure(&admin.tool("offer_tools", json!({ "writing": "maybe" })));
+    assert!(said.contains("`writing`"), "{said}");
+    assert!(said.contains("off, ask, or on"), "{said}");
+
+    let status = admin.resource(mcp::STATUS);
+    assert_eq!(
+        status["writing"], "ask",
+        "the default is untouched: {status}"
     );
 }
 

@@ -385,6 +385,14 @@ pub fn update_cell(ctx: &Ctx) -> Result<Out, String> {
 
 // ---- the admin door -------------------------------------------------------------------------------
 
+/// Change the switches for the Drive tools that change something. The lib announces the changed tool
+/// list to the drive door's connections on its own.
+pub fn offer_tools(ctx: &Ctx) -> Result<Out, String> {
+    let now = crate::offered::set(ctx.args)?;
+    mcp::changed(mcp::STATUS);
+    Ok(crate::offered::describe(now).into())
+}
+
 /// Set the service account this daemon acts as.
 pub fn set_service_account(ctx: &Ctx) -> Result<Out, String> {
     let given = ctx.str("key_file")?.trim();

@@ -1,0 +1,123 @@
+//! The switches for the Drive tools that change something.
+//!
+//! Each switch has three positions. `off` removes its tool from the drive door: a call then answers
+//! `no such tool`, the same as for a tool that never existed. `ask` offers the tool and marks it
+//! `anthropic/requiresUserInteraction`, so the client must put every call to the person; Claude Code
+//! enforces that, and other clients ignore it today. `on` offers the tool with no forced question.
+//! One value per action, so there is no impossible combination to guard against.
+//!
+//! The switches are settings, so they live in the config directory through [`mcp::store`]. The admin
+//! door's `offer_tools` changes them, and the status card reports them under the same names, so the
+//! Cockpit page shows a dropdown each with no page code. `mcps/imap` does the same, and the two are
+//! deliberately alike: a person who has learned one has learned the other.
+//!
+//! They do not start at the same position, and that is on purpose. `writing` starts at `ask` because
+//! it changes a spreadsheet on Google that this daemon cannot put back. `saving` starts at `on`
+//! because it writes a file into a folder on this machine, never over another file, and reaches
+//! nobody; a question in front of every download is the kind people learn to click past, and that
+//! habit gets paid for at the one that matters.
+
+use std::sync::Mutex;
+
+use mcp::{Value, json, store, xdg};
+
+const FILE: &str = "tools.json";
+
+/// One switch's position.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Switch {
+    /// The tool is not offered.
+    Off,
+    /// The tool is offered, and the client must ask the person before each call.
+    Ask,
+    /// The tool is offered, with no forced question.
+    On,
+}
+
+impl Switch {
+    fn parse(text: &str) -> Result<Switch, String> {
+        match text {
+            "off" => Ok(Switch::Off),
+            "ask" => Ok(Switch::Ask),
+            "on" => Ok(Switch::On),
+            other => Err(format!(
+                "`{other}` is not a switch position; use off, ask, or on"
+            )),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Switch::Off => "off",
+            Switch::Ask => "ask",
+            Switch::On => "on",
+        }
+    }
+}
+
+/// The switches, as they stand. A field's name here is the name `offer_tools` takes and the status
+/// reports, which is what lets the Cockpit form start at the truth.
+#[derive(Clone, Copy)]
+pub struct Offered {
+    /// `update_cell`, the only tool here that changes anything on Google.
+    pub writing: Switch,
+    /// `download_file`, which puts a copy of something from Drive on this machine's disk.
+    pub saving: Switch,
+}
+
+/// The switches, once read. `None` means the file has not been read yet.
+static CACHE: Mutex<Option<Offered>> = Mutex::new(None);
+
+/// The switches right now. The lib asks on every `tools/list` and `tools/call`, so this answers from
+/// memory after the first read. A file that will not parse answers with the defaults, because losing
+/// tools over a broken file would be a worse failure than offering them.
+pub fn offered() -> Offered {
+    let mut cached = mcp::lock(&CACHE, "the tool switches");
+    if let Some(known) = *cached {
+        return known;
+    }
+    let saved = xdg::config("gdrive")
+        .and_then(|dir| store::load(&dir, FILE))
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| json!({}));
+    let position = |key: &str, fallback: Switch| {
+        saved
+            .get(key)
+            .and_then(Value::as_str)
+            .and_then(|text| Switch::parse(text).ok())
+            .unwrap_or(fallback)
+    };
+    let read = Offered {
+        writing: position("writing", Switch::Ask),
+        saving: position("saving", Switch::On),
+    };
+    *cached = Some(read);
+    read
+}
+
+/// Change the switches named in `wanted` and keep the rest. A value that is not a position is an
+/// error naming the field, and nothing changes. Answers the new state.
+pub fn set(wanted: &Value) -> Result<Offered, String> {
+    let was = offered();
+    let pick = |key: &str, keep: Switch| match wanted.get(key).and_then(Value::as_str) {
+        None => Ok(keep),
+        Some(text) => Switch::parse(text).map_err(|e| format!("`{key}`: {e}")),
+    };
+    let now = Offered {
+        writing: pick("writing", was.writing)?,
+        saving: pick("saving", was.saving)?,
+    };
+    store::save(&xdg::config("gdrive")?, FILE, &describe(now))?;
+    *mcp::lock(&CACHE, "the tool switches") = Some(now);
+    Ok(now)
+}
+
+/// The switches as JSON, under the names `offer_tools` takes: the settings file, the tool's answer,
+/// and the status card's fields are the same shape on purpose.
+pub fn describe(offered: Offered) -> Value {
+    json!({
+        "writing": offered.writing.name(),
+        "saving": offered.saving.name(),
+    })
+}
