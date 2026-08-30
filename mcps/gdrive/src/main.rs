@@ -57,9 +57,9 @@ fn switch_arg(order: u32, description: &str) -> Value {
         "description": description,
         "order": order,
         "oneOf": [
-            { "const": "off", "title": "Disabled" },
-            { "const": "on", "title": "Enabled, soft consent" },
-            { "const": "ask", "title": "Enabled, enforced consent" },
+            { "const": "hidden", "title": "Not offered at all" },
+            { "const": "soft", "title": "Offered; the tool asks, nothing enforces it" },
+            { "const": "enforced", "title": "Offered; every call is put to you" },
         ],
     })
 }
@@ -79,13 +79,13 @@ fn drive_tools() -> Vec<Tool> {
                 "rename_file" | "move_file" | "create_folder" => offered.organising,
                 "trash_file" | "restore_file" => offered.trashing,
                 "download_file" => offered.downloading,
-                _ => offered::Switch::On,
+                _ => offered::Switch::Soft,
             };
-            if switch == offered::Switch::Off {
+            if switch == offered::Switch::Hidden {
                 return None;
             }
             let mut tool = tool.clone();
-            tool.confirm = switch == offered::Switch::Ask;
+            tool.confirm = switch == offered::Switch::Enforced;
             Some(tool)
         })
         .collect()
@@ -335,27 +335,28 @@ const ADMIN_TOOLS: &[Tool] = &[
         tools::test_connection,
     )
     .titled("Test the connection")
-    .doing(Hints::READS.networked()),
+    .doing(Hints::READS.networked())
+    .grouped("Other tools"),
     Tool::new(
         "offer_tools",
         "Which of the Drive tools that change something an agent gets. `writing` covers \
          `update_cell`; `organising` covers renaming, moving and making folders; `trashing` covers \
          the bin; `downloading` covers `download_file`. Each takes one of three values.\n\n\
-         `off` hides the tool. An agent does not see it, and a call to it fails.\n\n\
-         `on` is soft consent. The agent gets the tool, and the tool's own description tells it to \
-         show the person what it will do and to wait for a yes. Agents usually obey that. Nothing \
+         `hidden` does not offer the tool at all. An agent does not see it, and a call to it fails \
+         the way a call to a tool that never existed does.\n\n\
+         `soft` offers it, and leaves the asking to the tool's own description, which tells the \
+         agent to say what it is about to do and wait for a yes. Agents usually obey that. Nothing \
          makes them.\n\n\
-         `ask` is enforced consent. The agent gets the tool, and it is marked so that the client \
-         must put every call to the person, whatever the agent decides. Claude Code obeys the mark \
-         today; other clients ignore it.\n\n\
+         `enforced` offers it and marks it, so the client must put every call to the person whatever \
+         the agent decides. Claude Code obeys the mark today; other clients ignore it.\n\n\
          This tool changes only the values you give it. The tools that only read are always offered.",
         || {
             json!({
                 "type": "object",
                 "properties": {
                     "writing": switch_arg(1, "`update_cell`, which replaces what is in a spreadsheet cell. The old value is not kept anywhere this daemon can reach."),
-                    "organising": switch_arg(2, "`rename_file`, `move_file` and `create_folder`. The files are unchanged; somebody looking where they left one is who notices. Off by default."),
-                    "trashing": switch_arg(3, "`trash_file` and `restore_file`. Drive's bin keeps a file for thirty days, then removes it for good. Off by default."),
+                    "organising": switch_arg(2, "`rename_file`, `move_file` and `create_folder`. The files are unchanged; somebody looking where they left one is who notices. Not offered by default."),
+                    "trashing": switch_arg(3, "`trash_file` and `restore_file`. Drive's bin keeps a file for thirty days, then removes it for good. Not offered by default."),
                     "downloading": switch_arg(4, "`download_file`, which puts a copy of something from Drive on this machine's disk. It never writes over an existing file."),
                 },
             })
@@ -419,7 +420,8 @@ const ADMIN_TOOLS: &[Tool] = &[
     )
     .titled("Forget the account")
     .doing(Hints::DESTROYS)
-    .confirming(),
+    .confirming()
+    .grouped("Other tools"),
 ];
 
 // `described` is the line systemd shows; `instructing` is what the model is told on connecting. They

@@ -115,14 +115,14 @@ fn a_switch_takes_the_risky_tools_off_the_mail_door_and_puts_them_back() {
     assert_eq!(mail.capabilities()["tools"]["listChanged"], true);
     assert_eq!(admin.capabilities()["tools"].get("listChanged"), None);
 
-    // A fresh daemon offers everything, with the switches at `ask`.
+    // A fresh daemon offers everything, with the switches at `enforced`.
     let before = tool_names(&mut mail);
     for tool in ["send", "reply", "forward", "delete", "move"] {
         assert!(before.contains(&tool.to_owned()), "{before:?}");
     }
-    assert_eq!(admin.resource(mcp::STATUS)["sending"], "ask");
+    assert_eq!(admin.resource(mcp::STATUS)["sending"], "enforced");
 
-    admin.text("offer_tools", json!({ "sending": "off" }));
+    admin.text("offer_tools", json!({ "sending": "hidden" }));
 
     let left = tool_names(&mut mail);
     for gone in ["send", "reply", "forward"] {
@@ -144,16 +144,16 @@ fn a_switch_takes_the_risky_tools_off_the_mail_door_and_puts_them_back() {
     // The mail door was told, unasked. Nothing in imap announces this; the lib noticed.
     assert_eq!(mail.seen("notifications/tools/list_changed").len(), 1);
     let status = admin.resource(mcp::STATUS);
-    assert_eq!(status["sending"], "off", "{status}");
-    assert_eq!(status["filing"], "ask", "{status}");
+    assert_eq!(status["sending"], "hidden", "{status}");
+    assert_eq!(status["filing"], "enforced", "{status}");
 
     // A value that is not a position changes nothing, and the answer names the field.
     let refused = admin.text("offer_tools", json!({ "sending": "maybe" }));
     assert!(refused.contains("sending"), "{refused}");
-    assert_eq!(admin.resource(mcp::STATUS)["sending"], "off");
+    assert_eq!(admin.resource(mcp::STATUS)["sending"], "hidden");
 
     // Put them back, for the next test and because that is the other half of the feature.
-    admin.text("offer_tools", json!({ "sending": "ask" }));
+    admin.text("offer_tools", json!({ "sending": "enforced" }));
     assert_eq!(tool_names(&mut mail).len(), before.len());
 }
 
@@ -181,11 +181,11 @@ fn the_consent_switch_puts_the_ask_marker_on_and_takes_it_off() {
         assert!(!confirming(&mut mail, free), "{free} asks");
     }
 
-    admin.text("offer_tools", json!({ "sending": "on" }));
+    admin.text("offer_tools", json!({ "sending": "soft" }));
     assert!(!confirming(&mut mail, "send"), "send still asks");
     assert!(confirming(&mut mail, "delete"), "delete stopped asking");
 
-    admin.text("offer_tools", json!({ "sending": "ask" }));
+    admin.text("offer_tools", json!({ "sending": "enforced" }));
     assert!(confirming(&mut mail, "send"), "send does not ask again");
 }
 

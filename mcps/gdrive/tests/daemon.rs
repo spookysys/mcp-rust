@@ -141,9 +141,9 @@ fn neither_door_can_call_the_other_ones_tools() {
 /// The two tools that change something can be hidden, offered with the question forced, or offered
 /// plainly, and the reads are never touched by any of it.
 ///
-/// Three positions rather than a switch, because "off" and "ask" are different answers to different
-/// worries: one is "an agent should not have this at all", the other is "it may, if the person says
-/// so each time".
+/// Three positions rather than a switch, because `hidden` and `enforced` answer different worries:
+/// one is "an agent should not have this at all", the other is "it may, if the person says so each
+/// time".
 #[test]
 fn the_tools_that_change_something_can_be_hidden_forced_or_offered_plainly() {
     let daemon = daemon();
@@ -169,7 +169,7 @@ fn the_tools_that_change_something_can_be_hidden_forced_or_offered_plainly() {
     // Off takes the tool away entirely, so an agent does not see it and cannot call it.
     admin.tool(
         "offer_tools",
-        json!({ "writing": "off", "downloading": "off" }),
+        json!({ "writing": "hidden", "downloading": "hidden" }),
     );
     assert_eq!(marked(&mut drive, "update_cell"), None);
     assert_eq!(marked(&mut drive, "download_file"), None);
@@ -184,7 +184,7 @@ fn the_tools_that_change_something_can_be_hidden_forced_or_offered_plainly() {
     // On offers them with nothing forced; ask offers them with every call put to the person.
     admin.tool(
         "offer_tools",
-        json!({ "writing": "on", "downloading": "ask" }),
+        json!({ "writing": "soft", "downloading": "enforced" }),
     );
     assert_eq!(marked(&mut drive, "update_cell"), Some(mcp::Value::Null));
     assert_eq!(marked(&mut drive, "download_file"), Some(json!(true)));
@@ -201,12 +201,12 @@ fn the_tools_that_change_something_can_be_hidden_forced_or_offered_plainly() {
     // The card reports the positions under the names the tool takes, which is what lets the Cockpit
     // form start at the truth instead of at a guess.
     let status = admin.resource(mcp::STATUS);
-    assert_eq!(status["writing"], "on", "{status}");
-    assert_eq!(status["downloading"], "ask", "{status}");
+    assert_eq!(status["writing"], "soft", "{status}");
+    assert_eq!(status["downloading"], "enforced", "{status}");
 
     admin.tool(
         "offer_tools",
-        json!({ "writing": "ask", "downloading": "on" }),
+        json!({ "writing": "enforced", "downloading": "soft" }),
     );
 }
 
@@ -252,7 +252,7 @@ fn moving_and_binning_are_not_offered_until_they_are_switched_on() {
 
     let reply = admin.tool(
         "offer_tools",
-        json!({ "trashing": "ask", "organising": "on" }),
+        json!({ "trashing": "enforced", "organising": "soft" }),
     );
     assert_eq!(
         reply["result"]["isError"], false,
@@ -282,7 +282,7 @@ fn moving_and_binning_are_not_offered_until_they_are_switched_on() {
 
     admin.tool(
         "offer_tools",
-        json!({ "trashing": "off", "organising": "off" }),
+        json!({ "trashing": "hidden", "organising": "hidden" }),
     );
 }
 
@@ -302,7 +302,7 @@ fn every_tool_behind_a_consent_switch_says_to_ask_first() {
     admin.open();
     admin.tool(
         "offer_tools",
-        json!({ "trashing": "on", "organising": "on", "downloading": "on", "writing": "on" }),
+        json!({ "trashing": "soft", "organising": "soft", "downloading": "soft", "writing": "soft" }),
     );
 
     let mut drive = daemon.connect();
@@ -342,7 +342,7 @@ fn every_tool_behind_a_consent_switch_says_to_ask_first() {
 
     admin.tool(
         "offer_tools",
-        json!({ "trashing": "off", "organising": "off", "downloading": "on", "writing": "ask" }),
+        json!({ "trashing": "hidden", "organising": "hidden", "downloading": "soft", "writing": "enforced" }),
     );
 }
 
@@ -355,11 +355,11 @@ fn a_switch_position_that_does_not_exist_is_refused_and_changes_nothing() {
 
     let said = failure(&admin.tool("offer_tools", json!({ "writing": "maybe" })));
     assert!(said.contains("`writing`"), "{said}");
-    assert!(said.contains("off, ask, or on"), "{said}");
+    assert!(said.contains("hidden, soft, or enforced"), "{said}");
 
     let status = admin.resource(mcp::STATUS);
     assert_eq!(
-        status["writing"], "ask",
+        status["writing"], "enforced",
         "the default is untouched: {status}"
     );
 }

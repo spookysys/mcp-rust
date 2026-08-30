@@ -31,33 +31,38 @@ use mcp::{Value, json, store, xdg};
 const FILE: &str = "tools.json";
 
 /// One switch's position.
+///
+/// The names say which is stricter, which the old ones did not: `on` and `ask` gave no hint that
+/// `ask` was the tighter of the two, or that `on` still expects the agent to ask.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Switch {
     /// The tool is not offered.
-    Off,
-    /// The tool is offered, and the client must ask the person before each call.
-    Ask,
-    /// The tool is offered, with no forced question.
-    On,
+    Hidden,
+    /// The tool is offered, and the client must put every call to the person.
+    Enforced,
+    /// The tool is offered, and the asking is left to its own description.
+    Soft,
 }
 
 impl Switch {
+    /// The old names are still read, because a settings file written before they changed is still
+    /// a person's choice. Only the new ones are written.
     fn parse(text: &str) -> Result<Switch, String> {
         match text {
-            "off" => Ok(Switch::Off),
-            "ask" => Ok(Switch::Ask),
-            "on" => Ok(Switch::On),
+            "hidden" | "off" => Ok(Switch::Hidden),
+            "enforced" | "ask" => Ok(Switch::Enforced),
+            "soft" | "on" => Ok(Switch::Soft),
             other => Err(format!(
-                "`{other}` is not a switch position; use off, ask, or on"
+                "`{other}` is not a switch position; use hidden, soft, or enforced"
             )),
         }
     }
 
     fn name(self) -> &'static str {
         match self {
-            Switch::Off => "off",
-            Switch::Ask => "ask",
-            Switch::On => "on",
+            Switch::Hidden => "hidden",
+            Switch::Enforced => "enforced",
+            Switch::Soft => "soft",
         }
     }
 }
@@ -101,10 +106,10 @@ pub fn offered() -> Offered {
             .unwrap_or(fallback)
     };
     let read = Offered {
-        writing: position("writing", Switch::Ask),
-        organising: position("organising", Switch::Off),
-        trashing: position("trashing", Switch::Off),
-        downloading: position("downloading", Switch::On),
+        writing: position("writing", Switch::Enforced),
+        organising: position("organising", Switch::Hidden),
+        trashing: position("trashing", Switch::Hidden),
+        downloading: position("downloading", Switch::Soft),
     };
     *cached = Some(read);
     read
