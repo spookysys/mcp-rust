@@ -376,7 +376,7 @@ const ACTS: &[Tool] = &[
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["list", "open", "select", "close"], "description": "Default list." },
-                    "index": { "type": "integer", "description": "Which tab, as numbered in the list. Needed by select and close." },
+                    "tab": { "type": "string", "description": "Which tab, by the `tab` id this tool listed. Needed by select and close. Not a position: Chrome does not keep the tabs in the order it lists them." },
                     "url": { "type": "string", "description": "Where a new tab should open. Default a blank page." },
                 },
             })

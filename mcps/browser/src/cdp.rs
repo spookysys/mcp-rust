@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mcp::{Value, json};
 
@@ -29,6 +29,12 @@ use crate::ws;
 /// Every command here is one round trip to a program on this machine, so a second would do for almost
 /// all of them. It is a minute because `Page.navigate` is on this path, and a slow site is not a fault.
 const PATIENCE: Duration = Duration::from_secs(60);
+
+/// How often to look up from waiting for a reply, to see whether a dialog is what is holding it.
+const GLANCE: Duration = Duration::from_millis(20);
+
+/// The one command a page blocked on a dialog can still answer, because it is the one that unblocks it.
+const UNBLOCK: &str = "Page.handleJavaScriptDialog";
 
 /// How many console lines and network records to keep.
 ///
@@ -241,8 +247,10 @@ pub struct Cdp {
     writer: Mutex<ws::Writer>,
     next_id: AtomicI64,
     waiting: Arc<Mutex<HashMap<i64, SyncSender<Value>>>>,
-    /// The tab that [`Cdp::page`] commands go to. Empty until the first attach.
-    session: Mutex<String>,
+    /// The session [`Cdp::page`] commands carry, and the tab it belongs to. Empty until the first
+    /// attach. Both are kept because they answer different questions: Chrome wants the session on a
+    /// command, and a caller listing the tabs wants to know which tab that is.
+    session: Mutex<(String, String)>,
     pub events: Arc<Events>,
     /// False once the reader has seen the connection end, so a later command fails at once rather
     /// than waiting a minute for a reply that cannot come.
@@ -284,7 +292,7 @@ impl Cdp {
             writer: Mutex::new(writer),
             next_id: AtomicI64::new(0),
             waiting,
-            session: Mutex::new(String::new()),
+            session: Mutex::new((String::new(), String::new())),
             events,
             alive,
         })
@@ -296,10 +304,24 @@ impl Cdp {
     }
 
     /// Send a command to the tab this connection is driving.
+    ///
+    /// A page showing an `alert` or a `confirm` has its renderer stopped, so it answers nothing until
+    /// somebody presses a button. Every command sent to one would wait out the full minute and then
+    /// fail with a timeout, which says nothing about what is wrong. So a dialog that is already open
+    /// is refused here, at once, with the message that tells a caller what to do about it.
     pub fn page(&self, method: &str, params: Value) -> Result<Value, String> {
-        let session = hold(&self.session, "the attached tab").clone();
+        let session = hold(&self.session, "the attached tab").0.clone();
         if session.is_empty() {
             return Err("no tab is attached yet".to_owned());
+        }
+        if method != UNBLOCK
+            && let Some(waiting) = self.events.dialog()
+        {
+            return Err(format!(
+                "the page is waiting on a {} that says \"{}\", and answers nothing until it is dealt \
+                 with. Call `handle_dialog` first.",
+                waiting.kind, waiting.message
+            ));
         }
         self.send(method, params, Some(&session))
     }
@@ -308,6 +330,11 @@ impl Cdp {
     /// from "that command failed".
     pub fn alive(&self) -> bool {
         self.alive.load(Ordering::Relaxed)
+    }
+
+    /// Which tab commands go to now, by Chrome's id for it.
+    pub fn driving(&self) -> String {
+        hold(&self.session, "the attached tab").1.clone()
     }
 
     /// Drive `target` from now on, and switch on the events this backend reads.
@@ -325,7 +352,7 @@ impl Cdp {
             .and_then(Value::as_str)
             .ok_or("Chrome attached to the tab without giving a session")?
             .to_owned();
-        *hold(&self.session, "the attached tab") = session;
+        *hold(&self.session, "the attached tab") = (session, target.to_owned());
 
         self.events.page_changed();
         for switch in [
@@ -359,17 +386,30 @@ impl Cdp {
             return Err(e);
         }
 
-        let reply = match rx.recv_timeout(PATIENCE) {
-            Ok(reply) => reply,
-            Err(RecvTimeoutError::Timeout) => {
+        // Not one long wait, because the command may be the very thing that stopped the page: a click
+        // whose handler calls `alert` blocks the renderer before Chrome answers the click. Waiting the
+        // full minute for a reply that cannot come would turn a dialog into a timeout.
+        let deadline = Instant::now() + PATIENCE;
+        let reply = loop {
+            match rx.recv_timeout(GLANCE) {
+                Ok(reply) => break reply,
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err("the browser has gone".to_owned());
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            if method != UNBLOCK && self.events.dialog().is_some() {
+                // The command went out and the page put a dialog up in front of it. There is nothing
+                // to report about the command itself, and the dialog is reported by whoever asked.
+                hold(&self.waiting, "the waiting commands").remove(&id);
+                return Ok(Value::Null);
+            }
+            if Instant::now() >= deadline {
                 hold(&self.waiting, "the waiting commands").remove(&id);
                 return Err(format!(
                     "the browser did not answer {method} within {} seconds",
                     PATIENCE.as_secs()
                 ));
-            }
-            Err(RecvTimeoutError::Disconnected) => {
-                return Err("the browser has gone".to_owned());
             }
         };
         if let Some(said) = reply.pointer("/error/message").and_then(Value::as_str) {

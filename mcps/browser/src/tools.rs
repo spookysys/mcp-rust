@@ -464,10 +464,12 @@ pub fn resize(ctx: &Ctx) -> Result<Out, String> {
 /// List the tabs, or open, switch to, or close one.
 pub fn tabs(ctx: &Ctx) -> Result<Out, String> {
     let doing = ctx.opt_str("action").unwrap_or("list").to_owned();
-    let index = ctx.args.get("index").and_then(Value::as_i64);
+    let wanted = ctx.opt_str("tab").map(str::to_owned);
     let url = ctx.opt_str("url").map(str::to_owned);
 
     config::with_browser(|session| {
+        // The tab this call closed, which Chrome may still be listing a moment later.
+        let mut closed: Option<String> = None;
         match doing.as_str() {
             "list" => {}
             "open" => {
@@ -484,32 +486,42 @@ pub fn tabs(ctx: &Ctx) -> Result<Out, String> {
                 session.refs.clear();
             }
             "select" | "close" => {
-                let wanted = index.ok_or_else(|| format!("`{doing}` needs an `index`"))?;
+                let target = wanted.ok_or_else(|| {
+                    format!("`{doing}` needs a `tab`, which is the id this tool listed")
+                })?;
                 let open = pages(&session.cdp)?;
-                let target = open
-                    .get(wanted.max(0) as usize)
-                    .and_then(|tab| tab["targetId"].as_str())
-                    .ok_or_else(|| {
-                        format!("there is no tab {wanted}; there are {} open", open.len())
-                    })?
-                    .to_owned();
+                if !open.iter().any(|tab| tab["targetId"] == target.as_str()) {
+                    return Err(format!(
+                        "there is no tab `{target}` any more. List the tabs again; one that was \
+                         open may have been closed since."
+                    ));
+                }
                 if doing == "close" {
+                    let was_driving = session.cdp.driving() == target;
                     session
                         .cdp
                         .browser("Target.closeTarget", json!({ "targetId": target }))?;
-                    // Closing the tab we were driving leaves nothing attached, so attach to
-                    // whatever is left rather than fail the next call.
-                    let left = pages(&session.cdp)?;
-                    let next = left
-                        .first()
-                        .and_then(|tab| tab["targetId"].as_str())
-                        .ok_or("that was the last tab, and the browser has none left")?
-                        .to_owned();
-                    session.cdp.attach(&next)?;
+                    closed = Some(target);
+                    // Only when the tab that went is the one we were driving. Closing a background
+                    // tab must leave the caller on the page they were on; moving them to another one
+                    // would make the handles they hold silently wrong.
+                    if was_driving {
+                        let left = pages(&session.cdp)?;
+                        let next = left
+                            .iter()
+                            .filter_map(|tab| tab["targetId"].as_str())
+                            // Chrome answers `closeTarget` before the tab is out of its list, so the
+                            // one just closed can still be in it. Attaching to that fails.
+                            .find(|id| Some(*id) != closed.as_deref())
+                            .ok_or("that was the last tab, and the browser has none left")?
+                            .to_owned();
+                        session.cdp.attach(&next)?;
+                        session.refs.clear();
+                    }
                 } else {
                     session.cdp.attach(&target)?;
+                    session.refs.clear();
                 }
-                session.refs.clear();
             }
             other => {
                 return Err(format!(
@@ -518,15 +530,25 @@ pub fn tabs(ctx: &Ctx) -> Result<Out, String> {
             }
         }
 
+        let driving = session.cdp.driving();
         let open = pages(&session.cdp)?;
+        // Each tab is named by its own id rather than by where it sits in this list. Chrome does not
+        // return them in the order they appear along the top, and the order it does return them in
+        // changes when a tab is opened, so a number read from one listing can name a different tab by
+        // the next call. Closing the wrong tab loses whatever was typed into it.
         let listed: Vec<Value> = open
             .iter()
-            .enumerate()
-            .map(|(at, tab)| {
+            .filter(|tab| tab["targetId"].as_str() != closed.as_deref())
+            .map(|tab| {
+                let id = tab["targetId"].as_str().unwrap_or("");
                 json!({
-                    "index": at,
+                    "tab": id,
                     "title": tab["title"].as_str().unwrap_or(""),
                     "url": tab["url"].as_str().unwrap_or(""),
+                    // The tab this connection is driving, by the id we attached to. Chrome's own
+                    // `attached` flag would say the same until somebody opens DevTools on a tab,
+                    // which attaches a second debugger and makes two tabs look current.
+                    "current": id == driving,
                 })
             })
             .collect();
@@ -637,11 +659,30 @@ fn described(
     depth: Option<usize>,
     did: Option<String>,
 ) -> Result<Out, String> {
+    let now = Stamp::now();
+    // A page showing a dialog has its renderer stopped, so it can neither finish loading nor describe
+    // itself. Asking anyway would fail, and the failure would hide what actually happened, which is
+    // that the page is waiting for somebody to press a button.
+    if let Some(dialog) = session.cdp.events.dialog() {
+        session.refs.clear();
+        return Ok(json!({
+            "did": did.unwrap_or_else(|| "The page opened a dialog.".to_owned()),
+            "dialog": {
+                "kind": dialog.kind,
+                "message": dialog.message,
+                "note": "The page is waiting and can do nothing else. Call `handle_dialog` to answer \
+                         it, then look at the page again.",
+            },
+            "now": tz::format(now),
+            "timezone": tz::here(now).0,
+        })
+        .into());
+    }
+
     settle(&session.cdp);
     let shot = snapshot::take(&session.cdp, depth)?;
     session.refs = shot.refs;
 
-    let now = Stamp::now();
     let mut out = json!({
         "url": shot.url,
         "title": shot.title,
@@ -652,15 +693,6 @@ fn described(
     });
     if let Some(did) = did {
         out["did"] = json!(did);
-    }
-    // A page waiting on a dialog answers nothing else until it is dealt with, so saying so here saves
-    // a caller from a run of tools that all time out.
-    if let Some(dialog) = session.cdp.events.dialog() {
-        out["dialog"] = json!({
-            "kind": dialog.kind,
-            "message": dialog.message,
-            "note": "The page is waiting. Call `handle_dialog` before anything else.",
-        });
     }
     Ok(out.into())
 }

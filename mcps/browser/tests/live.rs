@@ -256,3 +256,243 @@ fn a_browser_left_by_a_killed_daemon_does_not_block_the_next_one() {
 
     admin.text("stop_browser", json!({}));
 }
+
+/// A web server on a port of its own, so the tests can drive real HTTP.
+///
+/// A `data:` URL cannot exercise half of what this backend reports: it makes no requests, so there is
+/// nothing for `network_requests` to show, and it is one page, so there is nowhere to go back to. Forty
+/// lines of `TcpListener` buy both, and they run in this process, so a test never depends on a network.
+mod site {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    /// The first page: a link to the second, a form, a button that opens a dialog, and an image that
+    /// is not there, so there is a failed request to report.
+    const FIRST: &str = "<title>First</title><h1>The first page</h1>\
+<img src='/missing.png'>\
+<form><label>Name <input name=name></label><label>Town <input name=town></label></form>\
+<button onclick='alert(\"Are you sure?\")'>Ask</button>\
+<a href='/second'>Go to the second page</a>\
+<p id=slow></p>\
+<script>setTimeout(() => document.getElementById('slow').textContent = 'Ready now', 300)</script>";
+
+    const SECOND: &str = "<title>Second</title><h1>The second page</h1>";
+
+    /// Start the server and answer with the address to open.
+    pub fn start() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+        let at = format!("http://{}", listener.local_addr().expect("the address"));
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                std::thread::spawn(move || answer(stream));
+            }
+        });
+        at
+    }
+
+    fn answer(mut stream: TcpStream) {
+        let mut line = String::new();
+        if BufReader::new(&stream).read_line(&mut line).is_err() {
+            return;
+        }
+        let path = line.split_whitespace().nth(1).unwrap_or("/");
+        let (status, body) = match path {
+            "/second" => ("200 OK", SECOND),
+            // Asked for by the image on the first page, and refused, so there is one request that
+            // failed and one that did not.
+            "/missing.png" => ("404 Not Found", ""),
+            _ => ("200 OK", FIRST),
+        };
+        let reply = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(reply.as_bytes());
+    }
+}
+
+/// The tools a `data:` URL cannot reach: real requests, a second page, a form, a key, and a dialog.
+///
+/// One test again, because each one costs a cold Chrome start. Each assertion names the requirement it
+/// is about, so a failure says which of them broke.
+#[test]
+fn the_tools_that_need_a_real_site_work_against_one() {
+    if !have_chrome() {
+        eprintln!("skipped: no Chrome on this machine, and this backend drives one");
+        return;
+    }
+    let at = site::start();
+    let daemon = daemon();
+    let mut admin = daemon.door("admin");
+    admin.open();
+    admin.text(
+        "set_browser",
+        json!({ "headless": true, "profile": profile("site") }),
+    );
+
+    let mut page = daemon.connect();
+    page.open();
+    let opened = answer(&mut page, "navigate", json!({ "url": at.clone() }));
+    assert_eq!(opened["title"], "First", "{opened}");
+
+    // `wait_for` returns when the text arrives, rather than after the whole wait.
+    let waited = answer(
+        &mut page,
+        "wait_for",
+        json!({ "text": "Ready now", "seconds": 10 }),
+    );
+    assert!(
+        waited["page"].as_str().unwrap_or("").contains("Ready now"),
+        "{waited}"
+    );
+
+    // Real requests, with the one that failed marked as such. This is what a `data:` page cannot show.
+    let all = answer(&mut page, "network_requests", json!({}));
+    assert!(all["count"].as_i64().unwrap_or(0) >= 2, "{all}");
+    let bad = answer(
+        &mut page,
+        "network_requests",
+        json!({ "problems_only": true }),
+    );
+    assert_eq!(bad["count"], 1, "only the missing image failed: {bad}");
+    assert!(
+        bad["requests"][0]["url"]
+            .as_str()
+            .unwrap_or("")
+            .ends_with("/missing.png"),
+        "{bad}"
+    );
+
+    // Two fields in one call, and the values show up in the page that comes back.
+    let written = waited["page"].as_str().expect("the page").to_owned();
+    let name = handle(&written, "- textbox \"Name\"");
+    let town = handle(&written, "- textbox \"Town\"");
+    let filled = answer(
+        &mut page,
+        "fill_form",
+        json!({ "fields": [
+            { "ref": name, "value": "Ada" },
+            { "ref": town, "value": "Oslo" },
+        ] }),
+    );
+    let written = filled["page"].as_str().expect("the page").to_owned();
+    assert!(written.contains(r#"[value="Ada"]"#), "{written}");
+    assert!(written.contains(r#"[value="Oslo"]"#), "{written}");
+
+    // A dialog blocks the page, so the answer has to say so instead of waiting on a page that cannot
+    // reply. Then `handle_dialog` lets it go.
+    let asker = handle(&written, "- button");
+    let blocked = answer(&mut page, "click", json!({ "ref": asker }));
+    assert_eq!(
+        blocked["dialog"]["message"], "Are you sure?",
+        "a click that opened a dialog must say so: {blocked}"
+    );
+    let answered = answer(&mut page, "handle_dialog", json!({ "accept": true }));
+    assert!(
+        answered["did"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Are you sure?"),
+        "{answered}"
+    );
+
+    // A second page, and back again. `navigate_back` needs somewhere to go back to, which is why this
+    // test has two pages and the other one has none.
+    let link = handle(answered["page"].as_str().expect("the page"), "- link");
+    let second = answer(&mut page, "click", json!({ "ref": link }));
+    assert_eq!(second["title"], "Second", "{second}");
+    let back = answer(&mut page, "navigate_back", json!({}));
+    assert_eq!(back["title"], "First", "{back}");
+
+    // A key that types a character reaches the field that has the focus. `type` leaves the focus in
+    // the box it filled, so the exclamation mark lands on the end of what is there.
+    let written = back["page"].as_str().expect("the page").to_owned();
+    let name = handle(&written, "- textbox \"Name\"");
+    answer(&mut page, "type", json!({ "ref": name, "text": "Ada" }));
+    let typed = answer(&mut page, "press_key", json!({ "key": "!" }));
+    assert!(
+        typed["page"]
+            .as_str()
+            .unwrap_or("")
+            .contains(r#"[value="Ada!"]"#),
+        "the key never reached the field: {typed}"
+    );
+
+    // A script can be run on one element, where `this` is that element.
+    let name = handle(
+        typed["page"].as_str().expect("the page"),
+        "- textbox \"Name\"",
+    );
+    let read = answer(
+        &mut page,
+        "evaluate",
+        json!({ "script": "function () { return this.value }", "ref": name }),
+    );
+    assert_eq!(read["result"], "Ada!", "{read}");
+
+    // Resizing changes what the page itself measures, which is the point of it.
+    answer(&mut page, "resize", json!({ "width": 800, "height": 600 }));
+    let measured = answer(&mut page, "evaluate", json!({ "script": "innerWidth" }));
+    assert_eq!(measured["result"], 800, "{measured}");
+
+    // Tabs: open one, see two, switch back to the first, close the second, see one again.
+    let before: Vec<String> = answer(&mut page, "tabs", json!({}))["tabs"]
+        .as_array()
+        .expect("the tabs")
+        .iter()
+        .map(|tab| tab["tab"].as_str().expect("an id").to_owned())
+        .collect();
+    assert_eq!(before.len(), 1, "one tab to start with");
+    let first = before[0].clone();
+
+    let opened = answer(
+        &mut page,
+        "tabs",
+        json!({ "action": "open", "url": format!("{at}/second") }),
+    );
+    assert_eq!(opened["tabs"].as_array().map(Vec::len), Some(2), "{opened}");
+    let second = opened["tabs"]
+        .as_array()
+        .expect("the tabs")
+        .iter()
+        .find(|tab| tab["tab"] != first.as_str())
+        .expect("the new tab")["tab"]
+        .as_str()
+        .expect("an id")
+        .to_owned();
+
+    // A tab is named by its id, not by where it sits in the list: Chrome does not keep them in the
+    // order it lists them, so a number from one call can name a different tab by the next.
+    answer(
+        &mut page,
+        "tabs",
+        json!({ "action": "select", "tab": first }),
+    );
+    let where_now = answer(&mut page, "snapshot", json!({}));
+    assert_eq!(
+        where_now["title"], "First",
+        "selecting a tab must change which one the other tools act on: {where_now}"
+    );
+
+    let closed = answer(
+        &mut page,
+        "tabs",
+        json!({ "action": "close", "tab": second }),
+    );
+    assert_eq!(closed["tabs"].as_array().map(Vec::len), Some(1), "{closed}");
+    assert_eq!(
+        closed["tabs"][0]["tab"], first,
+        "the tab that was closed is the one that was named: {closed}"
+    );
+
+    // Closing a tab that was not the one being driven must leave the caller where they were. Moving
+    // them would make every handle they hold point into a page they are no longer on.
+    let still = answer(&mut page, "snapshot", json!({}));
+    assert_eq!(
+        still["title"], "First",
+        "closing a background tab moved the caller: {still}"
+    );
+
+    admin.text("stop_browser", json!({}));
+}
