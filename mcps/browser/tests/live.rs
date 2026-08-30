@@ -349,7 +349,23 @@ fn the_tools_that_need_a_real_site_work_against_one() {
 
     // Real requests, with the one that failed marked as such. This is what a `data:` page cannot show.
     let all = answer(&mut page, "network_requests", json!({}));
-    assert!(all["count"].as_i64().unwrap_or(0) >= 2, "{all}");
+    let asked: Vec<String> = all["requests"]
+        .as_array()
+        .expect("the requests")
+        .iter()
+        .filter_map(|request| request["url"].as_str().map(str::to_owned))
+        .collect();
+    // The page's own document request, which is the one a person means first by "what did this page
+    // ask for". Chrome sends it before it says the frame has navigated, so it is the request that a
+    // reset done at the wrong moment throws away.
+    assert!(
+        asked.iter().any(|url| url.trim_end_matches('/') == at),
+        "the page's own request is missing, so only what it went on to ask for was kept: {asked:?}"
+    );
+    assert!(
+        asked.iter().any(|url| url.ends_with("/missing.png")),
+        "{asked:?}"
+    );
     let bad = answer(
         &mut page,
         "network_requests",

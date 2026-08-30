@@ -83,6 +83,9 @@ pub struct Events {
     /// Requests in the order they started, each under the id Chrome uses to report on it later.
     requests: Mutex<Vec<(String, Request)>>,
     dialog: Mutex<Option<Dialog>>,
+    /// Chrome's id for the page load these records belong to, so one load is cleared for once and
+    /// not twice. See [`Events::starting`].
+    loader: Mutex<String>,
 }
 
 impl Events {
@@ -108,13 +111,38 @@ impl Events {
 
     /// Forget what the last page did.
     ///
-    /// Called when the main frame goes somewhere else. A console line from the page before is not
-    /// something a person asking about this one wants, and keeping them would make "what errors are
-    /// there" mean something different after every navigation.
+    /// A console line from the page before is not something a person asking about this one wants, and
+    /// keeping them would make "what errors are there" mean something different after every
+    /// navigation.
     fn page_changed(&self) {
         hold(&self.console, "the console records").clear();
         hold(&self.requests, "the network records").clear();
         *hold(&self.dialog, "the open dialog") = None;
+    }
+
+    /// A new page is loading: clear the records, unless this load already cleared them.
+    ///
+    /// Chrome announces one load twice over, and the two announcements are useful at different times.
+    /// The document's own request comes first, which is the only moment at which that request can be
+    /// kept; clearing at the second announcement instead threw away every page's own request, so
+    /// `example.com` reported that it had asked for nothing. But a page with no request at all - a
+    /// `data:` URL, `about:blank` - is announced only the second way, and without that the records of
+    /// the page before it would stay.
+    ///
+    /// So both announcements come here, and the loader id says whether this load has been seen. It is
+    /// the same id in both, and a different one for the next page.
+    fn starting(&self, loader: &str) -> bool {
+        if loader.is_empty() {
+            return false;
+        }
+        let mut current = hold(&self.loader, "the page being loaded");
+        if *current == loader {
+            return false;
+        }
+        *current = loader.to_owned();
+        drop(current);
+        self.page_changed();
+        true
     }
 
     fn say(&self, level: &str, text: String) {
@@ -142,7 +170,7 @@ impl Events {
             // Only the main frame counts. A page full of iframes navigates them constantly, and
             // clearing the records for each one would empty them while the person watched.
             "Page.frameNavigated" if params.pointer("/frame/parentId").is_none() => {
-                self.page_changed();
+                self.starting(&text("/frame/loaderId"));
             }
             "Runtime.consoleAPICalled" => {
                 let level = text("/type");
@@ -172,6 +200,12 @@ impl Events {
                 );
             }
             "Network.requestWillBeSent" => {
+                // A request whose id is also the loader id is the page's own document, so it is the
+                // first thing a new page does. Clearing here rather than later is what keeps it.
+                let loader = text("/loaderId");
+                if text("/requestId") == loader {
+                    self.starting(&loader);
+                }
                 let mut records = hold(&self.requests, "the network records");
                 if records.len() >= KEEP {
                     records.remove(0);
