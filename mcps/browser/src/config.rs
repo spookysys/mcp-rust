@@ -11,6 +11,7 @@
 //! person who wants the other one says so on the admin door.
 
 use std::path::PathBuf;
+use std::process::Child;
 use std::sync::Mutex;
 
 use mcp::{Value, json, store, xdg};
@@ -59,6 +60,11 @@ impl Settings {
 static SETTINGS: Mutex<Option<Settings>> = Mutex::new(None);
 /// The running browser, and what the last snapshot named.
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+/// A plain browser a person is signing in with, while one is open.
+///
+/// It and [`SESSION`] are never both filled: Chrome allows one process per profile, so opening one
+/// closes the other. Which of the two is open decides what the page door can do.
+static SIGNING_IN: Mutex<Option<Child>> = Mutex::new(None);
 
 /// A browser that is running, and the connection driving it.
 pub struct Session {
@@ -145,9 +151,61 @@ pub fn acting() -> bool {
     settings().map(|settings| settings.acting).unwrap_or(true)
 }
 
-/// Close the browser. The next tool call starts a new one.
+/// Close whichever browser is open. The next page tool starts a new automated one.
 pub fn stop() {
     *mcp::lock(&SESSION, "the browser session") = None;
+    if let Some(mut window) = mcp::lock(&SIGNING_IN, "the sign-in window").take() {
+        chrome::stop_group(window.id());
+        let _ = window.kill();
+        let _ = window.wait();
+    }
+}
+
+/// Whether a sign-in window is still open, forgetting it once the person has closed it.
+///
+/// Asked before anything touches the automated browser, because both want the same profile and
+/// Chrome gives it to one of them.
+pub fn signing_in() -> bool {
+    let mut slot = mcp::lock(&SIGNING_IN, "the sign-in window");
+    let Some(window) = slot.as_mut() else {
+        return false;
+    };
+    match window.try_wait() {
+        // Closed by the person, which is how this ends. The profile is free again.
+        Ok(Some(_)) => {
+            *slot = None;
+            false
+        }
+        Ok(None) => true,
+        // We cannot tell, so say it is still open: refusing a tool is recoverable, and starting a
+        // second Chrome on one profile is the failure this is here to prevent.
+        Err(_) => true,
+    }
+}
+
+/// Open a plain browser on this profile so a person can sign in by hand.
+pub fn sign_in(open: &str) -> Result<Settings, String> {
+    if signing_in() {
+        return Err(
+            "a sign-in window is already open on this profile. Finish there and close it."
+                .to_owned(),
+        );
+    }
+    let settings = settings()?;
+    // A window nobody can see is no use for signing in, and starting one would look like it had
+    // worked. Refusing here says which setting is in the way.
+    if settings.headless {
+        return Err(
+            "this browser is set to run without a window, so there would be nothing to sign in \
+             with. Turn that off with `set_browser` on the admin door first."
+                .to_owned(),
+        );
+    }
+    // The automated browser has to let the profile go first; Chrome allows one process per profile.
+    stop();
+    let window = chrome::plain(&settings, open)?;
+    *mcp::lock(&SIGNING_IN, "the sign-in window") = Some(window);
+    Ok(settings)
 }
 
 /// Run `work` against the browser, starting one if none is running.
@@ -156,6 +214,15 @@ pub fn stop() {
 /// person, or gone with a crash, is a normal thing to find, and a tool that answered "the browser is
 /// gone" would leave the caller with nothing to do but ask again.
 pub fn with_browser<T>(work: impl FnOnce(&mut Session) -> Result<T, String>) -> Result<T, String> {
+    // A sign-in window holds the profile, so the automated browser cannot start while one is open.
+    // Saying so beats letting Chrome refuse, which reads as a fault in this daemon.
+    if signing_in() {
+        return Err(
+            "a sign-in window is open on this profile right now, and Chrome allows one process per \
+             profile. Finish signing in and close that window, then try again."
+                .to_owned(),
+        );
+    }
     let mut slot = mcp::lock(&SESSION, "the browser session");
     // Liveness is the protocol, not the process: `alive` is false because the reader thread saw the
     // connection end, which is the browser itself saying so.
@@ -222,6 +289,9 @@ pub fn status() -> Value {
             "running": mcp::lock(&SESSION, "the browser session")
                 .as_ref()
                 .is_some_and(|session| session.cdp.alive()),
+            // A person signing in by hand right now. The page door answers nothing until they are
+            // done, so the card says which of the two browsers has the profile.
+            "signing_in": signing_in(),
         }),
         Err(e) => json!({ "problem": e }),
     }

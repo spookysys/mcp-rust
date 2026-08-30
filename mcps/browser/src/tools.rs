@@ -641,6 +641,22 @@ pub fn offer_acting(ctx: &Ctx) -> Result<Out, String> {
     })
 }
 
+/// Open a plain browser so a person can sign in by hand.
+pub fn sign_in(ctx: &Ctx) -> Result<Out, String> {
+    let open = ctx.opt_str("url").unwrap_or("about:blank");
+    let settings = config::sign_in(open)?;
+    mcp::changed(mcp::STATUS);
+    Ok(json!({
+        "opened": open,
+        "profile": settings.profile.display().to_string(),
+        "note": "A window is open on this machine with nothing attached to it. Tell the person to \
+                 sign in there and close it. Until they do, every tool on the page door answers that \
+                 the profile is busy, because Chrome allows one process per profile. What they sign \
+                 into stays in the profile, so the next page tool starts already signed in.",
+    })
+    .into())
+}
+
 /// Close the browser. The next page tool starts a new one.
 pub fn stop(_: &Ctx) -> Result<Out, String> {
     config::stop();

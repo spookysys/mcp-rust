@@ -220,6 +220,48 @@ fn kill_group(pid: u32) {
         .status();
 }
 
+/// Start the browser with nothing attached, so a person can sign into a site by hand.
+///
+/// No debugging port and no automation switches: what starts here is an ordinary Chrome, because that
+/// is the whole point. A site that refuses an automated browser - Google refuses its own sign-in page
+/// to one - sees a browser with nothing to refuse. The person signs in, closes the window, and the
+/// session is in the profile for the automated browser to find.
+///
+/// This is not a way around anybody's decision. The sign-in is done by a person, in a real browser,
+/// and what the automation inherits afterwards is an ordinary session.
+///
+/// Nothing is written to the pid file and [`reclaim`] never touches this window, for the reason
+/// `reclaim` exists: we only kill what we can prove is ours, and a browser with no debugging port is
+/// indistinguishable from the one the person opened themselves. A window left open holds the profile,
+/// and the launch that meets it says so in words.
+pub fn plain(settings: &Settings, open: &str) -> Result<Child, String> {
+    let profile = &settings.profile;
+    std::fs::create_dir_all(profile).map_err(|e| {
+        format!(
+            "cannot make the browser profile at {}: {e}",
+            profile.display()
+        )
+    })?;
+    reclaim(profile);
+
+    Command::new(&settings.binary)
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .arg("--no-first-run")
+        .arg("--no-default-browser-check")
+        .arg(open)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map_err(|e| format!("cannot start {}: {e}", settings.binary.display()))
+}
+
+/// Kill every process in the group `pid` leads. Public so the sign-in window can be closed the same
+/// way the automated one is.
+pub fn stop_group(pid: u32) {
+    kill_group(pid);
+}
+
 /// Where Chrome is, if this machine has one.
 ///
 /// Checked in the order a person would want: the stable build first, then canary, which somebody has

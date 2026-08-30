@@ -176,6 +176,39 @@ const READS: &[Tool] = &[
     .doing(Hints::READS),
 ];
 
+/// Handing the browser to the person, which both doors serve.
+///
+/// On the admin door because it is about the browser rather than about a page. On the page door too,
+/// and that is the one worth explaining: the agent is who finds out that a site will not let it in, so
+/// the tool has to be within reach at that moment. Telling a person to go and find a button in Cockpit
+/// instead would be a worse answer to a problem the agent is holding.
+///
+/// It grants an agent nothing. Every other tool here does something to a page; this one closes the
+/// browser the agent was driving and gives the profile to a person. The only thing it can do is hand
+/// control over, which is why it is safe on a door where `offer_acting` has taken everything else
+/// away: a read-only agent meets a login wall exactly as often.
+const SIGN_IN: Tool = Tool::new(
+    "sign_in",
+    "Open a plain browser window on this daemon's profile so the person can sign into a site by \
+     hand. Nothing is attached to it: no debugging port, no automation, so a site that refuses \
+     automated browsers - Google refuses its own sign-in page to one - sees an ordinary browser. \
+     Call this when a site will not let you in. Tell the person what you are stuck on first, because \
+     they have to be at the keyboard for it to be any use. While that window is open every other \
+     tool here answers that the profile is busy, and when they close it the session they made is in \
+     the profile and you carry on already signed in.",
+    || {
+        json!({
+            "type": "object",
+            "properties": {
+                "url": { "type": "string", "description": "Where to open the window, such as the sign-in page you are stuck at. Default a blank page." },
+            },
+        })
+    },
+    tools::sign_in,
+)
+.titled("Let the person sign in")
+.doing(Hints::WRITES);
+
 // ---- acting on a page -----------------------------------------------------------------------------
 
 const ACTS: &[Tool] = &[
@@ -440,6 +473,9 @@ const ACTS: &[Tool] = &[
 /// moves.
 fn page_tools() -> Vec<Tool> {
     let mut tools = READS.to_vec();
+    // Always offered, even with the acting tools switched off: a door that can only read still meets
+    // sites that will not show a page to somebody who is not signed in.
+    tools.push(SIGN_IN);
     if config::acting() {
         tools.extend_from_slice(ACTS);
     }
@@ -447,6 +483,7 @@ fn page_tools() -> Vec<Tool> {
 }
 
 const ADMIN_TOOLS: &[Tool] = &[
+    SIGN_IN,
     Tool::new(
         "set_browser",
         "Change which browser is run and how. Only what you name changes. A change that the running \
@@ -510,7 +547,9 @@ const DOORS: &[Door] = &[
              with their cookies and their sessions, so anything you do here is done as them and can \
              reach other people: ask before each action, and ask again before anything that sends, \
              buys, posts, or deletes. If the tools that click and type are not in your list, the \
-             person has switched them off on the Browser page in Cockpit, and this door reads only.",
+             person has switched them off on the Browser page in Cockpit, and this door reads only. \
+             If a site will not let you in at all, `sign_in` hands the browser to the person so they \
+             can sign in by hand, and you carry on afterwards on the session they made.",
         ),
     Door::new(Some("admin"), ADMIN_TOOLS)
         .described("browser MCP - the admin door, where a person sets up the browser")

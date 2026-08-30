@@ -36,16 +36,16 @@ fn the_page_door_lists_the_reads_before_the_writes() {
     assert!(names.contains(&"evaluate".to_owned()), "{names:?}");
 }
 
-/// The admin door sets up the browser and cannot touch a page.
+/// The admin door serves the browser itself, and nothing that reaches a page.
 #[test]
-fn the_admin_door_sets_up_the_browser_and_opens_nothing() {
+fn the_admin_door_sets_up_the_browser_and_reaches_no_page() {
     let daemon = daemon();
     let mut admin = daemon.door("admin");
     admin.open();
 
     assert_eq!(
         tool_names(&mut admin),
-        ["set_browser", "offer_acting", "stop_browser"]
+        ["sign_in", "set_browser", "offer_acting", "stop_browser"]
     );
 }
 
@@ -97,7 +97,11 @@ fn the_acting_tools_can_be_taken_off_the_page_door_and_put_back() {
             "console_messages",
             "network_requests",
             "screenshot",
-            "wait_for"
+            "wait_for",
+            // Still here with everything else gone, and deliberately: an agent that can only read
+            // still meets sites that show nothing until somebody has signed in, and this is how it
+            // hands that to the person.
+            "sign_in",
         ]
     );
     assert_eq!(
@@ -219,6 +223,30 @@ fn each_door_says_what_it_is_for_when_a_client_connects() {
         !on_admin.contains("Call `snapshot` first"),
         "the admin door must not send a client to a tool it does not have: {on_admin}"
     );
+}
+
+/// Signing in by hand needs a window to do it in, so a browser set to run without one refuses and
+/// says which setting is in the way. Tested here because it is the one path through `sign_in` that
+/// opens nothing; the rest of it puts a real window on the screen and is checked by hand.
+#[test]
+fn signing_in_needs_a_browser_that_has_a_window() {
+    let daemon = daemon();
+    let mut admin = daemon.door("admin");
+    admin.open();
+    admin.text("set_browser", json!({ "headless": true }));
+
+    let reply = admin.tool("sign_in", json!({}));
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    let said = reply["result"]["content"][0]["text"]
+        .as_str()
+        .expect("a message");
+    assert!(said.contains("without a window"), "{said}");
+    assert!(
+        said.contains("set_browser"),
+        "it must say what to change: {said}"
+    );
+
+    admin.text("set_browser", json!({ "headless": false }));
 }
 
 /// A browser that does not exist is refused where it is named, rather than at the first page tool.
