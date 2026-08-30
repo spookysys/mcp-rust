@@ -160,13 +160,16 @@ fn the_tools_that_change_something_can_be_hidden_forced_or_offered_plainly() {
             .map(|tool| tool["_meta"]["anthropic/requiresUserInteraction"].clone())
     };
 
-    // The defaults, which differ on purpose: writing a cell cannot be undone, and saving a file
+    // The defaults, which differ on purpose: writing a cell cannot be undone, and downloading a file
     // reaches nobody.
     assert_eq!(marked(&mut drive, "update_cell"), Some(json!(true)));
     assert_eq!(marked(&mut drive, "download_file"), Some(mcp::Value::Null));
 
     // Off takes the tool away entirely, so an agent does not see it and cannot call it.
-    admin.tool("offer_tools", json!({ "writing": "off", "saving": "off" }));
+    admin.tool(
+        "offer_tools",
+        json!({ "writing": "off", "downloading": "off" }),
+    );
     assert_eq!(marked(&mut drive, "update_cell"), None);
     assert_eq!(marked(&mut drive, "download_file"), None);
     assert_eq!(
@@ -178,7 +181,10 @@ fn the_tools_that_change_something_can_be_hidden_forced_or_offered_plainly() {
     );
 
     // On offers them with nothing forced; ask offers them with every call put to the person.
-    admin.tool("offer_tools", json!({ "writing": "on", "saving": "ask" }));
+    admin.tool(
+        "offer_tools",
+        json!({ "writing": "on", "downloading": "ask" }),
+    );
     assert_eq!(marked(&mut drive, "update_cell"), Some(mcp::Value::Null));
     assert_eq!(marked(&mut drive, "download_file"), Some(json!(true)));
 
@@ -195,9 +201,12 @@ fn the_tools_that_change_something_can_be_hidden_forced_or_offered_plainly() {
     // form start at the truth instead of at a guess.
     let status = admin.resource(mcp::STATUS);
     assert_eq!(status["writing"], "on", "{status}");
-    assert_eq!(status["saving"], "ask", "{status}");
+    assert_eq!(status["downloading"], "ask", "{status}");
 
-    admin.tool("offer_tools", json!({ "writing": "ask", "saving": "on" }));
+    admin.tool(
+        "offer_tools",
+        json!({ "writing": "ask", "downloading": "on" }),
+    );
 }
 
 /// The tools that move or bin a file are not on the door until somebody puts them there.
@@ -276,16 +285,23 @@ fn moving_and_binning_are_not_offered_until_they_are_switched_on() {
     );
 }
 
-/// Every tool that changes something carries the consent rule in its own description, because that is
-/// what a client puts in front of the model on every listing.
+/// Every tool behind an Active consent switch carries the consent rule in its own description.
+///
+/// This is what the `on` position means. It is called soft consent because the asking is left to the
+/// tool's own words rather than forced by the client, so a switchable tool that says nothing offers
+/// no consent at all - the dropdown would promise something that does not exist. `download_file` was
+/// exactly that until this test was written.
+///
+/// The list below has to match the switch arms in `drive_tools`. A tool put behind a switch without
+/// the rule fails here.
 #[test]
-fn the_tools_that_change_the_drive_all_say_to_ask_first() {
+fn every_tool_behind_a_consent_switch_says_to_ask_first() {
     let daemon = daemon();
     let mut admin = daemon.door("admin");
     admin.open();
     admin.tool(
         "offer_tools",
-        json!({ "trashing": "on", "organising": "on" }),
+        json!({ "trashing": "on", "organising": "on", "downloading": "on", "writing": "on" }),
     );
 
     let mut drive = daemon.connect();
@@ -301,25 +317,31 @@ fn the_tools_that_change_the_drive_all_say_to_ask_first() {
             .to_owned()
     };
 
-    for changing in [
+    for switched in [
         "update_cell",
         "create_folder",
         "rename_file",
         "move_file",
         "trash_file",
         "restore_file",
+        "download_file",
     ] {
-        let text = described(changing);
-        assert!(text.contains("said yes"), "{changing}: {text}");
-        assert!(text.contains("not a yes"), "{changing}: {text}");
+        let text = described(switched);
+        assert!(
+            text.contains("said yes to this exact action"),
+            "{switched} is behind a switch and never asks: {text}"
+        );
+        assert!(text.contains("not a yes"), "{switched}: {text}");
     }
+    // The tools that only read are behind no switch, so they must not carry it. A rule on everything
+    // is a rule nobody reads.
     for reading in ["search_files", "read_file", "read_sheet"] {
         assert!(!described(reading).contains("said yes"), "{reading}");
     }
 
     admin.tool(
         "offer_tools",
-        json!({ "trashing": "off", "organising": "off" }),
+        json!({ "trashing": "off", "organising": "off", "downloading": "on", "writing": "ask" }),
     );
 }
 

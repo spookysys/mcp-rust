@@ -19,7 +19,7 @@
 //! the tool cannot reach for it, which is a better default than one that asks.
 //!
 //! `writing` starts at `ask` because it replaces a spreadsheet cell that this daemon cannot put back,
-//! but reading and writing cells is what a person sets this up for. `saving` starts at `on` because
+//! but reading and writing cells is what a person sets this up for. `downloading` starts at `on` because
 //! it writes a file into a folder on this machine, never over another file, and reaches nobody; a
 //! question in front of every download is the kind people learn to click past, and that habit gets
 //! paid for at the one that matters.
@@ -74,7 +74,7 @@ pub struct Offered {
     /// `trash_file` and `restore_file`.
     pub trashing: Switch,
     /// `download_file`, which puts a copy of something from Drive on this machine's disk.
-    pub saving: Switch,
+    pub downloading: Switch,
 }
 
 /// The switches, once read. `None` means the file has not been read yet.
@@ -104,7 +104,7 @@ pub fn offered() -> Offered {
         writing: position("writing", Switch::Ask),
         organising: position("organising", Switch::Off),
         trashing: position("trashing", Switch::Off),
-        saving: position("saving", Switch::On),
+        downloading: position("downloading", Switch::On),
     };
     *cached = Some(read);
     read
@@ -122,7 +122,7 @@ pub fn set(wanted: &Value) -> Result<Offered, String> {
         writing: pick("writing", was.writing)?,
         organising: pick("organising", was.organising)?,
         trashing: pick("trashing", was.trashing)?,
-        saving: pick("saving", was.saving)?,
+        downloading: pick("downloading", was.downloading)?,
     };
     store::save(&xdg::config("gdrive")?, FILE, &describe(now))?;
     *mcp::lock(&CACHE, "the tool switches") = Some(now);
@@ -136,6 +136,6 @@ pub fn describe(offered: Offered) -> Value {
         "writing": offered.writing.name(),
         "organising": offered.organising.name(),
         "trashing": offered.trashing.name(),
-        "saving": offered.saving.name(),
+        "downloading": offered.downloading.name(),
     })
 }

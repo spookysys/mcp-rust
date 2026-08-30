@@ -77,7 +77,7 @@ fn drive_tools() -> Vec<Tool> {
                 "update_cell" => offered.writing,
                 "rename_file" | "move_file" | "create_folder" => offered.organising,
                 "trash_file" | "restore_file" => offered.trashing,
-                "download_file" => offered.saving,
+                "download_file" => offered.downloading,
                 _ => offered::Switch::On,
             };
             if switch == offered::Switch::Off {
@@ -179,10 +179,13 @@ const DRIVE_TOOLS: &[Tool] = &[
     .doing(Hints::READS.networked()),
     Tool::new(
         "download_file",
-        "Put a file on this machine's disk and return the path to it. This is how to get at anything \
-         `read_file` cannot return: a PDF, a picture, an archive. A file made in Google's editors is \
-         converted on the way out, a Doc to PDF and a Sheet to .xlsx. An existing file is never \
-         overwritten; a second copy gets a number.",
+        ask_first!(
+            "Put a file on this machine's disk and return the path to it. This is how to get at \
+             anything `read_file` cannot return: a PDF, a picture, an archive. A file made in \
+             Google's editors is converted on the way out, a Doc to PDF and a Sheet to .xlsx. An \
+             existing file is never overwritten; a second copy gets a number. Say which file you are \
+             about to copy and where it will land."
+        ),
         || {
             json!({
                 "type": "object",
@@ -336,7 +339,7 @@ const ADMIN_TOOLS: &[Tool] = &[
         "offer_tools",
         "Which of the Drive tools that change something an agent gets. `writing` covers \
          `update_cell`; `organising` covers renaming, moving and making folders; `trashing` covers \
-         the bin; `saving` covers `download_file`. Each takes one of three values.\n\n\
+         the bin; `downloading` covers `download_file`. Each takes one of three values.\n\n\
          `off` hides the tool. An agent does not see it, and a call to it fails.\n\n\
          `on` is soft consent. The agent gets the tool, and the tool's own description tells it to \
          show the person what it will do and to wait for a yes. Agents usually obey that. Nothing \
@@ -352,7 +355,7 @@ const ADMIN_TOOLS: &[Tool] = &[
                     "writing": switch_arg(1, "`update_cell`, which replaces what is in a spreadsheet cell. The old value is not kept anywhere this daemon can reach."),
                     "organising": switch_arg(2, "`rename_file`, `move_file` and `create_folder`. The files are unchanged; somebody looking where they left one is who notices. Off by default."),
                     "trashing": switch_arg(3, "`trash_file` and `restore_file`. Drive's bin keeps a file for thirty days, then removes it for good. Off by default."),
-                    "saving": switch_arg(4, "`download_file`, which puts a copy of something from Drive on this machine's disk. It never writes over an existing file."),
+                    "downloading": switch_arg(4, "`download_file`, which puts a copy of something from Drive on this machine's disk. It never writes over an existing file."),
                 },
             })
         },
