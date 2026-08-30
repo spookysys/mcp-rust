@@ -7,13 +7,14 @@ members = [
     "mcpcat",
     "mcps/libs",
     "mcps/caldav",
+    "mcps/gdrive",
     "mcps/imap",
     "mcps/examples/*",
     "net",
     "xtask",
 ]
 # xtask is dev tooling, not a deliverable - keep it out of a plain `cargo build`.
-default-members = ["mcpcat", "mcps/libs", "mcps/caldav", "mcps/imap", "mcps/examples/*"]
+default-members = ["mcpcat", "mcps/libs", "mcps/caldav", "mcps/gdrive", "mcps/imap", "mcps/examples/*"]
 
 [workspace.package]
 version = "0.1.1"

@@ -1,0 +1,298 @@
+//! Integration tests for the Drive backend, each driving the real binary over a real socket.
+//!
+//! No test here reaches Google. What is tested is everything up to the moment a request would be sent:
+//! which tools each door offers, what the status card says, and that a tool called before the account
+//! is set up says so in a sentence a person can act on rather than hanging or panicking. The work
+//! either side of that - building a query, telling a readable file from a binary one, choosing a path
+//! that overwrites nothing - is tested in the unit tests beside the code.
+//!
+//! Nothing here calls `set_client` or `set_account` either, and that is deliberate: both write to the
+//! login keyring, and a test run must not leave a credential in a person's keyring or ask them to
+//! unlock it. `mcps/caldav` draws the same line in the same place.
+//!
+//! The daemon keeps its settings under `$XDG_CONFIG_HOME`, so this binary points that at a directory
+//! of its own before it starts anything. Otherwise a test run would rewrite the developer's real
+//! Google account, which is the sort of thing you only notice afterwards.
+
+use std::sync::{Mutex, MutexGuard, Once};
+
+use mcp::json;
+use mcp::testing::{Conn, Daemon};
+
+/// A daemon, and the lock that makes this test the only one running.
+///
+/// Every daemon here reads the same settings file, because they live under `$XDG_CONFIG_HOME` and that
+/// is one directory per process, not one per test. The same lock is what makes setting the variable
+/// safe: a child inherits this process's environment, so the variable has to be set here rather than
+/// passed in, and no spawn may run while it is being written.
+struct Alone {
+    daemon: Daemon,
+    _held: MutexGuard<'static, ()>,
+}
+
+impl std::ops::Deref for Alone {
+    type Target = Daemon;
+
+    fn deref(&self) -> &Daemon {
+        &self.daemon
+    }
+}
+
+fn daemon() -> Alone {
+    static PREPARED: Once = Once::new();
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+    let held = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    PREPARED.call_once(|| {
+        let settings =
+            std::env::temp_dir().join(format!("mcp-gdrive-tests-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&settings);
+        // SAFETY: the lock above means no other thread of this binary is running a test, so none is
+        // spawning a process or reading the environment. `Once` means this runs exactly once.
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", &settings) };
+    });
+    Alone {
+        daemon: Daemon::start(env!("CARGO_BIN_EXE_gdrived"), "gdrive"),
+        _held: held,
+    }
+}
+
+/// The names of the tools a door offers.
+fn tool_names(conn: &mut Conn) -> Vec<String> {
+    conn.list_all("tools/list", "tools")
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("a name").to_owned())
+        .collect()
+}
+
+/// What a failed call said, which is where every message a person has to act on arrives.
+fn failure(reply: &mcp::Value) -> String {
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    reply["result"]["content"][0]["text"]
+        .as_str()
+        .expect("a message")
+        .to_owned()
+}
+
+/// The drive door serves the five file and spreadsheet tools, reads before writes.
+///
+/// The order is the requirement, not decoration: a door is sorted by what each tool does to the world,
+/// so the two that change something are the last two and are visibly apart from the three that do not.
+#[test]
+fn the_drive_door_lists_its_tools_with_the_reads_before_the_writes() {
+    let daemon = daemon();
+    let mut drive = daemon.connect();
+    drive.open();
+
+    assert_eq!(
+        tool_names(&mut drive),
+        [
+            "search_files",
+            "read_file",
+            "read_sheet",
+            "download_file",
+            "update_cell"
+        ]
+    );
+}
+
+/// The admin door serves the account, and nothing that reaches a file.
+#[test]
+fn the_admin_door_serves_the_account_and_nothing_else() {
+    let daemon = daemon();
+    let mut admin = daemon.door("admin");
+    admin.open();
+
+    assert_eq!(
+        tool_names(&mut admin),
+        ["test_connection", "set_client", "set_account", "forget"]
+    );
+}
+
+/// The doors do not nest. An agent given the drive door cannot change which account this daemon acts
+/// as, and a page at the admin door cannot read a file.
+#[test]
+fn neither_door_can_call_the_other_ones_tools() {
+    let daemon = daemon();
+    let mut drive = daemon.connect();
+    drive.open();
+    let mut admin = daemon.door("admin");
+    admin.open();
+
+    assert_eq!(
+        drive.tool(
+            "set_account",
+            json!({ "account": "x", "refresh_token": "y" })
+        )["error"]["message"],
+        "no such tool: set_account"
+    );
+    assert_eq!(
+        admin.tool("search_files", json!({ "query": "roof" }))["error"]["message"],
+        "no such tool: search_files"
+    );
+}
+
+/// With nothing set up, the card says so and says nothing about either secret.
+///
+/// The absent fields are the point. Asking the keyring before the settings name a secret would open a
+/// dialog on a machine that has nothing to unlock, and a `false` for a secret that is really there
+/// would send a person to replace one that works.
+#[test]
+fn an_unconfigured_card_says_so_without_opening_the_keyring() {
+    let daemon = daemon();
+    let mut admin = daemon.door("admin");
+    admin.open();
+
+    let status = admin.resource(mcp::STATUS);
+    assert_eq!(status["configured"], false, "{status}");
+    assert_eq!(status["account"], "", "{status}");
+    assert_eq!(status["client_id"], "", "{status}");
+    for absent in ["client_secret", "refresh_token", "keyring"] {
+        assert_eq!(
+            status.get(absent),
+            None,
+            "`{absent}` must be absent until something names it: {status}"
+        );
+    }
+}
+
+/// Every tool that needs Google says what a person has to do, and says it as a failed call.
+///
+/// A failed call is the requirement: the model reads the message and can act on it, where a transport
+/// error or a hung connection tells it nothing. Each of the five is checked, because the credentials
+/// are gathered in one place and a tool that reached the network another way would not be caught by
+/// testing only the first one.
+#[test]
+fn every_drive_tool_called_before_setup_says_what_is_missing() {
+    let daemon = daemon();
+    let mut drive = daemon.connect();
+    drive.open();
+
+    let calls = [
+        ("search_files", json!({ "query": "roof" })),
+        ("read_file", json!({ "file_id": "abc" })),
+        ("read_sheet", json!({ "spreadsheet_id": "abc" })),
+        ("download_file", json!({ "file_id": "abc" })),
+        (
+            "update_cell",
+            json!({ "spreadsheet_id": "abc", "cell": "A1", "value": "1" }),
+        ),
+    ];
+    for (name, args) in calls {
+        let said = failure(&drive.tool(name, args));
+        assert!(
+            said.contains("no Google account is set up"),
+            "{name} said: {said}"
+        );
+        assert!(
+            said.contains("Cockpit"),
+            "{name} must say where to go: {said}"
+        );
+    }
+}
+
+/// An argument the caller got wrong is answered as that, before anything tries to sign in.
+///
+/// Ordering is the requirement. With the query built inside the sign-in, a caller passing a kind that
+/// does not exist would be told there is no account, and would go and set one up to meet the same
+/// refusal again.
+#[test]
+fn a_bad_argument_is_refused_on_its_own_terms_and_not_as_a_missing_account() {
+    let daemon = daemon();
+    let mut drive = daemon.connect();
+    drive.open();
+
+    let said = failure(&drive.tool("search_files", json!({ "query": "x", "kind": "movies" })));
+    assert!(said.contains("`movies`"), "{said}");
+    assert!(!said.contains("no Google account"), "{said}");
+}
+
+/// The consent rule rides with the tool, because a client puts the description in front of the model
+/// on every listing while the door's instructions arrive once.
+#[test]
+fn the_tools_that_change_something_carry_the_consent_rule_in_their_own_description() {
+    let daemon = daemon();
+    let mut drive = daemon.connect();
+    drive.open();
+    let mut admin = daemon.door("admin");
+    admin.open();
+
+    let described = |conn: &mut Conn, wanted: &str| {
+        conn.list_all("tools/list", "tools")
+            .iter()
+            .find(|tool| tool["name"] == wanted)
+            .unwrap_or_else(|| panic!("no tool called {wanted}"))
+            .clone()
+    };
+
+    for (conn, name) in [(&mut drive, "update_cell"), (&mut admin, "forget")] {
+        let tool = described(conn, name);
+        let text = tool["description"].as_str().expect("a description");
+        assert!(text.contains("said yes"), "{name}: {text}");
+        assert!(text.contains("not a yes"), "{name}: {text}");
+    }
+
+    // The read tools carry no such rule, so the one on the writes still means something.
+    let read = described(&mut drive, "read_file");
+    assert!(
+        !read["description"]
+            .as_str()
+            .expect("a description")
+            .contains("said yes"),
+        "a read must not ask permission: {read}"
+    );
+}
+
+/// `forget` deletes two secrets that cannot be recovered, so the client is told to put every call to
+/// the person. `Tool::confirming` is the half a client enforces, where the description is the half a
+/// model reads.
+#[test]
+fn forgetting_the_account_is_marked_for_the_client_to_confirm() {
+    let daemon = daemon();
+    let mut admin = daemon.door("admin");
+    admin.open();
+
+    let tools = admin.list_all("tools/list", "tools");
+    let forget = tools
+        .iter()
+        .find(|tool| tool["name"] == "forget")
+        .expect("forget");
+    assert_eq!(
+        forget["_meta"]["anthropic/requiresUserInteraction"], true,
+        "{forget}"
+    );
+    assert_eq!(forget["annotations"]["destructiveHint"], true, "{forget}");
+
+    // A read on the same door is not marked, so the marker is a statement about `forget` and not
+    // something every tool here carries.
+    let test = tools
+        .iter()
+        .find(|tool| tool["name"] == "test_connection")
+        .expect("test_connection");
+    assert_eq!(test["_meta"].get("anthropic/requiresUserInteraction"), None);
+}
+
+/// Each door tells a connecting model what that door is for. One text for the whole backend would send
+/// a page at the admin door off to search files it cannot reach from there.
+#[test]
+fn each_door_says_what_it_is_for_when_a_client_connects() {
+    let daemon = daemon();
+    let mut drive = daemon.connect();
+    drive.open();
+    let mut admin = daemon.door("admin");
+    admin.open();
+
+    let on_drive = drive.instructions().expect("the drive door instructs");
+    let on_admin = admin.instructions().expect("the admin door instructs");
+
+    assert!(on_drive.contains("search_files"), "{on_drive}");
+    assert!(
+        on_drive.contains("wall clock"),
+        "the door must say what a time looks like: {on_drive}"
+    );
+    assert!(on_admin.contains("test_connection"), "{on_admin}");
+    assert!(
+        !on_admin.contains("search_files"),
+        "the admin door must not send a client to a tool it does not have: {on_admin}"
+    );
+}

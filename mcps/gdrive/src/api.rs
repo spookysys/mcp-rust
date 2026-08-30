@@ -1,0 +1,283 @@
+//! The two Google APIs this backend speaks: Drive v3 for files, Sheets v4 for cells.
+//!
+//! Both are JSON over HTTPS with a bearer token, so there is no client library here and nothing is
+//! generated. Each method below is one request and one answer, and the whole surface is the nine of
+//! them. `googleapis`, the library the TypeScript version used for exactly this, is 400 kB of
+//! generated code for every Google API there is; we call three paths of one of them.
+//!
+//! One [`Google`] holds the access token and a kept connection to each host. The token lasts an hour,
+//! so it is refreshed a minute early, in place, and the connections are unaffected: the token changed,
+//! the host did not.
+
+use std::time::{Duration, Instant};
+
+use mcp::{Value, json};
+use net::http::{Client, Response, Url, encode};
+
+use crate::config::Creds;
+use crate::oauth;
+
+const DRIVE: &str = "https://www.googleapis.com";
+const SHEETS: &str = "https://sheets.googleapis.com";
+
+/// How long before Google would stop accepting the access token we replace it. A call that starts just
+/// inside the hour would otherwise fail on a token that expired while it was in flight.
+const EARLY: Duration = Duration::from_secs(60);
+
+/// A signed-in connection to Drive and Sheets.
+pub struct Google {
+    creds: Creds,
+    drive: Client,
+    sheets: Client,
+    /// When the current access token stops being accepted.
+    expires: Instant,
+}
+
+impl Google {
+    /// Sign in: exchange the refresh token for an access token and build a client for each host.
+    pub fn open(creds: Creds) -> Result<Google, String> {
+        let token = oauth::refresh(&creds.client_id, &creds.client_secret, &creds.refresh_token)?;
+        let bearer = format!("Bearer {}", token.value);
+        Ok(Google {
+            drive: Client::with_auth(&Url::parse(DRIVE)?, &bearer),
+            sheets: Client::with_auth(&Url::parse(SHEETS)?, &bearer),
+            expires: Instant::now() + Duration::from_secs(token.lasts),
+            creds,
+        })
+    }
+
+    /// Replace the access token if this one is close to running out.
+    fn fresh(&mut self) -> Result<(), String> {
+        if Instant::now() + EARLY < self.expires {
+            return Ok(());
+        }
+        let token = oauth::refresh(
+            &self.creds.client_id,
+            &self.creds.client_secret,
+            &self.creds.refresh_token,
+        )?;
+        let bearer = format!("Bearer {}", token.value);
+        self.drive.set_auth(&bearer);
+        self.sheets.set_auth(&bearer);
+        self.expires = Instant::now() + Duration::from_secs(token.lasts);
+        Ok(())
+    }
+
+    fn get(&mut self, host: &str, path: &str) -> Result<Response, String> {
+        self.fresh()?;
+        let url = Url::parse(&format!("{host}{path}"))?;
+        let client = if host == DRIVE {
+            &mut self.drive
+        } else {
+            &mut self.sheets
+        };
+        client.request("GET", &url, &[], None)
+    }
+
+    // ---- Drive ------------------------------------------------------------------------------------
+
+    /// Who the token belongs to, and how full their drive is. The one call that proves the client, the
+    /// account, and the refresh token all work together.
+    pub fn about(&mut self) -> Result<Value, String> {
+        let response = self.get(DRIVE, "/drive/v3/about?fields=user,storageQuota")?;
+        answer(&response)
+    }
+
+    /// Files matching a Drive query, newest change first.
+    ///
+    /// `query` is Drive's own search syntax, which [`crate::tools`] builds; this passes it through.
+    pub fn search(&mut self, query: &str, limit: i64, page: Option<&str>) -> Result<Value, String> {
+        let mut path = format!(
+            "/drive/v3/files?q={}&pageSize={limit}&orderBy=modifiedTime%20desc\
+             &fields=nextPageToken,files(id,name,mimeType,modifiedTime,size,webViewLink)",
+            encode(query),
+        );
+        if let Some(token) = page {
+            path.push_str(&format!("&pageToken={}", encode(token)));
+        }
+        let response = self.get(DRIVE, &path)?;
+        answer(&response)
+    }
+
+    /// One file's name, type, and size.
+    pub fn meta(&mut self, id: &str) -> Result<Value, String> {
+        let response = self.get(
+            DRIVE,
+            &format!(
+                "/drive/v3/files/{}?fields=id,name,mimeType,size,modifiedTime,webViewLink",
+                encode(id)
+            ),
+        )?;
+        answer(&response)
+    }
+
+    /// A Google-native file - a Doc, a Sheet, a Slide deck - converted to `mime` on the way out.
+    pub fn export(&mut self, id: &str, mime: &str) -> Result<Vec<u8>, String> {
+        let response = self.get(
+            DRIVE,
+            &format!(
+                "/drive/v3/files/{}/export?mimeType={}",
+                encode(id),
+                encode(mime)
+            ),
+        )?;
+        bytes(response)
+    }
+
+    /// The bytes of a file that was uploaded rather than made in Google's editors.
+    pub fn download(&mut self, id: &str) -> Result<Vec<u8>, String> {
+        let path = format!("/drive/v3/files/{}?alt=media", encode(id));
+        let url = Url::parse(&format!("{DRIVE}{path}"))?;
+        let response = self.get(DRIVE, &path)?;
+        follow(response, url)
+    }
+
+    // ---- Sheets -----------------------------------------------------------------------------------
+
+    /// The tabs in a spreadsheet, in the order they appear along the bottom.
+    pub fn sheet_names(&mut self, id: &str) -> Result<Vec<String>, String> {
+        let response = self.get(
+            SHEETS,
+            &format!(
+                "/v4/spreadsheets/{}?fields=sheets.properties.title",
+                encode(id)
+            ),
+        )?;
+        let said = answer(&response)?;
+        Ok(said
+            .get("sheets")
+            .and_then(Value::as_array)
+            .map(|sheets| {
+                sheets
+                    .iter()
+                    .filter_map(|sheet| {
+                        sheet
+                            .pointer("/properties/title")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    /// The cells in an A1 range, as rows.
+    pub fn values(&mut self, id: &str, range: &str) -> Result<Value, String> {
+        let response = self.get(
+            SHEETS,
+            &format!("/v4/spreadsheets/{}/values/{}", encode(id), encode(range)),
+        )?;
+        answer(&response)
+    }
+
+    /// Write one cell.
+    ///
+    /// `raw` stores the text exactly as given. Without it Google reads the value the way it reads
+    /// something a person types into the cell, so `1,5` becomes a number and `=SUM(A1:A9)` becomes a
+    /// formula.
+    pub fn set_value(
+        &mut self,
+        id: &str,
+        cell: &str,
+        value: &str,
+        raw: bool,
+    ) -> Result<(), String> {
+        self.fresh()?;
+        let how = if raw { "RAW" } else { "USER_ENTERED" };
+        let url = Url::parse(&format!(
+            "{SHEETS}/v4/spreadsheets/{}/values/{}?valueInputOption={how}",
+            encode(id),
+            encode(cell),
+        ))?;
+        let body = json!({ "values": [[value]] }).to_string();
+        let response = self.sheets.request(
+            "PUT",
+            &url,
+            &[("Content-Type", "application/json")],
+            Some(&body),
+        )?;
+        answer(&response).map(|_| ())
+    }
+}
+
+/// Google may answer a download with a redirect to a storage host.
+///
+/// The token is dropped at the first hop and never sent again. The redirect target is chosen by the
+/// host we asked, so sending the account's token there would hand it to whoever that host named, and
+/// the URL does not need it: the permission to read those bytes is signed into its query.
+fn follow(mut response: Response, from: Url) -> Result<Vec<u8>, String> {
+    let mut at = from;
+    for _ in 0..5 {
+        if !(300..400).contains(&response.status) {
+            return bytes(response);
+        }
+        let location = response.header("location").ok_or_else(|| {
+            format!(
+                "Google answered the download with {} and no `location` to follow",
+                response.status
+            )
+        })?;
+        at = at.join(location)?;
+        response = Client::with_auth(&at, "").request("GET", &at, &[], None)?;
+    }
+    Err("the download redirected more than five times, so something is wrong at Google".to_owned())
+}
+
+/// A successful call's JSON body, or what Google said was wrong.
+fn answer(response: &Response) -> Result<Value, String> {
+    let text = response.text();
+    match (response.ok(), serde_json::from_str::<Value>(&text)) {
+        (true, Ok(value)) => Ok(value),
+        (true, Err(e)) => Err(format!("Google's answer is not JSON: {e}")),
+        (false, Ok(value)) => Err(refusal(&value, response.status)),
+        (false, Err(_)) => Err(format!(
+            "Google answered {}: {}",
+            response.status,
+            first_line(&text)
+        )),
+    }
+}
+
+/// The bytes of a body, or the JSON error that came instead of them.
+fn bytes(response: Response) -> Result<Vec<u8>, String> {
+    if response.ok() {
+        return Ok(response.body);
+    }
+    // A refused download answers with JSON even though the file would not have been JSON.
+    Err(answer(&response)
+        .err()
+        .unwrap_or_else(|| format!("Google answered the download with {}", response.status)))
+}
+
+/// What to tell the person about a refusal, with the part Google leaves out.
+fn refusal(said: &Value, status: u16) -> String {
+    let message = said
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .unwrap_or("Google gave no reason");
+    match status {
+        401 => format!(
+            "Google rejected the access token: {message}. The refresh token may have been revoked; \
+             call `test_connection` on the admin door to see."
+        ),
+        403 => format!(
+            "Google refused: {message}. This is usually the scope: the account was authorised for \
+             reading Drive and for Sheets, so writing a file it did not make is not allowed."
+        ),
+        404 => format!(
+            "Google found nothing: {message}. A file id comes from `search_files`, and a file shared \
+             with a link is not visible to this account until it opens it once."
+        ),
+        429 => format!("Google is rate limiting this account: {message}. Try again in a minute."),
+        _ => format!("Google answered {status}: {message}"),
+    }
+}
+
+/// The start of a body that was supposed to be JSON, short enough to read in an error message.
+fn first_line(text: &str) -> String {
+    let line = text
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("");
+    line.chars().take(200).collect()
+}

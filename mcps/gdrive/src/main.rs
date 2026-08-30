@@ -1,0 +1,321 @@
+//! Files on Google Drive, and the cells in a Google spreadsheet.
+//!
+//! Nothing is mirrored here. Every read is a request to Google, so what a tool reports is what is there
+//! at that moment. The cost is that none of the drive tools answers while Google is unreachable, and
+//! that is the trade this backend makes: a shared document that somebody else edits is worse to hold a
+//! stale copy of than to fetch each time.
+//!
+//! Two doors. The bare `mcp-gdrive.sock` serves the drive: searching, reading, downloading, and the
+//! cells of a spreadsheet. `mcp-gdrive-admin.sock` serves the account: the OAuth client, the refresh
+//! token, and a connection test. That is the door the Cockpit page opens. An agent given the bare door
+//! cannot change which account this daemon acts as, and cannot read either secret back, because
+//! nothing anywhere returns one.
+//!
+//! ```text
+//! agent  --> mcpcat gdrive    --> mcp-gdrive.sock       --> Drive and Sheets
+//! person --> the Cockpit page --> mcp-gdrive-admin.sock --> the account
+//! ```
+//!
+//! This replaces a Node server that reached the same two APIs through `googleapis`. Three things
+//! changed with the rewrite, and each is a fault the old one had: a search matches the text inside a
+//! document and not only its title; a file too big for a reply goes to disk instead of filling the
+//! conversation; and both secrets are in the keyring rather than in a file under `~/.config`.
+
+mod api;
+mod config;
+mod oauth;
+mod tools;
+
+use mcp::{Door, Hints, Mcp, Tool, Value, json};
+
+/// The rule every tool that changes something carries, after its own description.
+///
+/// It is in the description because that is what a client puts in front of the model on every
+/// `tools/list`. The model meets the rule at each listing rather than once when it connected, so a long
+/// conversation cannot drift away from it. The drive door says it again in `instructing`.
+///
+/// One yes, not the two `mcps/imap` asks for before it sends. Nothing here reaches another person: this
+/// backend writes one cell in the person's own spreadsheet and has no way to share a file, invite
+/// anybody, or send anything. Asking twice to edit your own spreadsheet is a rule people learn to click
+/// past, and that habit would be paid for where it matters, which is a mail that cannot be recalled.
+macro_rules! ask_first {
+    ($what:literal) => {
+        concat!(
+            $what,
+            "\n\nDo not call this until the person has said yes to this exact action. Tell them what \
+             it changes and where, then wait for a clear yes. \"ok\" or no objection is not a yes."
+        )
+    };
+}
+
+/// The `file_id` argument every tool that addresses one file takes.
+fn file_id_arg() -> Value {
+    json!({
+        "type": "string",
+        "description": "The file's `file_id`, exactly as `search_files` returned it.",
+    })
+}
+
+/// The `spreadsheet_id` argument the two spreadsheet tools take.
+fn spreadsheet_arg() -> Value {
+    json!({
+        "type": "string",
+        "description": "The spreadsheet's `file_id`, from `search_files`. It is also the long code in \
+                        the middle of the spreadsheet's own web address.",
+    })
+}
+
+// Sorted by what each does to the world: the three reads, then the two writes. A door with no tool
+// that can destroy anything makes that structural rather than something to remember.
+const DRIVE_TOOLS: &[Tool] = &[
+    Tool::new(
+        "search_files",
+        "Find files on Drive. The search term is matched against both the file name and the text \
+         inside the file, so a document whose title says nothing is still found by what it says. \
+         Start here: every other tool needs a `file_id` from this one, and this one also reports the \
+         clock and the time zone of the machine.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "What to look for. Empty lists everything, newest change first.",
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["any", "document", "spreadsheet", "presentation", "folder", "pdf", "image", "video"],
+                        "description": "Narrow the search to one kind of file. Default any.",
+                    },
+                    "limit": { "type": "integer", "description": "How many to return. Default 20, most 100." },
+                    "page": { "type": "string", "description": "The `next_page` value from a previous call, to read the next batch." },
+                },
+                "required": ["query"],
+            })
+        },
+        tools::search_files,
+    )
+    .titled("Find files")
+    .doing(Hints::READS.networked()),
+    Tool::new(
+        "read_file",
+        "The text of a file. A Google Doc comes back as Markdown, a Sheet as CSV, and a slide deck as \
+         plain text; an uploaded text file comes back as it is. A file with no text form, such as a \
+         photograph, is refused and named, and `download_file` is what to call for it instead.",
+        || {
+            json!({
+                "type": "object",
+                "properties": { "file_id": file_id_arg() },
+                "required": ["file_id"],
+            })
+        },
+        tools::read_file,
+    )
+    .titled("Read a file")
+    .doing(Hints::READS.networked()),
+    Tool::new(
+        "read_sheet",
+        "The cells of one sheet in a spreadsheet, as rows. Without a range it reads the first sheet. \
+         Every answer also lists the sheet names in that spreadsheet, so a second call needs no guess \
+         about what the tabs are called. Row 1 of `rows` is the first row of the `range` reported back.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "spreadsheet_id": spreadsheet_arg(),
+                    "range": {
+                        "type": "string",
+                        "description": "A sheet name for the whole sheet, such as `Budget`, or an A1 range within one, such as `Budget!A1:D20`. Default the first sheet.",
+                    },
+                },
+                "required": ["spreadsheet_id"],
+            })
+        },
+        tools::read_sheet,
+    )
+    .titled("Read a spreadsheet")
+    .doing(Hints::READS.networked()),
+    Tool::new(
+        "download_file",
+        "Put a file on this machine's disk and return the path to it. This is how to get at anything \
+         `read_file` cannot return: a PDF, a picture, an archive. A file made in Google's editors is \
+         converted on the way out, a Doc to PDF and a Sheet to .xlsx. An existing file is never \
+         overwritten; a second copy gets a number.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "file_id": file_id_arg(),
+                    "directory": {
+                        "type": "string",
+                        "description": "Where to put it. Default ~/Downloads/drive.",
+                    },
+                },
+                "required": ["file_id"],
+            })
+        },
+        tools::download_file,
+    )
+    .titled("Download a file")
+    .doing(Hints::WRITES.networked()),
+    Tool::new(
+        "update_cell",
+        ask_first!(
+            "Write one cell of a spreadsheet. The value replaces whatever is in that cell, and the \
+             old one is not kept anywhere this daemon can reach. By default Google reads the value \
+             the way it reads something a person types into the cell, so a number becomes a number \
+             and text beginning with = becomes a formula; `raw` stores it as text exactly as given."
+        ),
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "spreadsheet_id": spreadsheet_arg(),
+                    "cell": {
+                        "type": "string",
+                        "description": "Which cell, in A1 notation with its sheet, such as `Budget!C7`.",
+                    },
+                    "value": { "type": "string", "description": "What to put in it." },
+                    "raw": {
+                        "type": "boolean",
+                        "description": "true stores the text exactly as given, so `=SUM(A1:A9)` stays that text rather than becoming a formula. Default false.",
+                    },
+                },
+                "required": ["spreadsheet_id", "cell", "value"],
+            })
+        },
+        tools::update_cell,
+    )
+    .titled("Write a cell")
+    .doing(Hints::WRITES.networked()),
+];
+
+const ADMIN_TOOLS: &[Tool] = &[
+    Tool::new(
+        "test_connection",
+        "Ask Google who this daemon is signed in as. This is the one call that proves the OAuth \
+         client, the account, and the refresh token all work together.",
+        || json!({ "type": "object", "additionalProperties": false }),
+        tools::test_connection,
+    )
+    .titled("Test the connection")
+    .doing(Hints::READS.networked()),
+    Tool::new(
+        "set_client",
+        "Set the OAuth client this daemon identifies itself to Google as. Both values come from one \
+         OAuth client in the Google Cloud console, and the Drive page in Cockpit says how to make it. \
+         The secret goes in the login keyring and nothing reads it back out; the id is public in OAuth \
+         and the status card shows it so you can check what you pasted.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "client_id": {
+                        "type": "string",
+                        "description": "The client id, which ends in .apps.googleusercontent.com.",
+                    },
+                    "client_secret": {
+                        "type": "string",
+                        "format": "password",
+                        "description": "The client secret from the same OAuth client.",
+                    },
+                },
+                "required": ["client_id", "client_secret"],
+            })
+        },
+        tools::set_client,
+    )
+    .titled("Set the OAuth client")
+    .doing(Hints::WRITES),
+    Tool::new(
+        "set_account",
+        "Set which Google account this daemon acts as, and the refresh token that lets it. The token \
+         goes in the login keyring and nothing reads it back out. Setting a different account removes \
+         the previous account's token, so no working credential is left behind under a name nothing \
+         uses.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "account": {
+                        "type": "string",
+                        "description": "The Google account's mail address. It names the token in the keyring.",
+                    },
+                    "refresh_token": {
+                        "type": "string",
+                        "format": "password",
+                        "description": "The refresh token for that account, authorised for Drive and Sheets. The Drive page in Cockpit says how to get one.",
+                    },
+                },
+                "required": ["account", "refresh_token"],
+            })
+        },
+        tools::set_account,
+    )
+    .titled("Set the account")
+    .doing(Hints::WRITES),
+    Tool::new(
+        "forget",
+        ask_first!(
+            "Remove the account and the OAuth client from this machine, and delete both secrets from \
+             the keyring. Nothing on Drive changes; this daemon simply stops being able to reach it. \
+             Neither secret can be recovered from here afterwards."
+        ),
+        || json!({ "type": "object", "additionalProperties": false }),
+        tools::forget,
+    )
+    .titled("Forget the account")
+    .doing(Hints::DESTROYS)
+    .confirming(),
+];
+
+// `described` is the line systemd shows; `instructing` is what the model is told on connecting. They
+// are different audiences, and each door says its own, because a client that arrived at the admin door
+// should not be told to begin by searching files it cannot reach from there.
+const DOORS: &[Door] = &[
+    Door::new(None, DRIVE_TOOLS)
+        .described("gdrive MCP - files on Google Drive, for an agent")
+        .instructing(
+            "Files on Google Drive and the cells in a Google spreadsheet, read live rather than from \
+             a local copy. Call `search_files` first: every other tool needs a `file_id` from it, and \
+             it also reports this machine's clock and zone. A search matches the text inside a file as \
+             well as its name, so search for what the document says, not only for what it is called. \
+             Times come back as the local wall clock with its offset, such as \
+             2026-08-21T16:30:00+02:00. `read_file` returns text and says so when a file has none; \
+             `download_file` puts anything on disk and returns the path, which is also the way to \
+             handle a file too big to read into the conversation. `update_cell` is the one tool that \
+             changes anything: it needs the person to say yes to that exact cell and that exact value \
+             first. One yes is enough, because nothing on this door reaches another person - there is \
+             no way here to share a file or to send anything.",
+        ),
+    Door::new(Some("admin"), ADMIN_TOOLS)
+        .described("gdrive MCP - the admin door, where a person sets the Google account")
+        .instructing(
+            "The Google account this daemon signs in as. Set the OAuth client with `set_client`, then \
+             the account and its refresh token with `set_account`, then call `test_connection`, which \
+             is the one call that proves all three work together. No tool here returns the client \
+             secret or the refresh token, and nothing anywhere reads one back out.",
+        ),
+];
+
+struct GDrive;
+
+impl Mcp for GDrive {
+    const NAME: &'static str = "gdrive";
+    const VERSION: &'static str = env!("CARGO_PKG_VERSION");
+
+    fn doors() -> &'static [Door] {
+        DOORS
+    }
+
+    /// Settings and the keyring only, and never a request to Google. A page reads this on every load
+    /// and subscribes to it, so a status that signed in would make a slow network into a page that
+    /// hangs.
+    fn status() -> Value {
+        config::status()
+    }
+}
+
+fn main() -> ! {
+    mcp::run::<GDrive>()
+}
