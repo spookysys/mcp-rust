@@ -34,6 +34,10 @@ const PATIENCE: Duration = Duration::from_secs(5);
 /// that out from the accessibility tree.
 const READY: &str = r#"
 function () {
+    // A handle from a snapshot can outlive the element it named: a page that redraws replaces its
+    // nodes, and Chrome still resolves the old one. Acting on it then does nothing at all, and the
+    // caller is told it worked, which is the worst answer available.
+    if (!this.isConnected) return { ready: false, gone: true, why: "it is no longer on the page" };
     const rect = this.getBoundingClientRect();
     if (!rect.width || !rect.height) return { ready: false, why: "it has no size on the page yet" };
     const style = getComputedStyle(this);
@@ -112,6 +116,15 @@ fn ready(cdp: &Cdp, target: &Target, object_id: &str) -> Result<(f64, f64), Stri
         if verdict.get("ready").and_then(Value::as_bool) == Some(true) {
             let at = |key: &str| verdict.get(key).and_then(Value::as_f64).unwrap_or(0.0);
             return Ok((at("x"), at("y")));
+        }
+        // An element that has left the page will not come back, so waiting for it is waiting for
+        // nothing. Say so at once, and say what to do about it.
+        if verdict.get("gone").and_then(Value::as_bool) == Some(true) {
+            return Err(format!(
+                "{} \"{}\" is no longer on the page. The page has redrawn since the snapshot that \
+                 named it, so take a `snapshot` again and use the handle from that.",
+                target.role, target.name
+            ));
         }
         if let Some(why) = verdict.get("why").and_then(Value::as_str) {
             last = why.to_owned();

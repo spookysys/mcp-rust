@@ -366,8 +366,9 @@ const ADMIN_TOOLS: &[Tool] = &[
     .grouped("Safety"),
     Tool::new(
         "set_service_account",
-        "Act as a service account, which is the way that keeps working. Paste the whole JSON key file \
-         Google gives you when you create a key for one. A service account has no consent screen and \
+        "Act as a service account. Make one in the Google Cloud console, add a JSON key to it, and \
+         call this with nothing: the key that just downloaded is found and used, and the file is \
+         deleted once it is safely in the keyring. A service account has no consent screen and \
          nothing that expires, and it reaches only what you share with its address, so after setting \
          it you share the Drive folders you want reached with that address as you would with a \
          person. The other way, your own account through `set_client` and `set_account`, reaches all \
@@ -380,10 +381,9 @@ const ADMIN_TOOLS: &[Tool] = &[
                     "key_file": {
                         "type": "string",
                         "format": "password",
-                        "description": "The path to the JSON key file as it was downloaded, such as ~/Downloads/project-abc123.json, or its whole contents. Its private key goes in the login keyring and nothing reads it back out.",
+                        "description": "Leave this out and the newest service account key in ~/Downloads is used, which is the file the console has just given you. Otherwise a path, or the whole contents. The key goes in the login keyring, nothing reads it back out, and the downloaded file is deleted once it is stored.",
                     },
                 },
-                "required": ["key_file"],
             })
         },
         tools::set_service_account,

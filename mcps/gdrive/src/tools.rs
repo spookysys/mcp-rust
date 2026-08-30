@@ -461,25 +461,55 @@ pub fn offer_tools(ctx: &Ctx) -> Result<Out, String> {
 
 /// Set the service account this daemon acts as.
 pub fn set_service_account(ctx: &Ctx) -> Result<Out, String> {
-    let given = ctx.str("key_file")?.trim();
-    // A person has a file that has just landed in their downloads, not its contents. Taking either
-    // saves them opening it and copying it out, which is the step most likely to go wrong.
-    let key = if given.starts_with('{') {
-        given.to_owned()
+    let given = ctx
+        .opt_str("key_file")
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    // Three ways in, in the order they are easy. Nothing given: find the file the person has just
+    // downloaded, which is the whole of what they have to do. A path: read that. The contents: take
+    // them, for a caller that is not a person at a keyboard.
+    let (key, file) = if given.is_empty() {
+        let found = config::downloaded_key()?;
+        let key = std::fs::read_to_string(&found)
+            .map_err(|e| format!("cannot read {}: {e}", found.display()))?;
+        (key, Some(found))
+    } else if given.starts_with('{') {
+        (given, None)
     } else {
-        std::fs::read_to_string(given).map_err(|e| {
+        let path = std::path::PathBuf::from(&given);
+        let key = std::fs::read_to_string(&path).map_err(|e| {
             format!("that is neither a JSON key nor a file this daemon can read: {given}: {e}")
-        })?
+        })?;
+        (key, Some(path))
     };
+
     let email = config::set_service_account(&key)?;
-    mcp::changed(mcp::STATUS);
-    Ok(json!({
+
+    // The key is in the keyring now, so the copy in the downloads folder is a copy too many. It is
+    // removed rather than mentioned, because a private key left lying about is exactly what the
+    // secrets policy exists to prevent, and a note nobody acts on is not a policy.
+    let mut out = json!({
         "service_account": email,
         "note": "This account reaches nothing yet. Share the Drive folders and files you want it to \
                  read with that address, exactly as you would share them with a person, and it will \
                  see those and nothing else. Then call `test_connection`.",
-    })
-    .into())
+    });
+    if let Some(file) = file {
+        out["key_file"] = json!(match std::fs::remove_file(&file) {
+            Ok(()) => format!(
+                "read from {} and deleted, because the key is in the keyring now",
+                file.display()
+            ),
+            Err(e) => format!(
+                "read from {}, which could not be deleted ({e}). Delete it yourself: a private key \
+                 does not belong in a downloads folder.",
+                file.display()
+            ),
+        });
+    }
+    mcp::changed(mcp::STATUS);
+    Ok(out.into())
 }
 
 /// Ask Google who we are. The one call that proves the client, the account, and the refresh token all

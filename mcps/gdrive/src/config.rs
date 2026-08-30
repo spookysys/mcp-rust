@@ -15,6 +15,7 @@
 //! takes it out of the slot, releases the lock, does its work, and puts it back, so the lock is never
 //! held across the network and the admin tools never wait behind a slow request.
 
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 use mcp::{Value, json, secret, store, xdg};
@@ -130,6 +131,55 @@ pub fn credentials() -> Result<Creds, String> {
     Ok(Creds {
         email: setup.service_account,
         key,
+    })
+}
+
+/// The newest service account key sitting in the person's downloads, if there is one.
+///
+/// Google's console gives you a file, and the step after it - find the file, open it, copy what is
+/// inside, paste it into a box - is the one that goes wrong. There is nothing to look up: a service
+/// account key says what it is in its own first field, so the daemon can find the file the person
+/// just downloaded and use it.
+pub fn downloaded_key() -> Result<PathBuf, String> {
+    let home = std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .ok_or("HOME is not set, so there is nowhere to look")?;
+    let downloads = PathBuf::from(home).join("Downloads");
+    let listing = std::fs::read_dir(&downloads)
+        .map_err(|e| format!("cannot look in {}: {e}", downloads.display()))?;
+
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in listing.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|kind| kind != "json") {
+            continue;
+        }
+        // Read it rather than guess from the name: the name Google gives the file is the project's,
+        // and a person may have renamed it anyway.
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let is_key = serde_json::from_str::<Value>(&text).is_ok_and(|key| {
+            key.get("type").and_then(Value::as_str) == Some("service_account")
+                && key.get("client_email").is_some()
+        });
+        if !is_key {
+            continue;
+        }
+        let when = entry
+            .metadata()
+            .and_then(|about| about.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        if best.as_ref().is_none_or(|(newest, _)| when > *newest) {
+            best = Some((when, path));
+        }
+    }
+    best.map(|(_, path)| path).ok_or_else(|| {
+        format!(
+            "no service account key in {}. Make one in the Google Cloud console - the key downloads \
+             as a JSON file - and then try again, or give the path of the file.",
+            downloads.display()
+        )
     })
 }
 

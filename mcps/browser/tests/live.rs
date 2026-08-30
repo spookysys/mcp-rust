@@ -257,6 +257,51 @@ fn a_browser_left_by_a_killed_daemon_does_not_block_the_next_one() {
     admin.text("stop_browser", json!({}));
 }
 
+/// A handle whose element has been replaced fails at once and says the page redrew.
+///
+/// This is the silent one. A page that redraws replaces its nodes, Chrome still resolves the old one,
+/// and a click on it does nothing at all while reporting success. The element here is removed and put
+/// back identical, which is what a redraw looks like from outside, so the handle still resolves and
+/// only `isConnected` tells the difference.
+#[test]
+fn a_handle_whose_element_was_replaced_fails_instead_of_doing_nothing() {
+    if !have_chrome() {
+        eprintln!("skipped: no Chrome on this machine, and this backend drives one");
+        return;
+    }
+    let daemon = daemon();
+    let mut admin = daemon.door("admin");
+    admin.open();
+    admin.text(
+        "set_browser",
+        json!({ "headless": true, "profile": profile("stale") }),
+    );
+
+    let mut page = daemon.connect();
+    page.open();
+    let opened = answer(&mut page, "navigate", json!({ "url": PAGE }));
+    let button = handle(opened["page"].as_str().expect("the page"), "- button");
+
+    // Replace the button with an identical one, the way a redraw does.
+    answer(
+        &mut page,
+        "evaluate",
+        json!({
+            "script": "(() => { const b = document.querySelector('button');                        b.replaceWith(b.cloneNode(true)); return 'redrawn' })()"
+        }),
+    );
+
+    let reply = page.tool("click", json!({ "ref": button }));
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    let said = reply["result"]["content"][0]["text"]
+        .as_str()
+        .expect("a message");
+    assert!(said.contains("no longer on the page"), "{said}");
+    assert!(said.contains("snapshot"), "it must say what to do: {said}");
+
+    admin.text("stop_browser", json!({}));
+}
+
 /// A web server on a port of its own, so the tests can drive real HTTP.
 ///
 /// A `data:` URL cannot exercise half of what this backend reports: it makes no requests, so there is
