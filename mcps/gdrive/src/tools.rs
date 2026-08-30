@@ -387,7 +387,17 @@ pub fn update_cell(ctx: &Ctx) -> Result<Out, String> {
 
 /// Set the service account this daemon acts as.
 pub fn set_service_account(ctx: &Ctx) -> Result<Out, String> {
-    let email = config::set_service_account(ctx.str("key_file")?)?;
+    let given = ctx.str("key_file")?.trim();
+    // A person has a file that has just landed in their downloads, not its contents. Taking either
+    // saves them opening it and copying it out, which is the step most likely to go wrong.
+    let key = if given.starts_with('{') {
+        given.to_owned()
+    } else {
+        std::fs::read_to_string(given).map_err(|e| {
+            format!("that is neither a JSON key nor a file this daemon can read: {given}: {e}")
+        })?
+    };
+    let email = config::set_service_account(&key)?;
     mcp::changed(mcp::STATUS);
     Ok(json!({
         "service_account": email,
@@ -422,7 +432,8 @@ pub fn set_account(ctx: &Ctx) -> Result<Out, String> {
 /// Ask Google who we are. The one call that proves the client, the account, and the refresh token all
 /// work together.
 pub fn test_connection(_: &Ctx) -> Result<Out, String> {
-    let configured = config::setup()?.account;
+    let setup = config::setup()?;
+    let as_service = !setup.service_account.is_empty();
     let about = config::with_google(|google| google.about())?;
 
     let said = |path: &str| {
@@ -453,13 +464,34 @@ pub fn test_connection(_: &Ctx) -> Result<Out, String> {
     if let Some(limit) = number("/storageQuota/limit") {
         out["limit_bytes"] = json!(limit);
     }
-    // The address in the settings only names the refresh token in the keyring, so nothing breaks when
-    // it differs. It is still worth saying: a person who set up two accounts wants to know which one
-    // answered.
-    if !account.is_empty() && account != configured {
+    if as_service {
+        // A service account starts able to reach nothing at all, and that is the state a person
+        // setting one up is most likely to be in and least likely to expect. Saying "works" without
+        // saying that would send them off to search for files it cannot see.
+        let reached = config::with_google(|google| google.search("trashed = false", 10, None))?;
+        let count = reached
+            .get("files")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        out["reaches_files"] = json!(count);
+        out["note"] = json!(if count == 0 {
+            format!(
+                "this works, but nothing is shared with it yet, so it can see no files. In Google \
+                 Drive, share the folders you want it to read with `{account}`, the same way you \
+                 would share them with a person."
+            )
+        } else {
+            format!(
+                "it can reach at least {count} files. To give it more, share those folders with \
+                 `{account}` in Google Drive."
+            )
+        });
+    } else if !account.is_empty() && account != setup.account {
+        // Only for a person's own account, where the address names the refresh token in the keyring.
+        // Nothing breaks when it differs, but somebody with two accounts wants to know which answered.
         out["note"] = json!(format!(
-            "the refresh token is filed under `{configured}`, but Google says this token belongs to \
-             `{account}`"
+            "the refresh token is filed under `{}`, but Google says this token belongs to `{account}`",
+            setup.account
         ));
     }
     Ok(out.into())

@@ -50,17 +50,48 @@ function authorising(configured: boolean): HTMLElement {
             el(
                 "li",
                 {},
-                "In the Google Cloud console, under IAM and admin, make a service account, then " +
-                    "add a key to it and choose JSON. A file downloads.",
+                "Open ",
+                el(
+                    "a",
+                    {
+                        href: "https://console.cloud.google.com/iam-admin/serviceaccounts",
+                        target: "_blank",
+                        rel: "noreferrer",
+                    },
+                    "service accounts in the Google Cloud console",
+                ),
+                ", pick or make a project, and press Create service account. A name is all it needs; " +
+                    "skip the optional permission steps, because its access comes from Drive sharing " +
+                    "and not from the project.",
             ),
-            el("li", {}, "Paste the whole contents of that file into Use a service account, below."),
             el(
                 "li",
                 {},
-                "In Google Drive, share the folders and files you want reached with the service " +
-                    "account's address, exactly as you would share them with a person.",
+                "Open the account you made, go to its Keys tab, and press Add key, then Create new " +
+                    "key, then JSON. A file downloads.",
             ),
-            el("li", {}, "Press Test the connection."),
+            el(
+                "li",
+                {},
+                "Put the path of that file into Use a service account, below - the whole contents " +
+                    "work too, but the path is easier. Delete the file afterwards: the key is in " +
+                    "your login keyring by then, and a copy in your downloads folder is a copy too " +
+                    "many.",
+            ),
+            el(
+                "li",
+                {},
+                "In ",
+                el(
+                    "a",
+                    { href: "https://drive.google.com", target: "_blank", rel: "noreferrer" },
+                    "Google Drive",
+                ),
+                ", share the folders you want reached with the account's address, exactly as you " +
+                    "would share them with a person. The address is on the card above once the key " +
+                    "is in.",
+            ),
+            el("li", {}, "Press Test the connection. It reports how many files it can reach."),
         ),
 
         el("h3", {}, "Your own account - reaches everything, expires weekly"),

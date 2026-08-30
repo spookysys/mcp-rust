@@ -153,7 +153,9 @@ fn a_service_account_key_that_is_not_one_is_refused_by_what_is_wrong_with_it() {
         "set_service_account",
         json!({ "key_file": "not json at all" }),
     ));
-    assert!(said.contains("JSON key file"), "{said}");
+    // Neither JSON nor a readable file, and the message says it took the text for a path, because
+    // that is what somebody who mistyped a filename needs to hear.
+    assert!(said.contains("neither a JSON key nor a file"), "{said}");
 
     // Valid JSON, but a different kind of Google credential: an OAuth client file, which people do
     // mix up with a service account key.

@@ -340,5 +340,37 @@ pub fn status() -> Value {
             Err(e) => out["keyring"] = json!(e),
         }
     }
+    out["next"] = json!(next_step(&setup));
     out
+}
+
+/// The one thing to do next, in a sentence.
+///
+/// Setting this up is half a dozen steps across two websites, and a card saying only
+/// `configured: false` leaves a person to work out which of them they are on. This names the next one
+/// and nothing else, so the page always has an answer to "what now".
+fn next_step(setup: &Setup) -> String {
+    if !setup.service_account.is_empty() {
+        return format!(
+            "Share the Drive folders you want reached with {}, then press Test the connection.",
+            setup.service_account
+        );
+    }
+    if setup.client_id.is_empty() && setup.account.is_empty() {
+        return "Make a service account in the Google Cloud console, add a JSON key to it, and give \
+                that key to Use a service account below. It is the way that never expires."
+            .to_owned();
+    }
+    if setup.client_id.is_empty() {
+        return "Set the OAuth client, or better, switch to a service account, which does not expire."
+            .to_owned();
+    }
+    if setup.account.is_empty() {
+        return "Set the account and its refresh token, or better, switch to a service account, \
+                which does not expire."
+            .to_owned();
+    }
+    "Press Test the connection. This is your own account, so Google stops accepting it after seven \
+     days; a service account does not expire."
+        .to_owned()
 }

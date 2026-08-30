@@ -216,7 +216,7 @@ const ADMIN_TOOLS: &[Tool] = &[
                     "key_file": {
                         "type": "string",
                         "format": "password",
-                        "description": "The whole contents of the JSON key file, as downloaded. Its private key goes in the login keyring and nothing reads it back out.",
+                        "description": "The path to the JSON key file as it was downloaded, such as ~/Downloads/project-abc123.json, or its whole contents. Its private key goes in the login keyring and nothing reads it back out.",
                     },
                 },
                 "required": ["key_file"],
