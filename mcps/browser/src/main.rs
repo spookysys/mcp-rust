@@ -1,0 +1,544 @@
+//! A Chrome window this machine owns, driven over the DevTools Protocol.
+//!
+//! One browser per user, started on the first tool call and closed with the daemon. Every agent that
+//! dials this daemon drives the same window, which is what makes a login done once stay done: a person
+//! signs into a site in that window, and the agent that comes along afterwards is already signed in.
+//! It is also the thing to keep in mind about everything on the page door. This browser acts as the
+//! person, with their sessions and their cookies, so a click here is a click they made.
+//!
+//! Two doors. The bare `mcp-browser.sock` serves the page: reading it, and, unless a person has
+//! switched that off, acting on it. `mcp-browser-admin.sock` serves the browser itself: which build,
+//! which profile, whether it shows a window, and whether the acting tools are offered at all.
+//!
+//! ```text
+//! agent  --> mcpcat browser   --> mcp-browser.sock       --> the page
+//! person --> the Cockpit page --> mcp-browser-admin.sock --> the browser
+//! ```
+//!
+//! There is no Playwright here, and the reason is that there did not need to be. Playwright is a Node
+//! library that speaks this protocol; the protocol is JSON over a WebSocket, which this workspace
+//! speaks already. What Playwright gives that had to be written is in two files: [`snapshot`] turns
+//! Chrome's accessibility tree into a short list with a handle on each thing, and [`act`] waits for an
+//! element to be ready before it clicks. Those two are the value; the rest was transport.
+
+mod act;
+mod cdp;
+mod chrome;
+mod config;
+mod sha1;
+mod snapshot;
+mod tools;
+mod ws;
+
+use mcp::{Door, Hints, Mcp, Tool, Value, json};
+
+/// The rule every tool that acts on a page carries, after its own description.
+///
+/// It is in the description because that is what a client puts in front of the model on every
+/// `tools/list`. The model meets the rule at each listing rather than once when it connected, so a long
+/// conversation cannot drift away from it. The page door says it again in `instructing`.
+///
+/// Twice, not once, and this is the one backend here where a click is that serious. The browser is
+/// signed into whatever the person is signed into, so a button on a page can send a message, place an
+/// order, or delete an account, and none of it can be taken back. `mcps/caldav` asks once because it
+/// writes to the person's own calendar and reaches nobody; there is no such promise to make here,
+/// because this daemon cannot know what the button under the pointer does.
+macro_rules! ask_first {
+    ($what:literal) => {
+        concat!(
+            $what,
+            "\n\nThis browser is signed in as the person, so this acts as them and may reach other \
+             people. Say what you are about to do and to which page, and wait for a clear yes to that \
+             exact action. Then, if it sends, posts, buys, or deletes anything, say so and wait for a \
+             second yes to that. \"ok\" or no objection is not a yes, and a yes to one action is not \
+             a yes to the next."
+        )
+    };
+}
+
+/// The `ref` argument every tool that acts on one element takes.
+fn ref_arg() -> Value {
+    json!({
+        "type": "string",
+        "description": "The element's handle from the last snapshot, such as `e7`. Handles come from \
+                        `snapshot` and last as long as the page does.",
+    })
+}
+
+// ---- reading a page -------------------------------------------------------------------------------
+
+const READS: &[Tool] = &[
+    Tool::new(
+        "snapshot",
+        "The page as a list of what is on it, each thing with a handle. Start here: every tool that \
+         clicks or types needs a handle from this, and it is also what to read instead of a \
+         screenshot, because a picture cannot be clicked.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "depth": { "type": "integer", "description": "Stop this many levels down. Leave it out for the whole page; use it on a page too long to read." },
+                },
+            })
+        },
+        tools::snapshot,
+    )
+    .titled("What is on the page")
+    .doing(Hints::READS),
+    Tool::new(
+        "find",
+        "The lines of the snapshot whose text matches, with their handles. Use it on a long page \
+         when you know what you are looking for, instead of reading the whole snapshot.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string", "description": "What to look for. Case is ignored." },
+                },
+                "required": ["text"],
+            })
+        },
+        tools::find,
+    )
+    .titled("Find something on the page")
+    .doing(Hints::READS),
+    Tool::new(
+        "console_messages",
+        "What the page printed, and what Chrome printed about the page. This is where a script that \
+         failed says so. The records start again at each page.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "level": {
+                        "type": "string",
+                        "description": "`problems` for errors and warnings only, `all` for everything, or one level such as `log`. Default all.",
+                    },
+                },
+            })
+        },
+        tools::console_messages,
+    )
+    .titled("What the page printed")
+    .doing(Hints::READS),
+    Tool::new(
+        "network_requests",
+        "What the page asked for over the network, with the status of each. This is where a missing \
+         file or a refused API call shows up. The records start again at each page.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "Only requests whose address contains this." },
+                    "problems_only": { "type": "boolean", "description": "Only the ones that failed or answered 400 and up." },
+                },
+            })
+        },
+        tools::network_requests,
+    )
+    .titled("What the page asked for")
+    .doing(Hints::READS),
+    Tool::new(
+        "screenshot",
+        "A picture of the page, written to disk. The answer is the path; the image itself does not \
+         come back, because it is large and a model cannot act on it. Use `snapshot` to work out what \
+         to click, and this when somebody wants to see the page.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "full_page": { "type": "boolean", "description": "The whole scrollable page rather than what is on screen. Default false." },
+                    "directory": { "type": "string", "description": "Where to put it. Default the cache directory for this daemon." },
+                },
+            })
+        },
+        tools::screenshot,
+    )
+    .titled("Take a screenshot")
+    .doing(Hints::READS),
+    Tool::new(
+        "wait_for",
+        "Wait for the page to say something, or to stop saying it, then answer with the page. Use it \
+         after an action that starts something slow. With neither text given it simply waits.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string", "description": "Wait until this appears on the page." },
+                    "text_gone": { "type": "string", "description": "Wait until this is no longer on the page." },
+                    "seconds": { "type": "number", "description": "How long to wait at most. Default 10, most 120." },
+                },
+            })
+        },
+        tools::wait_for,
+    )
+    .titled("Wait for the page")
+    .doing(Hints::READS),
+];
+
+// ---- acting on a page -----------------------------------------------------------------------------
+
+const ACTS: &[Tool] = &[
+    Tool::new(
+        "navigate",
+        ask_first!(
+            "Open a page. A bare address such as example.org is read as https. The answer is the \
+             page that loaded."
+        ),
+        || {
+            json!({
+                "type": "object",
+                "properties": { "url": { "type": "string", "description": "Where to go." } },
+                "required": ["url"],
+            })
+        },
+        tools::navigate,
+    )
+    .titled("Open a page")
+    .doing(Hints::WRITES.networked()),
+    Tool::new(
+        "navigate_back",
+        ask_first!("Go back to the previous page in this tab."),
+        || json!({ "type": "object", "additionalProperties": false }),
+        tools::navigate_back,
+    )
+    .titled("Go back")
+    .doing(Hints::WRITES.networked()),
+    Tool::new(
+        "click",
+        ask_first!(
+            "Click something. The pointer moves there first and waits until the element can really \
+             be clicked, so a button behind a banner or still animating is waited for rather than \
+             missed. The answer is the page as it became."
+        ),
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "ref": ref_arg(),
+                    "button": { "type": "string", "enum": ["left", "right", "middle"], "description": "Default left." },
+                    "double": { "type": "boolean", "description": "Double click. Default false." },
+                },
+                "required": ["ref"],
+            })
+        },
+        tools::click,
+    )
+    .titled("Click")
+    .doing(Hints::WRITES.networked()),
+    Tool::new(
+        "hover",
+        ask_first!(
+            "Move the pointer over something without clicking, for a menu or a tooltip that opens on \
+             hover."
+        ),
+        || {
+            json!({
+                "type": "object",
+                "properties": { "ref": ref_arg() },
+                "required": ["ref"],
+            })
+        },
+        tools::hover,
+    )
+    .titled("Hover")
+    .doing(Hints::WRITES),
+    Tool::new(
+        "type",
+        ask_first!(
+            "Put text into a field. What is in the field is replaced unless `append` is true. \
+             `submit` presses Enter afterwards, which is what sends a search box or a login form."
+        ),
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "ref": ref_arg(),
+                    "text": { "type": "string", "description": "What to put in it." },
+                    "append": { "type": "boolean", "description": "Add to what is there instead of replacing it. Default false." },
+                    "submit": { "type": "boolean", "description": "Press Enter afterwards. Default false." },
+                },
+                "required": ["ref", "text"],
+            })
+        },
+        tools::type_text,
+    )
+    .titled("Type into a field")
+    .doing(Hints::WRITES),
+    Tool::new(
+        "fill_form",
+        ask_first!(
+            "Fill several fields in one call. It stops at the first field that will not take a value \
+             and says how many were filled, so a form is never left half done without saying so."
+        ),
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "fields": {
+                        "type": "array",
+                        "description": "The fields to fill, in order.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "ref": ref_arg(),
+                                "value": { "type": "string", "description": "What to put in that field." },
+                            },
+                            "required": ["ref", "value"],
+                        },
+                    },
+                },
+                "required": ["fields"],
+            })
+        },
+        tools::fill_form,
+    )
+    .titled("Fill in a form")
+    .doing(Hints::WRITES),
+    Tool::new(
+        "select_option",
+        ask_first!(
+            "Choose in a dropdown, by the option's text or its value. Give more than one only for a \
+             dropdown that takes more than one."
+        ),
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "ref": ref_arg(),
+                    "values": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Which options, by their text or their value.",
+                    },
+                },
+                "required": ["ref", "values"],
+            })
+        },
+        tools::select_option,
+    )
+    .titled("Choose in a dropdown")
+    .doing(Hints::WRITES),
+    Tool::new(
+        "press_key",
+        ask_first!(
+            "Press one key, where it is focused now. Enter, Tab, Escape, an arrow, or a single \
+             character. For putting text in a field use `type`, which is one call rather than one \
+             per letter."
+        ),
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "key": { "type": "string", "description": "Such as Enter, Tab, Escape, ArrowDown, or a single character." },
+                    "hold": {
+                        "type": "array",
+                        "items": { "type": "string", "enum": ["Alt", "Control", "Meta", "Shift"] },
+                        "description": "Modifiers to hold while pressing it.",
+                    },
+                },
+                "required": ["key"],
+            })
+        },
+        tools::press_key,
+    )
+    .titled("Press a key")
+    .doing(Hints::WRITES),
+    Tool::new(
+        "handle_dialog",
+        ask_first!(
+            "Answer a dialog the page opened with alert, confirm, or prompt. A page waiting on one \
+             answers nothing else, so this has to happen before anything can go on."
+        ),
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "accept": { "type": "boolean", "description": "true presses OK, false presses Cancel." },
+                    "text": { "type": "string", "description": "What to type, for a prompt." },
+                },
+                "required": ["accept"],
+            })
+        },
+        tools::handle_dialog,
+    )
+    .titled("Answer a dialog")
+    .doing(Hints::WRITES),
+    Tool::new(
+        "tabs",
+        ask_first!(
+            "List the tabs, or open, switch to, or close one. Closing a tab loses whatever was typed \
+             into it. Switching changes which tab every other tool acts on, and the handles from the \
+             old tab stop working."
+        ),
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "open", "select", "close"], "description": "Default list." },
+                    "index": { "type": "integer", "description": "Which tab, as numbered in the list. Needed by select and close." },
+                    "url": { "type": "string", "description": "Where a new tab should open. Default a blank page." },
+                },
+            })
+        },
+        tools::tabs,
+    )
+    .titled("Tabs")
+    .doing(Hints::WRITES),
+    Tool::new(
+        "resize",
+        ask_first!(
+            "Change the size of the page, to see how a site lays out at that width. The size is \
+             remembered for the next browser too."
+        ),
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "width": { "type": "integer", "description": "In CSS pixels." },
+                    "height": { "type": "integer", "description": "In CSS pixels." },
+                },
+                "required": ["width", "height"],
+            })
+        },
+        tools::resize,
+    )
+    .titled("Resize the page")
+    .doing(Hints::WRITES),
+    Tool::new(
+        "evaluate",
+        ask_first!(
+            "Run JavaScript in the page and return what it evaluates to. This is the sharpest tool \
+             here: it runs as the signed-in person, so it can read anything the page can read, \
+             including what is in a form, and it can do anything a click could do. Prefer the other \
+             tools, and use this when nothing else reaches what you need."
+        ),
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "script": {
+                        "type": "string",
+                        "description": "An expression, such as `document.title`. With `ref`, a function instead, such as `function () { return this.value }`, called on that element.",
+                    },
+                    "ref": ref_arg(),
+                },
+                "required": ["script"],
+            })
+        },
+        tools::evaluate,
+    )
+    .confirming()
+    .titled("Run a script in the page")
+    .doing(Hints::WRITES.networked()),
+];
+
+/// What the page door serves right now.
+///
+/// Asked for on each request, so the admin switch takes effect at once. Nothing here announces the
+/// change: the lib asks this again after every tool call and tells this door's clients when the answer
+/// moves.
+fn page_tools() -> Vec<Tool> {
+    let mut tools = READS.to_vec();
+    if config::acting() {
+        tools.extend_from_slice(ACTS);
+    }
+    tools
+}
+
+const ADMIN_TOOLS: &[Tool] = &[
+    Tool::new(
+        "set_browser",
+        "Change which browser is run and how. Only what you name changes. A change that the running \
+         browser cannot follow closes it, and the next tool call starts one that matches.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "binary": { "type": "string", "description": "The browser to run, such as /usr/bin/google-chrome. It must be Chrome or Chromium: nothing else speaks this protocol." },
+                    "profile": { "type": "string", "description": "The profile directory, which is where the logins live. Point it at an existing profile to inherit those sessions." },
+                    "headless": { "type": "boolean", "description": "false shows a window, which is how you sign into a site by hand and how you watch what an agent does. Default is a window when there is a display and none when there is not." },
+                },
+            })
+        },
+        tools::set_browser,
+    )
+    .titled("Set the browser")
+    .doing(Hints::WRITES),
+    Tool::new(
+        "offer_acting",
+        "Offer the tools that act on a page, or stop offering them. Switched off, the eleven tools \
+         that click, type, and run scripts leave the page door entirely, and an agent connecting \
+         there can read pages and nothing else. Nothing about the browser changes, and switching it \
+         back brings them back.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "acting": { "type": "boolean", "description": "true offers them, false takes them off the page door. The status card reports the current state under the same name." },
+                },
+                "required": ["acting"],
+            })
+        },
+        tools::offer_acting,
+    )
+    .titled("Offer the acting tools")
+    .doing(Hints::WRITES),
+    Tool::new(
+        "stop_browser",
+        "Close the browser. Whatever is typed into a page is lost, and the profile keeps the logins, \
+         so signing in again is not needed. The next tool call on the page door starts a new one.",
+        || json!({ "type": "object", "additionalProperties": false }),
+        tools::stop,
+    )
+    .titled("Close the browser")
+    .doing(Hints::DESTROYS)
+    .confirming(),
+];
+
+// `described` is the line systemd shows; `instructing` is what the model is told on connecting.
+const DOORS: &[Door] = &[
+    Door::asking(None, page_tools)
+        .described("browser MCP - a Chrome window, for an agent")
+        .instructing(
+            "A Chrome window this machine owns. Call `snapshot` first: it is the page written out as \
+             a list, and every tool that clicks or types needs a handle from it, such as `e7`. Read \
+             the snapshot rather than a screenshot; a picture has no handles and cannot be clicked. \
+             Handles last as long as the page does, and every tool that changes the page answers with \
+             a fresh snapshot, so the handles in the last answer are the ones to use next. Times come \
+             back as the local wall clock with its offset. This browser is signed in as the person, \
+             with their cookies and their sessions, so anything you do here is done as them and can \
+             reach other people: ask before each action, and ask again before anything that sends, \
+             buys, posts, or deletes. If the tools that click and type are not in your list, the \
+             person has switched them off on the Browser page in Cockpit, and this door reads only.",
+        ),
+    Door::new(Some("admin"), ADMIN_TOOLS)
+        .described("browser MCP - the admin door, where a person sets up the browser")
+        .instructing(
+            "The browser this daemon runs: which build, which profile, and whether it shows a \
+             window. `offer_acting` decides whether the page door offers the tools that click and \
+             type at all, which is how a person gives an agent a browser it can read and not touch. \
+             Nothing here opens a page.",
+        ),
+];
+
+struct Browser;
+
+impl Mcp for Browser {
+    const NAME: &'static str = "browser";
+    const VERSION: &'static str = env!("CARGO_PKG_VERSION");
+
+    fn doors() -> &'static [Door] {
+        DOORS
+    }
+
+    /// Settings only, and never a command to Chrome. A page reads this on every load and subscribes
+    /// to it, so a browser that was slow to answer would make the page hang.
+    fn status() -> Value {
+        config::status()
+    }
+}
+
+fn main() -> ! {
+    mcp::run::<Browser>()
+}

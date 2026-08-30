@@ -1,0 +1,228 @@
+//! The browser this daemon runs, and the settings that decide how.
+//!
+//! One browser, started on the first tool call and kept for the life of the daemon. A tool takes the
+//! session out of the slot, releases the lock, does its work, and puts it back, so the lock is never
+//! held across a round trip to Chrome and the admin tools never wait behind a slow page.
+//!
+//! Whether the window is visible is worked out rather than assumed. A daemon started from a graphical
+//! session should show its window, because that is how a person logs into a site by hand and how they
+//! see what an agent is doing. A daemon on a machine with no display has no such choice, and starting
+//! a visible Chrome there fails with a message about X. So the default follows the environment, and a
+//! person who wants the other one says so on the admin door.
+
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use mcp::{Value, json, store, xdg};
+
+use crate::cdp::Cdp;
+use crate::chrome::{self, Chrome};
+use crate::snapshot::Refs;
+
+/// The settings file, under `$XDG_CONFIG_HOME/mcp-browser/`.
+const FILE: &str = "browser.json";
+
+/// How the browser is started.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Settings {
+    pub binary: PathBuf,
+    /// The profile directory: cookies, logins, extensions. It is the only copy of what a person has
+    /// signed into here, so it is data, not cache.
+    pub profile: PathBuf,
+    pub headless: bool,
+    pub width: u32,
+    pub height: u32,
+    /// Whether the tools that change a page are on the page door at all.
+    pub acting: bool,
+}
+
+impl Settings {
+    /// What to use when nothing has been set.
+    fn fresh() -> Result<Settings, String> {
+        Ok(Settings {
+            binary: chrome::found().ok_or(
+                "no Chrome on this machine. Install google-chrome or chromium, or name another \
+                 build with `set_browser` on the admin door.",
+            )?,
+            profile: xdg::data("browser")?.join("profile"),
+            // No display means no visible window is possible, so the choice is made for us.
+            headless: std::env::var_os("WAYLAND_DISPLAY").is_none()
+                && std::env::var_os("DISPLAY").is_none(),
+            width: 1280,
+            height: 800,
+            acting: true,
+        })
+    }
+}
+
+/// The settings, once read.
+static SETTINGS: Mutex<Option<Settings>> = Mutex::new(None);
+/// The running browser, and what the last snapshot named.
+static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+
+/// A browser that is running, and the connection driving it.
+pub struct Session {
+    /// Killed when this is dropped, which is what stops a window outliving the daemon.
+    _chrome: Chrome,
+    pub cdp: Cdp,
+    /// The handles the last snapshot handed out. Cleared whenever the page changes under them.
+    pub refs: Refs,
+}
+
+/// How the browser is started right now.
+pub fn settings() -> Result<Settings, String> {
+    let mut cached = mcp::lock(&SETTINGS, "the browser settings");
+    if let Some(known) = cached.as_ref() {
+        return Ok(known.clone());
+    }
+
+    let mut settings = Settings::fresh()?;
+    if let Some(saved) = store::load(&xdg::config("browser")?, FILE)? {
+        let text = |key: &str| saved.get(key).and_then(Value::as_str).map(PathBuf::from);
+        let flag = |key: &str| saved.get(key).and_then(Value::as_bool);
+        let size = |key: &str| saved.get(key).and_then(Value::as_u64).map(|n| n as u32);
+        if let Some(binary) = text("binary") {
+            settings.binary = binary;
+        }
+        if let Some(profile) = text("profile") {
+            settings.profile = profile;
+        }
+        if let Some(headless) = flag("headless") {
+            settings.headless = headless;
+        }
+        if let Some(acting) = flag("acting") {
+            settings.acting = acting;
+        }
+        if let Some(width) = size("width") {
+            settings.width = width;
+        }
+        if let Some(height) = size("height") {
+            settings.height = height;
+        }
+    }
+    *cached = Some(settings.clone());
+    Ok(settings)
+}
+
+/// Change the settings, and stop the browser so the next call starts one that matches.
+pub fn save(changed: impl FnOnce(&mut Settings)) -> Result<Settings, String> {
+    let mut settings = settings()?;
+    let before = settings.clone();
+    changed(&mut settings);
+    store::save(
+        &xdg::config("browser")?,
+        FILE,
+        &json!({
+            "binary": settings.binary.display().to_string(),
+            "profile": settings.profile.display().to_string(),
+            "headless": settings.headless,
+            "width": settings.width,
+            "height": settings.height,
+            "acting": settings.acting,
+        }),
+    )?;
+    *mcp::lock(&SETTINGS, "the browser settings") = Some(settings.clone());
+
+    // Only a change the running browser cannot follow costs it its life. Offering or hiding the
+    // acting tools is about this daemon, not about Chrome, so it never closes a window somebody was
+    // looking at.
+    let same_browser = (&before.binary, &before.profile, before.headless)
+        == (&settings.binary, &settings.profile, settings.headless);
+    if !same_browser {
+        stop();
+    } else if (before.width, before.height) != (settings.width, settings.height) {
+        let _ = with_browser(|session| resize(&session.cdp, settings.width, settings.height));
+    }
+    Ok(settings)
+}
+
+/// Whether the tools that change a page are on the page door.
+///
+/// The lib asks this on every `tools/list` and every `tools/call`, so it must be cheap and must never
+/// fail. Settings that will not parse answer `true`, because hiding tools over a broken file would be
+/// a stranger failure than showing them.
+pub fn acting() -> bool {
+    settings().map(|settings| settings.acting).unwrap_or(true)
+}
+
+/// Close the browser. The next tool call starts a new one.
+pub fn stop() {
+    *mcp::lock(&SESSION, "the browser session") = None;
+}
+
+/// Run `work` against the browser, starting one if none is running.
+///
+/// A browser that has died since the last call is replaced rather than reported: Chrome closed by the
+/// person, or gone with a crash, is a normal thing to find, and a tool that answered "the browser is
+/// gone" would leave the caller with nothing to do but ask again.
+pub fn with_browser<T>(work: impl FnOnce(&mut Session) -> Result<T, String>) -> Result<T, String> {
+    let mut slot = mcp::lock(&SESSION, "the browser session");
+    // Liveness is the protocol, not the process: `alive` is false because the reader thread saw the
+    // connection end, which is the browser itself saying so.
+    if slot.as_ref().is_some_and(|session| !session.cdp.alive()) {
+        *slot = None;
+    }
+    if slot.is_none() {
+        *slot = Some(start()?);
+    }
+    let session = slot.as_mut().ok_or("the browser did not start")?;
+    work(session)
+}
+
+/// Start Chrome, connect to it, and attach to its first tab.
+fn start() -> Result<Session, String> {
+    let settings = settings()?;
+    let chrome = Chrome::launch(&settings)?;
+    let cdp = Cdp::connect("127.0.0.1", chrome.port, &chrome.path)?;
+
+    let targets = cdp.browser("Target.getTargets", json!({}))?;
+    let page = targets
+        .get("targetInfos")
+        .and_then(Value::as_array)
+        .and_then(|targets| targets.iter().find(|target| target["type"] == "page"))
+        .and_then(|target| target["targetId"].as_str())
+        .ok_or("the browser started with no tab in it")?
+        .to_owned();
+    cdp.attach(&page)?;
+    resize(&cdp, settings.width, settings.height)?;
+
+    Ok(Session {
+        _chrome: chrome,
+        cdp,
+        refs: Refs::new(),
+    })
+}
+
+/// Set the size of the page inside the window.
+///
+/// Chrome's `--window-size` sizes the window with its chrome on; a page that lays out at 1280 wants
+/// 1280 of page. Overriding the metrics is what gives it exactly that, and it is also the only way to
+/// change the size without restarting.
+pub fn resize(cdp: &Cdp, width: u32, height: u32) -> Result<(), String> {
+    cdp.page(
+        "Emulation.setDeviceMetricsOverride",
+        json!({ "width": width, "height": height, "deviceScaleFactor": 0, "mobile": false }),
+    )
+    .map(|_| ())
+}
+
+/// What the status card shows. Settings only, and never a command to Chrome: a page reads this on
+/// every load and subscribes to it, so a browser that was slow to answer would make the page hang.
+pub fn status() -> Value {
+    match settings() {
+        Ok(settings) => json!({
+            "browser": settings.binary.display().to_string(),
+            "profile": settings.profile.display().to_string(),
+            "headless": settings.headless,
+            "width": settings.width,
+            "height": settings.height,
+            "acting": settings.acting,
+            // Whether a window is up right now. This is the only field that is about the moment
+            // rather than the settings, and it is read from the slot without touching Chrome.
+            "running": mcp::lock(&SESSION, "the browser session")
+                .as_ref()
+                .is_some_and(|session| session.cdp.alive()),
+        }),
+        Err(e) => json!({ "problem": e }),
+    }
+}

@@ -14,4 +14,12 @@ license.workspace = true
 # The workspace's one other dependency, already carried by `mcp` and every backend. `store` writes the
 # settings a backend keeps between runs, and JSON is what the rest of this workspace speaks.
 serde_json = { workspace = true }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+
+[features]
+default = ["tls"]
+# `http` and `tls` are one feature, because the request writer works over `Stream` and `Stream` is where
+# the TLS is. Turning it off leaves the parts that reach nobody: base64, the date spellings, the zones.
+# `mcps/browser` is the caller that wants those and no TLS stack: it speaks to Chrome on this machine,
+# and building rustls for a base64 encoder would be a megabyte for twenty lines.
+tls = ["dep:rustls"]

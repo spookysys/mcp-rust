@@ -68,9 +68,16 @@ Cockpit page connects to a socket directly, with no `mcpcat`, and by convention 
   A connection with TLS, HTTP/1.1 for CalDAV, base64, the date spellings the protocols use, and the zone
   files behind the wall clocks in them. It knows nothing about MCP and does not depend on `mcp`, so it
   sits at the top level beside `mcpcat/` rather than under `mcps/`, because it is not an MCP either.
-  A backend that reaches nobody does not depend on it, and so never builds a TLS stack.
+  Its `tls` feature carries `http` with it and is on by default; a backend that reaches nobody over TLS
+  turns it off and gets the base64 and the zones without a TLS stack.
 - `mcps/caldav/` - calendars and tasks on a CalDAV server. Nothing is mirrored: every read is a request.
 - `mcps/imap/` - mail on an IMAP server, several accounts, sending over SMTP. Nothing is mirrored either.
+- `mcps/gdrive/` - files on Google Drive and cells in a Google spreadsheet. Nothing is mirrored either.
+  Drive v3 and Sheets v4 are JSON over HTTPS with a bearer token, so there is no client library and
+  nothing generated: `api.rs` is nine requests.
+- `mcps/browser/` - one Chrome window this machine owns, driven over the DevTools Protocol. It is the
+  one backend here that runs another program, so it also owns that program's life: see *A browser is a
+  process* below.
 - `mcps/<name>/` - `src/`, `deploy/` (the `.service` + `env.example`), `tests/`. Its views live in
   `ui/<name>/`.
 - `ui/` - one Bun source tree, built into one Cockpit package per MCP. A backend under `mcps/` has
@@ -237,6 +244,29 @@ the keyboard, never for a caller.
 - **The UI never reads a backend's SQLite.** The backend owns its schema and serves pages. Two readers
   with private assumptions about WAL, `busy_timeout`, and half-written rows is the same bug family as
   a truncated file passing an existence check.
+
+#### A browser is a process, and the daemon owns its life
+
+`mcps/browser` runs Chrome, and that makes it the one backend here responsible for a program that
+outlives a request. The rules below are about that, and they apply to any backend that starts another
+program.
+
+- **A daemon that is killed outright runs no destructor, so cleaning up cannot only happen on the way
+  out.** `Drop` runs on a tidy exit and never on `SIGKILL`, on the out-of-memory killer, or on a power
+  cut. A backend that only stopped its program in `Drop` would leave one running every time, and
+  Chrome allows one process per profile, so the *next* start would fail with a refusal that reads like
+  a bug in our code. So the clearing up happens at the start instead: a launch first kills what the
+  launch before it left. Stopping on the way out is still done, because it is tidier and faster; it is
+  not what the design rests on.
+- **Kill the group, not the process.** Chrome runs a zygote, a GPU process, and one process per tab.
+  The browser is started in a process group of its own so one signal reaches all of them, and
+  `KillMode=mixed` in the unit keeps systemd out of it.
+- **Only ever kill something you can prove is yours.** The pid we wrote down is not enough, because a
+  pid is reused. The process's command line must also name this profile *and* the debugging port only
+  we ask for. Killing a window somebody was working in is far worse than failing to start.
+- **A test that drives the real program cleans up after itself.** The test harness kills a daemon with
+  a signal, which is exactly the case above, so a live test that does not stop its browser leaves one
+  running on the developer's machine every time it runs.
 
 ### Proving it works
 
@@ -495,7 +525,9 @@ MCP `2026-07-28` removed the `initialize` handshake. Each request now names its 
 ### Measured, not guessed
 
 Release build on one laptop, 2026-08-20. The `mcpcat` row was re-measured on 2026-08-21, after its read
-buffer went from 64 KiB to 8 KiB. The perf test in `mcps/examples/demo/tests/daemon.rs` re-measures the round
+buffer went from 64 KiB to 8 KiB, and the binaries row on 2026-08-30, when `mcps/browser` arrived and
+made the TLS in `net` optional. That row is the whole argument for the `tls` feature: `browserd` speaks
+to Chrome on this machine and is 1.3 MB smaller than it would be linking rustls to reach nobody. The perf test in `mcps/examples/demo/tests/daemon.rs` re-measures the round
 trip and fails if it regresses past a millisecond.
 
 | | |
@@ -505,7 +537,7 @@ trip and fails if it regresses past a millisecond.
 | `mcpcat`, per open connection | **0.5 MB** PSS (2.2 MB RSS) |
 | the same connection through `socat -t60` | 1.3 MB PSS (4.0 MB RSS), 8 libraries |
 | the same connection through `ncat -U` | 2.9 MB PSS (7.9 MB RSS), 12 libraries |
-| binaries | 0.63 MB a backend, 0.36 MB `mcpcat` |
+| binaries | 0.36 MB `mcpcat`, 0.66 MB a backend that reaches nobody, 1.07 MB one that speaks only to this machine, 2.2 to 2.4 MB one with TLS |
 | for comparison, an MCP server on Node or Python | 30 to 150 MB |
 
 PSS is the column to read: RSS counts shared library pages, and `ncat` links twelve of them. Those three
@@ -533,8 +565,21 @@ certificate verification. It was measured against the alternatives before it was
 binary and 1.85 MB PSS, against 2.63 MB PSS for OpenSSL through FFI and 2.86 MB for the same rustls with
 `aws-lc-rs`. Fifteen crates come with it and none is `syn`. Certificates come from the machine's own
 trust store rather than a bundle compiled in, so a CA the person added is trusted and nothing goes
-stale. Only the two backends that reach a server link it: the settings, the directories and the keyring
-are in `mcp`, so a backend that talks to nobody gets those without a TLS stack.
+stale. Only the backends that reach a server on the internet link it: the settings, the directories and
+the keyring are in `mcp`, so a backend that talks to nobody gets those without a TLS stack.
+
+**Which backends link it is now written down rather than implied.** `net`'s `tls` feature is off in the
+workspace's dependency line and `mcps/caldav`, `mcps/imap` and `mcps/gdrive` each ask for it, so adding
+a backend makes you decide. `mcps/browser` does not ask: it speaks to Chrome on this machine and wants
+`b64` for the WebSocket handshake and `tz` for the times it reports. Building rustls for a base64
+encoder would be a megabyte for twenty lines.
+
+`mcps/browser` also reaches two programs outside this workspace, and both are worth naming here. It
+runs **Chrome** and speaks its DevTools Protocol, which is the whole point of it; nothing else on this
+machine speaks that protocol, so Firefox and LibreWolf cannot be driven by this backend. And it stops a
+browser through **`kill`**, because sending a signal to a process group needs `libc` and this workspace
+does not build it. That is the same trade `mcp::secret` makes when it reaches the keyring through
+`secret-tool`.
 
 Adding any dependency needs a paragraph here saying why, and a lib may never depend on a backend.
 `ui/` is the only directory with `node_modules`, and nothing in Rust may depend on it or need it to

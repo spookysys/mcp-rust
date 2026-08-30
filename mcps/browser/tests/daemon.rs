@@ -1,0 +1,240 @@
+//! Integration tests for the browser backend, each driving the real binary over a real socket.
+//!
+//! No test here starts Chrome. What is tested is what a client sees before any page is opened: which
+//! tools each door offers, what the switch on the admin door does to that list, and that the rules a
+//! model has to follow are where a model will meet them. `tests/live.rs` is the other half, and it
+//! drives a real browser.
+//!
+//! The daemon keeps its settings under `$XDG_CONFIG_HOME`, so this binary points that at a directory
+//! of its own before it starts anything. Otherwise a test run would rewrite the developer's real
+//! browser settings, which is the sort of thing you only notice afterwards.
+
+mod common;
+
+use mcp::json;
+
+use common::{daemon, tool_names};
+
+/// The page door offers the reads before the writes, which is how a door is sorted here.
+#[test]
+fn the_page_door_lists_the_reads_before_the_writes() {
+    let daemon = daemon();
+    let mut page = daemon.connect();
+    page.open();
+
+    let names = tool_names(&mut page);
+    let reads = [
+        "snapshot",
+        "find",
+        "console_messages",
+        "network_requests",
+        "screenshot",
+        "wait_for",
+    ];
+    assert_eq!(&names[..reads.len()], &reads, "{names:?}");
+    assert!(names.contains(&"click".to_owned()), "{names:?}");
+    assert!(names.contains(&"evaluate".to_owned()), "{names:?}");
+}
+
+/// The admin door sets up the browser and cannot touch a page.
+#[test]
+fn the_admin_door_sets_up_the_browser_and_opens_nothing() {
+    let daemon = daemon();
+    let mut admin = daemon.door("admin");
+    admin.open();
+
+    assert_eq!(
+        tool_names(&mut admin),
+        ["set_browser", "offer_acting", "stop_browser"]
+    );
+}
+
+/// The doors do not nest. An agent given the page door cannot change which profile the browser runs
+/// with, and a page at the admin door cannot click anything.
+#[test]
+fn neither_door_can_call_the_other_ones_tools() {
+    let daemon = daemon();
+    let mut page = daemon.connect();
+    page.open();
+    let mut admin = daemon.door("admin");
+    admin.open();
+
+    assert_eq!(
+        page.tool("set_browser", json!({ "headless": true }))["error"]["message"],
+        "no such tool: set_browser"
+    );
+    assert_eq!(
+        admin.tool("click", json!({ "ref": "e1" }))["error"]["message"],
+        "no such tool: click"
+    );
+}
+
+/// Switching the acting tools off takes them off the page door entirely, and an agent there is left
+/// with a browser it can read and cannot touch.
+///
+/// Off, not merely refused: a tool an agent can see is a tool it will try, and the refusal would come
+/// back as a failure it might work around. A tool that is not on the door is not in its list at all.
+#[test]
+fn the_acting_tools_can_be_taken_off_the_page_door_and_put_back() {
+    let daemon = daemon();
+    let mut page = daemon.connect();
+    page.open();
+    // The lib tells a door's clients when its list moves, and this is the door whose list moves.
+    page.wants_list_changes();
+    let mut admin = daemon.door("admin");
+    admin.open();
+
+    let all = tool_names(&mut page).len();
+    assert!(all > 6, "the page door starts with everything: {all}");
+
+    admin.text("offer_acting", json!({ "acting": false }));
+    let reading = tool_names(&mut page);
+    assert_eq!(
+        reading,
+        [
+            "snapshot",
+            "find",
+            "console_messages",
+            "network_requests",
+            "screenshot",
+            "wait_for"
+        ]
+    );
+    assert_eq!(
+        page.tool("click", json!({ "ref": "e1" }))["error"]["message"],
+        "no such tool: click",
+        "a tool that is not offered is not there at all"
+    );
+
+    admin.text("offer_acting", json!({ "acting": true }));
+    assert_eq!(tool_names(&mut page).len(), all);
+}
+
+/// The status card is settings only. It must answer without starting a browser, because a Cockpit page
+/// reads it on every load and subscribes to it.
+#[test]
+fn the_status_card_answers_without_starting_a_browser() {
+    let daemon = daemon();
+    let mut admin = daemon.door("admin");
+    admin.open();
+
+    let status = admin.resource(mcp::STATUS);
+    assert_eq!(status["running"], false, "{status}");
+    assert_eq!(status["acting"], true, "{status}");
+    assert_eq!(status["width"], 1280, "{status}");
+}
+
+/// Every tool that acts on a page carries the consent rule in its own description, because that is
+/// what a client puts in front of the model on every listing.
+///
+/// The wording asks twice, and it says why: this browser is signed in as the person, so a button on a
+/// page can send a message or place an order, and this daemon cannot know which button does what.
+#[test]
+fn every_acting_tool_carries_the_consent_rule_and_no_read_does() {
+    let daemon = daemon();
+    let mut page = daemon.connect();
+    page.open();
+
+    let tools = page.list_all("tools/list", "tools");
+    let described = |name: &str| {
+        tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap_or_else(|| panic!("no tool called {name}"))["description"]
+            .as_str()
+            .expect("a description")
+            .to_owned()
+    };
+
+    for acting in [
+        "navigate",
+        "navigate_back",
+        "click",
+        "hover",
+        "type",
+        "fill_form",
+        "select_option",
+        "press_key",
+        "handle_dialog",
+        "tabs",
+        "resize",
+        "evaluate",
+    ] {
+        let text = described(acting);
+        assert!(text.contains("signed in as the person"), "{acting}: {text}");
+        assert!(text.contains("second yes"), "{acting}: {text}");
+        assert!(text.contains("not a yes"), "{acting}: {text}");
+    }
+
+    for reading in ["snapshot", "find", "screenshot", "console_messages"] {
+        assert!(
+            !described(reading).contains("second yes"),
+            "a read must not ask permission: {reading}"
+        );
+    }
+}
+
+/// `evaluate` runs whatever it is given as the signed-in person, so the client is told to put every
+/// call to them. `Tool::confirming` is the half a client enforces, where the description is the half a
+/// model reads.
+#[test]
+fn running_a_script_is_marked_for_the_client_to_confirm() {
+    let daemon = daemon();
+    let mut page = daemon.connect();
+    page.open();
+
+    let tools = page.list_all("tools/list", "tools");
+    let marked = |name: &str| {
+        tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap_or_else(|| panic!("no tool called {name}"))["_meta"]
+            .get("anthropic/requiresUserInteraction")
+            .cloned()
+    };
+    assert_eq!(marked("evaluate"), Some(json!(true)));
+    // A click is marked in its description and not here, because a browser where every click needs a
+    // dialog is a browser nobody drives. The marker is kept for the one tool that can do anything.
+    assert_eq!(marked("click"), None);
+    assert_eq!(marked("snapshot"), None);
+}
+
+/// Each door tells a connecting model what that door is for, and the page door says the thing that
+/// matters most about this backend: the browser is the person's own.
+#[test]
+fn each_door_says_what_it_is_for_when_a_client_connects() {
+    let daemon = daemon();
+    let mut page = daemon.connect();
+    page.open();
+    let mut admin = daemon.door("admin");
+    admin.open();
+
+    let on_page = page.instructions().expect("the page door instructs");
+    assert!(on_page.contains("snapshot"), "{on_page}");
+    assert!(on_page.contains("signed in as the person"), "{on_page}");
+
+    let on_admin = admin.instructions().expect("the admin door instructs");
+    assert!(on_admin.contains("offer_acting"), "{on_admin}");
+    assert!(
+        !on_admin.contains("Call `snapshot` first"),
+        "the admin door must not send a client to a tool it does not have: {on_admin}"
+    );
+}
+
+/// A browser that does not exist is refused where it is named, rather than at the first page tool.
+#[test]
+fn a_browser_that_is_not_on_this_machine_is_refused_when_it_is_named() {
+    let daemon = daemon();
+    let mut admin = daemon.door("admin");
+    admin.open();
+
+    let reply = admin.tool(
+        "set_browser",
+        json!({ "binary": "/usr/bin/no-such-browser" }),
+    );
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    let said = reply["result"]["content"][0]["text"]
+        .as_str()
+        .expect("a message");
+    assert!(said.contains("no-such-browser"), "{said}");
+}

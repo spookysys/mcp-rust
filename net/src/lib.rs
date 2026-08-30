@@ -16,9 +16,12 @@
 
 pub mod b64;
 pub mod date;
+#[cfg(feature = "tls")]
 pub mod http;
+#[cfg(feature = "tls")]
 pub mod tls;
 pub mod tz;
 
 pub use date::Stamp;
+#[cfg(feature = "tls")]
 pub use tls::Stream;

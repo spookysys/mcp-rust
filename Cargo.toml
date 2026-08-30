@@ -6,6 +6,7 @@ resolver = "3"
 members = [
     "mcpcat",
     "mcps/libs",
+    "mcps/browser",
     "mcps/caldav",
     "mcps/gdrive",
     "mcps/imap",
@@ -14,7 +15,7 @@ members = [
     "xtask",
 ]
 # xtask is dev tooling, not a deliverable - keep it out of a plain `cargo build`.
-default-members = ["mcpcat", "mcps/libs", "mcps/caldav", "mcps/gdrive", "mcps/imap", "mcps/examples/*"]
+default-members = ["mcpcat", "mcps/libs", "mcps/browser", "mcps/caldav", "mcps/gdrive", "mcps/imap", "mcps/examples/*"]
 
 [workspace.package]
 version = "0.1.1"
@@ -26,7 +27,10 @@ repository = "https://github.com/spookysys/mcp-rust"
 [workspace.dependencies]
 serde_json = "1"
 mcp = { path = "mcps/libs" }
-net = { path = "net" }
+# Without TLS by default, so each backend says whether it needs one. `mcps/browser` speaks to Chrome on
+# this machine and wants only the base64 and the zones; the three that reach a server on the internet
+# ask for `features = ["tls"]` and get rustls with it.
+net = { path = "net", default-features = false }
 
 [profile.release]
 lto = "thin"
