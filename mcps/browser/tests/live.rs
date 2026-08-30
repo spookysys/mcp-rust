@@ -273,10 +273,16 @@ mod site {
 <form><label>Name <input name=name></label><label>Town <input name=town></label></form>\
 <button onclick='alert(\"Are you sure?\")'>Ask</button>\
 <a href='/second'>Go to the second page</a>\
+<iframe src='/inner' title='The inner page'></iframe>\
 <p id=slow></p>\
 <script>setTimeout(() => document.getElementById('slow').textContent = 'Ready now', 300)</script>";
 
     const SECOND: &str = "<title>Second</title><h1>The second page</h1>";
+
+    /// What the first page puts in an iframe. A console that keeps its real content in a frame is
+    /// ordinary - Cockpit is one - and a snapshot that stops at the frame shows none of it.
+    const INNER: &str =
+        "<title>Inner</title><h2>Inside the frame</h2><button>Inner button</button>";
 
     /// Start the server and answer with the address to open.
     pub fn start() -> String {
@@ -298,6 +304,7 @@ mod site {
         let path = line.split_whitespace().nth(1).unwrap_or("/");
         let (status, body) = match path {
             "/second" => ("200 OK", SECOND),
+            "/inner" => ("200 OK", INNER),
             // Asked for by the image on the first page, and refused, so there is one request that
             // failed and one that did not.
             "/missing.png" => ("404 Not Found", ""),
@@ -335,6 +342,19 @@ fn the_tools_that_need_a_real_site_work_against_one() {
     page.open();
     let opened = answer(&mut page, "navigate", json!({ "url": at.clone() }));
     assert_eq!(opened["title"], "First", "{opened}");
+
+    // What is inside an iframe is part of the page. Chrome answers for one frame at a time, so a
+    // snapshot that asked once showed the frame as a single line with nothing under it, and every
+    // page that keeps its content in a frame read as empty.
+    let framed = opened["page"].as_str().expect("the page");
+    assert!(
+        framed.contains("Inside the frame"),
+        "the iframe's content is missing from the snapshot:\n{framed}"
+    );
+    assert!(
+        framed.contains(r#"- button "Inner button""#),
+        "an element inside a frame needs a handle like any other:\n{framed}"
+    );
 
     // `wait_for` returns when the text arrives, rather than after the whole wait.
     let waited = answer(

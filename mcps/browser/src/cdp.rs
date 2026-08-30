@@ -86,6 +86,9 @@ pub struct Events {
     /// Chrome's id for the page load these records belong to, so one load is cleared for once and
     /// not twice. See [`Events::starting`].
     loader: Mutex<String>,
+    /// The tab's own frame, so a frame inside it can be told from the page itself. Chrome gives a
+    /// page target and its main frame the same id, which is where this comes from.
+    main_frame: Mutex<String>,
 }
 
 impl Events {
@@ -118,6 +121,11 @@ impl Events {
         hold(&self.console, "the console records").clear();
         hold(&self.requests, "the network records").clear();
         *hold(&self.dialog, "the open dialog") = None;
+    }
+
+    /// Remember which frame is the page itself, rather than something the page embeds.
+    fn frames_from(&self, target: &str) {
+        *hold(&self.main_frame, "the tab's own frame") = target.to_owned();
     }
 
     /// A new page is loading: clear the records, unless this load already cleared them.
@@ -200,10 +208,13 @@ impl Events {
                 );
             }
             "Network.requestWillBeSent" => {
-                // A request whose id is also the loader id is the page's own document, so it is the
-                // first thing a new page does. Clearing here rather than later is what keeps it.
+                // A request whose id is also the loader id is some frame's own document. Only the
+                // page's own frame starts a new page: an iframe loading is part of the page that is
+                // already here, and treating it as a new one threw away everything above it,
+                // starting with the page's own request.
                 let loader = text("/loaderId");
-                if text("/requestId") == loader {
+                let mine = hold(&self.main_frame, "the tab's own frame").clone();
+                if text("/requestId") == loader && text("/frameId") == mine {
                     self.starting(&loader);
                 }
                 let mut records = hold(&self.requests, "the network records");
@@ -387,6 +398,9 @@ impl Cdp {
             .ok_or("Chrome attached to the tab without giving a session")?
             .to_owned();
         *hold(&self.session, "the attached tab") = (session, target.to_owned());
+        // A page target and its main frame carry the same id, so this is how the records tell the
+        // page itself from a frame inside it.
+        self.events.frames_from(target);
 
         self.events.page_changed();
         for switch in [

@@ -66,12 +66,8 @@ fn structural(role: &str) -> bool {
 
 /// Read the page and write it out.
 pub fn take(cdp: &Cdp, depth: Option<usize>) -> Result<Snapshot, String> {
-    let tree = cdp.page("Accessibility.getFullAXTree", json!({}))?;
-    let nodes = tree
-        .get("nodes")
-        .and_then(Value::as_array)
-        .ok_or("Chrome returned no accessibility tree for this page")?;
-    let (text, refs) = render(nodes, depth)?;
+    let nodes = whole_tree(cdp)?;
+    let (text, refs) = render(&nodes, depth)?;
 
     let about = cdp.page(
         "Runtime.evaluate",
@@ -150,6 +146,96 @@ fn element_names(nodes: &[Value]) -> std::collections::HashSet<String> {
         .map(|said| said.trim().to_owned())
         .filter(|said| !said.is_empty())
         .collect()
+}
+
+/// The page's accessibility tree with every frame inside it spliced in.
+///
+/// Chrome answers `getFullAXTree` for one frame at a time. A page built out of iframes would
+/// otherwise come out as a single line reading `Iframe` with nothing under it, which is what Cockpit
+/// looks like, and any other console that puts its real content in a frame.
+///
+/// Node ids are numbered per frame, so each frame's are renamed with that frame's number before they
+/// are merged. Two frames would otherwise both claim a node called "3", and the walk would follow the
+/// wrong one.
+fn whole_tree(cdp: &Cdp) -> Result<Vec<Value>, String> {
+    // What is left to fetch: a frame, and the renamed id of the iframe node it belongs under. The
+    // page itself is the first, and belongs under nothing.
+    let mut todo: Vec<(Option<String>, Option<String>)> = vec![(None, None)];
+    let mut all: Vec<Value> = Vec::new();
+    let mut frames = 0;
+
+    while let Some((frame, under)) = todo.pop() {
+        // A page cannot go on nesting for ever, and one that tries is not worth following down.
+        if frames >= 25 {
+            break;
+        }
+        let mut params = json!({});
+        if let Some(id) = &frame {
+            params["frameId"] = json!(id);
+        }
+        let tree = match cdp.page("Accessibility.getFullAXTree", params) {
+            Ok(tree) => tree,
+            // A frame that has gone since we saw it, or one Chrome will not read, costs that frame
+            // and not the page. The iframe line stays, with nothing under it.
+            Err(_) if frame.is_some() => continue,
+            Err(e) => return Err(e),
+        };
+        let nodes = tree
+            .get("nodes")
+            .and_then(Value::as_array)
+            .ok_or("Chrome returned no accessibility tree for this page")?;
+        let tag = format!("f{frames}");
+        frames += 1;
+
+        for node in nodes {
+            let mut node = renamed(node, &tag);
+            let is_root = node.get("parentId").is_none();
+            if is_root && let Some(parent) = &under {
+                // Hang this frame's root under the iframe element that holds it.
+                node["parentId"] = json!(parent);
+                if let Some(slot) = all
+                    .iter_mut()
+                    .find(|known| known["nodeId"] == parent.as_str())
+                    && let Some(children) = slot["childIds"].as_array_mut()
+                {
+                    children.push(node["nodeId"].clone());
+                }
+            }
+            // An iframe element is where the next frame goes. Chrome does not say which frame that
+            // is in the accessibility tree, so the DOM is asked.
+            if text(&node, "/role/value").eq_ignore_ascii_case("iframe")
+                && let Some(backend) = node.get("backendDOMNodeId").and_then(Value::as_i64)
+                && let Ok(described) = cdp.page(
+                    "DOM.describeNode",
+                    json!({ "backendNodeId": backend, "depth": 0 }),
+                )
+                && let Some(inside) = described.pointer("/node/frameId").and_then(Value::as_str)
+            {
+                todo.push((
+                    Some(inside.to_owned()),
+                    node["nodeId"].as_str().map(str::to_owned),
+                ));
+            }
+            all.push(node);
+        }
+    }
+    Ok(all)
+}
+
+/// One node with its ids prefixed, so ids from two frames cannot collide.
+fn renamed(node: &Value, tag: &str) -> Value {
+    let mut node = node.clone();
+    let mark = |id: &Value| json!(format!("{tag}:{}", id.as_str().unwrap_or_default()));
+    if let Some(id) = node.get("nodeId") {
+        node["nodeId"] = mark(id);
+    }
+    if let Some(id) = node.get("parentId") {
+        node["parentId"] = mark(id);
+    }
+    if let Some(children) = node.get("childIds").and_then(Value::as_array) {
+        node["childIds"] = json!(children.iter().map(mark).collect::<Vec<_>>());
+    }
+    node
 }
 
 /// The walk in progress: what has been written, and what each handle points at.
