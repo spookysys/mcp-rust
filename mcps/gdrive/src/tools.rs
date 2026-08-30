@@ -459,57 +459,24 @@ pub fn offer_tools(ctx: &Ctx) -> Result<Out, String> {
     Ok(crate::offered::describe(now).into())
 }
 
-/// Set the service account this daemon acts as.
-pub fn set_service_account(ctx: &Ctx) -> Result<Out, String> {
-    let given = ctx
-        .opt_str("key_file")
-        .unwrap_or_default()
-        .trim()
-        .to_owned();
-    // Three ways in, in the order they are easy. Nothing given: find the file the person has just
-    // downloaded, which is the whole of what they have to do. A path: read that. The contents: take
-    // them, for a caller that is not a person at a keyboard.
-    let (key, file) = if given.is_empty() {
-        let found = config::downloaded_key()?;
-        let key = std::fs::read_to_string(&found)
-            .map_err(|e| format!("cannot read {}: {e}", found.display()))?;
-        (key, Some(found))
-    } else if given.starts_with('{') {
-        (given, None)
-    } else {
-        let path = std::path::PathBuf::from(&given);
-        let key = std::fs::read_to_string(&path).map_err(|e| {
-            format!("that is neither a JSON key nor a file this daemon can read: {given}: {e}")
-        })?;
-        (key, Some(path))
-    };
-
-    let email = config::set_service_account(&key)?;
-
-    // The key is in the keyring now, so the copy in the downloads folder is a copy too many. It is
-    // removed rather than mentioned, because a private key left lying about is exactly what the
-    // secrets policy exists to prevent, and a note nobody acts on is not a policy.
-    let mut out = json!({
-        "service_account": email,
-        "note": "This account reaches nothing yet. Share the Drive folders and files you want it to \
-                 read with that address, exactly as you would share them with a person, and it will \
-                 see those and nothing else. Then call `test_connection`.",
-    });
-    if let Some(file) = file {
-        out["key_file"] = json!(match std::fs::remove_file(&file) {
-            Ok(()) => format!(
-                "read from {} and deleted, because the key is in the keyring now",
-                file.display()
-            ),
-            Err(e) => format!(
-                "read from {}, which could not be deleted ({e}). Delete it yourself: a private key \
-                 does not belong in a downloads folder.",
-                file.display()
-            ),
-        });
-    }
+/// Set the OAuth client this daemon identifies itself to Google as.
+pub fn set_client(ctx: &Ctx) -> Result<Out, String> {
+    config::set_client(ctx.str("client_id")?, ctx.str("client_secret")?)?;
     mcp::changed(mcp::STATUS);
-    Ok(out.into())
+    Ok("the OAuth client is set. Now press Authorise and say yes to Google.".into())
+}
+
+/// Open the door for a person to say yes to Google.
+pub fn authorise(_: &Ctx) -> Result<Out, String> {
+    let url = crate::authorise::begin()?;
+    mcp::changed(mcp::STATUS);
+    Ok(json!({
+        "open": url,
+        "note": "Open that address, choose your Google account, and say yes. This daemon is \
+                 listening on a loopback port for Google's answer and stores the token itself; \
+                 nothing has to be copied. The card says `authorised` when it has landed.",
+    })
+    .into())
 }
 
 /// Ask Google who we are. The one call that proves the client, the account, and the refresh token all
@@ -523,35 +490,31 @@ pub fn test_connection(_: &Ctx) -> Result<Out, String> {
             .unwrap_or_default()
             .to_owned()
     };
-    let account = said("/user/emailAddress");
+    let number = |path: &str| {
+        about
+            .pointer(path)
+            .and_then(Value::as_str)?
+            .parse::<i64>()
+            .ok()
+    };
 
-    // A service account starts able to reach nothing at all, and that is the state a person setting
-    // one up is most likely to be in and least likely to expect. Answering "works" without saying so
-    // would send them off to search for files it cannot see.
-    let reached = config::with_google(|google| google.search("trashed = false", 10, None))?;
-    let count = reached
-        .get("files")
-        .and_then(Value::as_array)
-        .map_or(0, Vec::len);
-
-    Ok(json!({
+    let mut out = json!({
         "works": true,
-        "account": account,
-        "reaches_files": count,
-        "note": if count == 0 {
-            format!(
-                "this works, but nothing is shared with it yet, so it can see no files. In Google \
-                 Drive, share the folders you want it to read with `{account}`, the same way you \
-                 would share them with a person."
-            )
-        } else {
-            format!(
-                "it can reach at least {count} files. To give it more, share those folders with \
-                 `{account}` in Google Drive."
-            )
-        },
-    })
-    .into())
+        "account": said("/user/emailAddress"),
+        "name": said("/user/displayName"),
+        // The one thing a person will want to know next, because the answer is always "about a week".
+        "note": "This works now. Google stops accepting the token seven days after it was issued, \
+                 and will not renew one without being asked; when that happens, press Authorise \
+                 again.",
+    });
+    if let Some(used) = number("/storageQuota/usage") {
+        out["used_bytes"] = json!(used);
+    }
+    // A free account has a limit; one on an unlimited plan sends no `limit` at all.
+    if let Some(limit) = number("/storageQuota/limit") {
+        out["limit_bytes"] = json!(limit);
+    }
+    Ok(out.into())
 }
 
 /// Forget the account and the client, and delete both secrets.

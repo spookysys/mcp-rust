@@ -36,7 +36,7 @@ pub struct Google {
 impl Google {
     /// Sign in: exchange the refresh token for an access token and build a client for each host.
     pub fn open(creds: Creds) -> Result<Google, String> {
-        let token = oauth::service_token(&creds.email, &creds.key)?;
+        let token = oauth::refresh(&creds.client_id, &creds.client_secret, &creds.refresh_token)?;
         let bearer = format!("Bearer {}", token.value);
         Ok(Google {
             drive: Client::with_auth(&Url::parse(DRIVE)?, &bearer),
@@ -51,7 +51,11 @@ impl Google {
         if Instant::now() + EARLY < self.expires {
             return Ok(());
         }
-        let token = oauth::service_token(&self.creds.email, &self.creds.key)?;
+        let token = oauth::refresh(
+            &self.creds.client_id,
+            &self.creds.client_secret,
+            &self.creds.refresh_token,
+        )?;
         let bearer = format!("Bearer {}", token.value);
         self.drive.set_auth(&bearer);
         self.sheets.set_auth(&bearer);

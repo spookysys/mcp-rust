@@ -22,6 +22,7 @@
 //! conversation; and both secrets are in the keyring rather than in a file under `~/.config`.
 
 mod api;
+mod authorise;
 mod config;
 mod oauth;
 mod offered;
@@ -365,30 +366,46 @@ const ADMIN_TOOLS: &[Tool] = &[
     .doing(Hints::WRITES)
     .grouped("Safety"),
     Tool::new(
-        "set_service_account",
-        "Act as a service account. Make one in the Google Cloud console, add a JSON key to it, and \
-         call this with nothing: the key that just downloaded is found and used, and the file is \
-         deleted once it is safely in the keyring. A service account has no consent screen and \
-         nothing that expires, and it reaches only what you share with its address, so after setting \
-         it you share the Drive folders you want reached with that address as you would with a \
-         person. The other way, your own account through `set_client` and `set_account`, reaches all \
-         of your Drive but Google expires it every seven days for a Drive scope unless the app has \
-         passed verification. A service account set here is the one used, whichever else is set.",
+        "authorise",
+        "Start authorising this daemon with Google. It answers with an address to open; go there, \
+         choose your account, and say yes. The daemon listens on a loopback port for Google's answer \
+         and stores the token itself, so nothing has to be copied anywhere.\n\n\
+         This has to be done again about every week. Google expires the token after seven days for a \
+         Drive scope unless the app has passed verification, and it will not renew one without being \
+         asked: a silent renewal was tried and Google refused it. So this is short rather than rare.",
+        || json!({ "type": "object", "additionalProperties": false }),
+        tools::authorise,
+    )
+    .titled("Authorise")
+    .doing(Hints::WRITES.networked()),
+    Tool::new(
+        "set_client",
+        "Set the OAuth client this daemon identifies itself to Google as. Both values come from one \
+         client of type Desktop app in the Google Cloud console, and the Drive page in Cockpit links \
+         straight to the page that makes one. Desktop is what lets the Authorise button work without \
+         you configuring a redirect address. The secret goes in the login keyring and nothing reads \
+         it back out; the id is public in OAuth and the card shows it so you can check what you \
+         pasted.",
         || {
             json!({
                 "type": "object",
                 "properties": {
-                    "key_file": {
+                    "client_id": {
+                        "type": "string",
+                        "description": "The client id, which ends in .apps.googleusercontent.com.",
+                    },
+                    "client_secret": {
                         "type": "string",
                         "format": "password",
-                        "description": "Leave this out and the newest service account key in ~/Downloads is used, which is the file the console has just given you. Otherwise a path, or the whole contents. The key goes in the login keyring, nothing reads it back out, and the downloaded file is deleted once it is stored.",
+                        "description": "The client secret from the same OAuth client.",
                     },
                 },
+                "required": ["client_id", "client_secret"],
             })
         },
-        tools::set_service_account,
+        tools::set_client,
     )
-    .titled("Use a service account")
+    .titled("Set the OAuth client")
     .doing(Hints::WRITES),
     Tool::new(
         "forget",
@@ -427,15 +444,13 @@ const DOORS: &[Door] = &[
     Door::new(Some("admin"), ADMIN_TOOLS)
         .described("gdrive MCP - the admin door, where a person sets the Google account")
         .instructing(
-            "The Google account this daemon signs in as. There are two ways, and they are not the \
-             same bargain. A service account, set with `set_service_account`, has nothing that \
-             expires and reads only what has been shared with its address; that is the one to prefer, \
-             and after setting it the person shares the folders they want reached. The person's own \
-             account, set with `set_client` and then `set_account`, reaches all of their Drive, but \
-             Google expires it every seven days for a Drive scope unless the app has passed \
-             verification, so it means coming back weekly. Either way, `test_connection` is the one \
-             call that proves it works. No tool here returns a secret, and nothing anywhere reads one \
-             back out.",
+            "The Google account this daemon acts as. Two steps: `set_client` once, with the id and \
+             secret of a Desktop app OAuth client from the Google Cloud console, and then \
+             `authorise`, which answers with an address for the person to open and say yes at. The \
+             daemon catches Google's answer itself, so no token is ever copied by hand. `authorise` \
+             has to be done again about weekly, because Google expires these tokens after seven days \
+             and refuses to renew one silently. `test_connection` is the call that proves it all \
+             works. No tool here returns a secret, and nothing anywhere reads one back out.",
         ),
 ];
 

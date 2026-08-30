@@ -108,7 +108,8 @@ fn the_admin_door_serves_the_account_and_nothing_else() {
         [
             "test_connection",
             "offer_tools",
-            "set_service_account",
+            "authorise",
+            "set_client",
             "forget"
         ]
     );
@@ -363,41 +364,23 @@ fn a_switch_position_that_does_not_exist_is_refused_and_changes_nothing() {
     );
 }
 
-/// A key file that is not one is refused before anything is stored, and the message says what was
-/// wrong with it rather than failing later at Google.
-///
-/// Only the refusals are driven here. A key file that parses is written to the login keyring, and a
-/// test run must not leave a credential in a person's keyring; `mcps/caldav` draws the same line.
+/// Authorising needs an OAuth client first, and says so rather than opening a port for nothing.
 #[test]
-fn a_service_account_key_that_is_not_one_is_refused_by_what_is_wrong_with_it() {
+fn authorising_before_there_is_a_client_says_which_step_is_missing() {
     let daemon = daemon();
     let mut admin = daemon.door("admin");
     admin.open();
 
-    let said = failure(&admin.tool(
-        "set_service_account",
-        json!({ "key_file": "not json at all" }),
-    ));
-    // Neither JSON nor a readable file, and the message says it took the text for a path, because
-    // that is what somebody who mistyped a filename needs to hear.
-    assert!(said.contains("neither a JSON key nor a file"), "{said}");
+    let said = failure(&admin.tool("authorise", json!({})));
+    assert!(said.contains("OAuth client"), "{said}");
+    assert!(
+        said.contains("Desktop"),
+        "it must name the kind to make: {said}"
+    );
 
-    // Valid JSON, but a different kind of Google credential: an OAuth client file, which people do
-    // mix up with a service account key.
-    let wrong = r#"{"installed":{"client_id":"x","client_secret":"y"}}"#;
-    let said = failure(&admin.tool("set_service_account", json!({ "key_file": wrong })));
-    assert!(said.contains("client_email"), "{said}");
-    assert!(said.contains("service account"), "{said}");
-
-    // The right shape, but the key is not a key.
-    let stub = r#"{"client_email":"a@b.iam.gserviceaccount.com","private_key":"hunter2"}"#;
-    let said = failure(&admin.tool("set_service_account", json!({ "key_file": stub })));
-    assert!(said.contains("PEM"), "{said}");
-
-    // Nothing was stored by any of that, so the card is as it was.
+    // Nothing was started, so the card does not claim somebody is part way through.
     let status = admin.resource(mcp::STATUS);
-    assert_eq!(status["service_account"], "", "{status}");
-    assert_eq!(status["configured"], false, "{status}");
+    assert_eq!(status["authorising"], false, "{status}");
 }
 
 /// With nothing set up, the card says so and says nothing about either secret.
@@ -413,16 +396,16 @@ fn an_unconfigured_card_says_so_without_opening_the_keyring() {
 
     let status = admin.resource(mcp::STATUS);
     assert_eq!(status["configured"], false, "{status}");
-    assert_eq!(status["service_account"], "", "{status}");
+    assert_eq!(status["client_id"], "", "{status}");
     // The card names the next thing to do, so a page always has an answer to "what now".
     assert!(
         status["next"]
             .as_str()
             .unwrap_or_default()
-            .contains("service account"),
+            .contains("Desktop app"),
         "{status}"
     );
-    for absent in ["service_key", "keyring"] {
+    for absent in ["client_secret", "authorised", "keyring"] {
         assert_eq!(
             status.get(absent),
             None,
@@ -456,7 +439,7 @@ fn every_drive_tool_called_before_setup_says_what_is_missing() {
     for (name, args) in calls {
         let said = failure(&drive.tool(name, args));
         assert!(
-            said.contains("no service account is set up"),
+            said.contains("no OAuth client is set up"),
             "{name} said: {said}"
         );
         assert!(
