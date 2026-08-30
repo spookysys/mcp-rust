@@ -385,6 +385,19 @@ pub fn update_cell(ctx: &Ctx) -> Result<Out, String> {
 
 // ---- the admin door -------------------------------------------------------------------------------
 
+/// Set the service account this daemon acts as.
+pub fn set_service_account(ctx: &Ctx) -> Result<Out, String> {
+    let email = config::set_service_account(ctx.str("key_file")?)?;
+    mcp::changed(mcp::STATUS);
+    Ok(json!({
+        "service_account": email,
+        "note": "This account reaches nothing yet. Share the Drive folders and files you want it to \
+                 read with that address, exactly as you would share them with a person, and it will \
+                 see those and nothing else. Then call `test_connection`.",
+    })
+    .into())
+}
+
 /// Set the OAuth client this daemon identifies itself to Google as.
 pub fn set_client(ctx: &Ctx) -> Result<Out, String> {
     config::set_client(ctx.str("client_id")?, ctx.str("client_secret")?)?;

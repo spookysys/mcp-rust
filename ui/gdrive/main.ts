@@ -19,22 +19,58 @@ page("gdrive", "Drive", {
 });
 
 /**
- * How to get the four values the forms below ask for.
+ * The two ways to give this daemon access, and what each costs to keep working.
  *
- * Open until the account is set up, folded once it is: a person who has done this does not need to
- * scroll past it every time they open the page, and a person who has not needs it first.
+ * Open until something is set up, folded once it is. A person who has done this does not need to
+ * scroll past it every time, and a person who has not needs it first.
  */
 function authorising(configured: boolean): HTMLElement {
     const fold = el(
         "details",
         { class: "part" },
-        el("summary", {}, "How to authorise this daemon"),
+        el("summary", {}, "How to give this daemon access"),
         el(
             "p",
             {},
-            "Google will not hand out a token to a program it has never heard of, so this is two " +
-                "things: an OAuth client, which says who is asking, and a refresh token, which says " +
-                "whose files. You do it once.",
+            "There are two ways, and they are not the same bargain. Pick the first unless you have " +
+                "a reason not to.",
+        ),
+
+        el("h3", {}, "A service account - nothing expires"),
+        el(
+            "p",
+            {},
+            "A service account is not a person. It has no consent screen, no token to renew, and it " +
+                "reaches only what you share with its address. That last part is a feature: an agent " +
+                "gets at the folders you chose and nothing else.",
+        ),
+        el(
+            "ol",
+            {},
+            el(
+                "li",
+                {},
+                "In the Google Cloud console, under IAM and admin, make a service account, then " +
+                    "add a key to it and choose JSON. A file downloads.",
+            ),
+            el("li", {}, "Paste the whole contents of that file into Use a service account, below."),
+            el(
+                "li",
+                {},
+                "In Google Drive, share the folders and files you want reached with the service " +
+                    "account's address, exactly as you would share them with a person.",
+            ),
+            el("li", {}, "Press Test the connection."),
+        ),
+
+        el("h3", {}, "Your own account - reaches everything, expires weekly"),
+        el(
+            "p",
+            {},
+            "This reads all of your Drive. The catch is Google's: a Drive scope is what they call " +
+                "restricted, so while the app sits in Testing the refresh token stops working after " +
+                "seven days. Moving the app to production needs verification and a security review, " +
+                "which is a great deal to ask for a daemon on one laptop.",
         ),
         el(
             "ol",
@@ -49,9 +85,7 @@ function authorising(configured: boolean): HTMLElement {
                 "li",
                 {},
                 "Under Credentials, make an OAuth client of type Web application, and add " +
-                    "https://developers.google.com/oauthplayground as an authorised redirect URI. " +
-                    "Web application rather than Desktop: the desktop flow wants a browser redirect " +
-                    "back to this machine, and this daemon runs no web server to catch one.",
+                    "https://developers.google.com/oauthplayground as an authorised redirect URI.",
             ),
             el("li", {}, "Paste its client id and secret into Set the OAuth client, below."),
             el(
@@ -69,12 +103,14 @@ function authorising(configured: boolean): HTMLElement {
                     "Test the connection.",
             ),
         ),
+
         el(
             "p",
             { class: "muted" },
-            "Those two scopes let this daemon read anything on your Drive and read and write your " +
-                "spreadsheets. It has no tool that deletes a file, shares one, or sends anything. " +
-                "Both secrets go into the login keyring, and nothing here ever reads one back out.",
+            "Either way this daemon can read what it reaches and write spreadsheet cells. It has no " +
+                "tool that deletes a file, shares one, or sends anything. Every secret goes into the " +
+                "login keyring, and nothing here ever reads one back out. If both are set up, the " +
+                "service account is the one used.",
         ),
     );
     fold.open = !configured;

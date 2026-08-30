@@ -105,7 +105,13 @@ fn the_admin_door_serves_the_account_and_nothing_else() {
 
     assert_eq!(
         tool_names(&mut admin),
-        ["test_connection", "set_client", "set_account", "forget"]
+        [
+            "test_connection",
+            "set_service_account",
+            "set_client",
+            "set_account",
+            "forget"
+        ]
     );
 }
 
@@ -132,6 +138,41 @@ fn neither_door_can_call_the_other_ones_tools() {
     );
 }
 
+/// A key file that is not one is refused before anything is stored, and the message says what was
+/// wrong with it rather than failing later at Google.
+///
+/// Only the refusals are driven here. A key file that parses is written to the login keyring, and a
+/// test run must not leave a credential in a person's keyring; `mcps/caldav` draws the same line.
+#[test]
+fn a_service_account_key_that_is_not_one_is_refused_by_what_is_wrong_with_it() {
+    let daemon = daemon();
+    let mut admin = daemon.door("admin");
+    admin.open();
+
+    let said = failure(&admin.tool(
+        "set_service_account",
+        json!({ "key_file": "not json at all" }),
+    ));
+    assert!(said.contains("JSON key file"), "{said}");
+
+    // Valid JSON, but a different kind of Google credential: an OAuth client file, which people do
+    // mix up with a service account key.
+    let wrong = r#"{"installed":{"client_id":"x","client_secret":"y"}}"#;
+    let said = failure(&admin.tool("set_service_account", json!({ "key_file": wrong })));
+    assert!(said.contains("client_email"), "{said}");
+    assert!(said.contains("service account"), "{said}");
+
+    // The right shape, but the key is not a key.
+    let stub = r#"{"client_email":"a@b.iam.gserviceaccount.com","private_key":"hunter2"}"#;
+    let said = failure(&admin.tool("set_service_account", json!({ "key_file": stub })));
+    assert!(said.contains("PEM"), "{said}");
+
+    // Nothing was stored by any of that, so the card is as it was.
+    let status = admin.resource(mcp::STATUS);
+    assert_eq!(status["service_account"], "", "{status}");
+    assert_eq!(status["configured"], false, "{status}");
+}
+
 /// With nothing set up, the card says so and says nothing about either secret.
 ///
 /// The absent fields are the point. Asking the keyring before the settings name a secret would open a
@@ -147,7 +188,8 @@ fn an_unconfigured_card_says_so_without_opening_the_keyring() {
     assert_eq!(status["configured"], false, "{status}");
     assert_eq!(status["account"], "", "{status}");
     assert_eq!(status["client_id"], "", "{status}");
-    for absent in ["client_secret", "refresh_token", "keyring"] {
+    assert_eq!(status["service_account"], "", "{status}");
+    for absent in ["client_secret", "refresh_token", "service_key", "keyring"] {
         assert_eq!(
             status.get(absent),
             None,

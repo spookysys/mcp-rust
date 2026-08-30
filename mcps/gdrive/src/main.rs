@@ -201,6 +201,32 @@ const ADMIN_TOOLS: &[Tool] = &[
     .titled("Test the connection")
     .doing(Hints::READS.networked()),
     Tool::new(
+        "set_service_account",
+        "Act as a service account, which is the way that keeps working. Paste the whole JSON key file \
+         Google gives you when you create a key for one. A service account has no consent screen and \
+         nothing that expires, and it reaches only what you share with its address, so after setting \
+         it you share the Drive folders you want reached with that address as you would with a \
+         person. The other way, your own account through `set_client` and `set_account`, reaches all \
+         of your Drive but Google expires it every seven days for a Drive scope unless the app has \
+         passed verification. A service account set here is the one used, whichever else is set.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "key_file": {
+                        "type": "string",
+                        "format": "password",
+                        "description": "The whole contents of the JSON key file, as downloaded. Its private key goes in the login keyring and nothing reads it back out.",
+                    },
+                },
+                "required": ["key_file"],
+            })
+        },
+        tools::set_service_account,
+    )
+    .titled("Use a service account")
+    .doing(Hints::WRITES),
+    Tool::new(
         "set_client",
         "Set the OAuth client this daemon identifies itself to Google as. Both values come from one \
          OAuth client in the Google Cloud console, and the Drive page in Cockpit says how to make it. \
@@ -291,10 +317,15 @@ const DOORS: &[Door] = &[
     Door::new(Some("admin"), ADMIN_TOOLS)
         .described("gdrive MCP - the admin door, where a person sets the Google account")
         .instructing(
-            "The Google account this daemon signs in as. Set the OAuth client with `set_client`, then \
-             the account and its refresh token with `set_account`, then call `test_connection`, which \
-             is the one call that proves all three work together. No tool here returns the client \
-             secret or the refresh token, and nothing anywhere reads one back out.",
+            "The Google account this daemon signs in as. There are two ways, and they are not the \
+             same bargain. A service account, set with `set_service_account`, has nothing that \
+             expires and reads only what has been shared with its address; that is the one to prefer, \
+             and after setting it the person shares the folders they want reached. The person's own \
+             account, set with `set_client` and then `set_account`, reaches all of their Drive, but \
+             Google expires it every seven days for a Drive scope unless the app has passed \
+             verification, so it means coming back weekly. Either way, `test_connection` is the one \
+             call that proves it works. No tool here returns a secret, and nothing anywhere reads one \
+             back out.",
         ),
 ];
 

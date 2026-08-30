@@ -26,31 +26,41 @@ pub const SERVICE: &str = "mcp-gdrive";
 /// The settings file, under `$XDG_CONFIG_HOME/mcp-gdrive/`.
 const FILE: &str = "account.json";
 
-/// What the settings file holds. Either half is empty while a person is part way through setup.
+/// What the settings file holds. A field is empty while a person is part way through setup.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Setup {
     pub client_id: String,
-    /// The Google account, written as its mail address. It also names the refresh token in the keyring.
+    /// A person's Google account, written as its mail address. It also names the refresh token in the
+    /// keyring.
     pub account: String,
+    /// A service account, written as its address. It names that account's key in the keyring.
+    pub service_account: String,
 }
 
 impl Setup {
-    /// True when both halves are set. It does not say the keyring has the two secrets, and it does not
-    /// say Google still accepts them; `test_connection` is the call that says that.
+    /// True when there is enough to try Google with. It does not say the keyring has the secrets, and
+    /// it does not say Google still accepts them; `test_connection` is the call that says that.
     pub fn complete(&self) -> bool {
-        !self.client_id.is_empty() && !self.account.is_empty()
+        !self.service_account.is_empty() || (!self.client_id.is_empty() && !self.account.is_empty())
     }
 }
 
 /// Everything one signed-in connection needs, gathered from the settings and the keyring.
 ///
-/// The account address is not here. It names the refresh token in the keyring and it is on the status
-/// card, but signing in does not use it: Google works out whose token this is on its own.
+/// Two kinds, because Google offers two and they are not interchangeable. See [`crate::oauth`] for
+/// what each reaches and what each costs to keep working.
 #[derive(Clone)]
-pub struct Creds {
-    pub client_id: String,
-    pub client_secret: String,
-    pub refresh_token: String,
+pub enum Creds {
+    /// A person's own account. The address is not here: it names the refresh token in the keyring and
+    /// it is on the status card, but signing in does not use it, because Google works out whose token
+    /// this is on its own.
+    User {
+        client_id: String,
+        client_secret: String,
+        refresh_token: String,
+    },
+    /// A service account, which nobody has to re-authorise.
+    Service { email: String, key: String },
 }
 
 /// The settings, once read. `None` means they have not been read yet, not that there are none.
@@ -81,6 +91,7 @@ pub fn setup() -> Result<Setup, String> {
         Some(saved) => Setup {
             client_id: text(&saved, "client_id"),
             account: text(&saved, "account"),
+            service_account: text(&saved, "service_account"),
         },
     };
     *cached = Some(loaded.clone());
@@ -94,7 +105,11 @@ fn save(changed: impl FnOnce(&mut Setup)) -> Result<(), String> {
     store::save(
         &xdg::config("gdrive")?,
         FILE,
-        &json!({ "client_id": setup.client_id, "account": setup.account }),
+        &json!({
+            "client_id": setup.client_id,
+            "account": setup.account,
+            "service_account": setup.service_account,
+        }),
     )?;
     *mcp::lock(&SETUP, "the Google account") = Some(setup);
     drop_session();
@@ -155,6 +170,9 @@ pub fn forget() -> Result<(), String> {
     if !setup.client_id.is_empty() {
         secret::clear(SERVICE, &setup.client_id)?;
     }
+    if !setup.service_account.is_empty() {
+        secret::clear(SERVICE, &setup.service_account)?;
+    }
     store::forget(&xdg::config("gdrive")?, FILE)?;
     *mcp::lock(&SETUP, "the Google account") = Some(Setup::default());
     drop_session();
@@ -162,12 +180,31 @@ pub fn forget() -> Result<(), String> {
 }
 
 /// Everything one connection needs, or a message naming the piece that is missing.
+///
+/// A service account wins when both are set up. It is the one that keeps working without anybody
+/// coming back to it, so a person who has gone to the trouble of setting one up meant to use it.
 pub fn credentials() -> Result<Creds, String> {
     let setup = setup()?;
-    let missing = "no Google account is set up yet. Open the Drive page in Cockpit: give it the OAuth \
-                   client id and secret first, then the account address and its refresh token.";
+    if !setup.service_account.is_empty() {
+        let key = secret::lookup(SERVICE, &setup.service_account)?.ok_or_else(|| {
+            format!(
+                "there is no key in the keyring for the service account {}. Set it again with \
+                 `set_service_account` on the Drive page in Cockpit.",
+                setup.service_account
+            )
+        })?;
+        return Ok(Creds::Service {
+            email: setup.service_account,
+            key,
+        });
+    }
     if !setup.complete() {
-        return Err(missing.to_owned());
+        return Err("no Google account is set up yet. Open the Drive page in Cockpit. A service \
+                    account is the one that keeps working: give it the key file with \
+                    `set_service_account`, and share the folders you want reached with its address. \
+                    The other way is your own account, which needs the OAuth client and a refresh \
+                    token, and which Google expires every seven days for a Drive scope."
+            .to_owned());
     }
     let client_secret = secret::lookup(SERVICE, &setup.client_id)?.ok_or(
         "the OAuth client secret is not in the keyring. Set it again with `set_client` on the Drive \
@@ -180,11 +217,46 @@ pub fn credentials() -> Result<Creds, String> {
             setup.account
         )
     })?;
-    Ok(Creds {
+    Ok(Creds::User {
         client_id: setup.client_id,
         client_secret,
         refresh_token,
     })
+}
+
+/// Set the service account this daemon acts as, from the JSON key Google hands out.
+///
+/// The whole key file is taken rather than its parts, because that is what a person has: they press
+/// "create key" and a file lands in their downloads. Picking the two fields out of it here saves them
+/// opening it to find out which ones matter.
+pub fn set_service_account(key_file: &str) -> Result<String, String> {
+    let key: Value = serde_json::from_str(key_file)
+        .map_err(|e| format!("that is not the JSON key file Google gives you: {e}"))?;
+    let email = key
+        .get("client_email")
+        .and_then(Value::as_str)
+        .ok_or("the key file names no `client_email`, so it is not a service account key")?
+        .to_owned();
+    let private = key
+        .get("private_key")
+        .and_then(Value::as_str)
+        .ok_or("the key file carries no `private_key`")?;
+    if !private.contains("PRIVATE KEY") {
+        return Err("the `private_key` in that file is not a PEM key".to_owned());
+    }
+
+    let previous = setup()?.service_account;
+    if !previous.is_empty() && previous != email {
+        secret::clear(SERVICE, &previous)?;
+    }
+    secret::save(
+        SERVICE,
+        &email,
+        &format!("Google service account key for {email}"),
+        private,
+    )?;
+    save(|setup| setup.service_account = email.clone())?;
+    Ok(email)
 }
 
 /// The settings behind the open connection have changed, so it is no longer the right connection.
@@ -239,6 +311,10 @@ pub fn status() -> Value {
         "configured": setup.complete(),
         "account": setup.account,
         "client_id": setup.client_id,
+        "service_account": setup.service_account,
+        // Which of the two ways this daemon reaches Google, so a person reading the card knows
+        // whether they should expect to be asked for a token again in a week.
+        "acting_as": if setup.service_account.is_empty() { "the person's own account" } else { "a service account" },
     });
     // A locked keyring is not a missing secret. Saying `false` for one would tell a person to paste in
     // a refresh token they already have, and the one they pasted would replace a working one. So each
@@ -249,6 +325,12 @@ pub fn status() -> Value {
     if !setup.client_id.is_empty() {
         match secret::present(SERVICE, &setup.client_id) {
             Ok(stored) => out["client_secret"] = json!(stored),
+            Err(e) => out["keyring"] = json!(e),
+        }
+    }
+    if !setup.service_account.is_empty() {
+        match secret::present(SERVICE, &setup.service_account) {
+            Ok(stored) => out["service_key"] = json!(stored),
             Err(e) => out["keyring"] = json!(e),
         }
     }

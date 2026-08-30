@@ -36,7 +36,7 @@ pub struct Google {
 impl Google {
     /// Sign in: exchange the refresh token for an access token and build a client for each host.
     pub fn open(creds: Creds) -> Result<Google, String> {
-        let token = oauth::refresh(&creds.client_id, &creds.client_secret, &creds.refresh_token)?;
+        let token = token_for(&creds)?;
         let bearer = format!("Bearer {}", token.value);
         Ok(Google {
             drive: Client::with_auth(&Url::parse(DRIVE)?, &bearer),
@@ -51,11 +51,7 @@ impl Google {
         if Instant::now() + EARLY < self.expires {
             return Ok(());
         }
-        let token = oauth::refresh(
-            &self.creds.client_id,
-            &self.creds.client_secret,
-            &self.creds.refresh_token,
-        )?;
+        let token = token_for(&self.creds)?;
         let bearer = format!("Bearer {}", token.value);
         self.drive.set_auth(&bearer);
         self.sheets.set_auth(&bearer);
@@ -197,6 +193,21 @@ impl Google {
             Some(&body),
         )?;
         answer(&response).map(|_| ())
+    }
+}
+
+/// One access token, whichever way this connection signs in.
+///
+/// The two ways differ in what they cost to keep working, not in what a token is worth afterwards, so
+/// this is the only place in the API that has to know which one is in use.
+fn token_for(creds: &Creds) -> Result<oauth::Token, String> {
+    match creds {
+        Creds::User {
+            client_id,
+            client_secret,
+            refresh_token,
+        } => oauth::refresh(client_id, client_secret, refresh_token),
+        Creds::Service { email, key } => oauth::service_token(email, key),
     }
 }
 
