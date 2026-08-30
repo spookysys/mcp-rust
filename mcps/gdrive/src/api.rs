@@ -36,7 +36,7 @@ pub struct Google {
 impl Google {
     /// Sign in: exchange the refresh token for an access token and build a client for each host.
     pub fn open(creds: Creds) -> Result<Google, String> {
-        let token = token_for(&creds)?;
+        let token = oauth::service_token(&creds.email, &creds.key)?;
         let bearer = format!("Bearer {}", token.value);
         Ok(Google {
             drive: Client::with_auth(&Url::parse(DRIVE)?, &bearer),
@@ -51,7 +51,7 @@ impl Google {
         if Instant::now() + EARLY < self.expires {
             return Ok(());
         }
-        let token = token_for(&self.creds)?;
+        let token = oauth::service_token(&self.creds.email, &self.creds.key)?;
         let bearer = format!("Bearer {}", token.value);
         self.drive.set_auth(&bearer);
         self.sheets.set_auth(&bearer);
@@ -128,6 +128,96 @@ impl Google {
         follow(response, url)
     }
 
+    /// Put a file in the bin, or take it out again.
+    ///
+    /// Drive's bin, not a delete: the file stays recoverable for thirty days and Google removes it
+    /// after that. There is no tool here that deletes for good, because that is the one Drive action
+    /// with no way back.
+    pub fn set_trashed(&mut self, id: &str, trashed: bool) -> Result<Value, String> {
+        self.patch(id, &json!({ "trashed": trashed }))
+    }
+
+    /// Change a file's name.
+    pub fn rename(&mut self, id: &str, name: &str) -> Result<Value, String> {
+        self.patch(id, &json!({ "name": name }))
+    }
+
+    /// Move a file into another folder.
+    ///
+    /// Drive holds a file's folders as a list of parents rather than as one path, so a move is
+    /// "add this parent, remove the ones it had". The current parents have to be read first, which is
+    /// why this is two requests where the others are one.
+    pub fn move_to(&mut self, id: &str, folder: &str) -> Result<Value, String> {
+        let was = self.get(
+            DRIVE,
+            &format!("/drive/v3/files/{}?fields=parents", encode(id)),
+        )?;
+        let parents = answer(&was)?;
+        let leaving = parents
+            .get("parents")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default();
+
+        self.fresh()?;
+        let mut path = format!(
+            "/drive/v3/files/{}?addParents={}&fields=id,name,parents",
+            encode(id),
+            encode(folder)
+        );
+        if !leaving.is_empty() {
+            path.push_str(&format!("&removeParents={}", encode(&leaving)));
+        }
+        let url = Url::parse(&format!("{DRIVE}{path}"))?;
+        let response = self.drive.request(
+            "PATCH",
+            &url,
+            &[("Content-Type", "application/json")],
+            Some("{}"),
+        )?;
+        answer(&response)
+    }
+
+    /// Make a folder, at the top of the drive or inside another.
+    pub fn create_folder(&mut self, name: &str, parent: Option<&str>) -> Result<Value, String> {
+        self.fresh()?;
+        let mut body = json!({ "name": name, "mimeType": "application/vnd.google-apps.folder" });
+        if let Some(parent) = parent {
+            body["parents"] = json!([parent]);
+        }
+        let url = Url::parse(&format!(
+            "{DRIVE}/drive/v3/files?fields=id,name,webViewLink"
+        ))?;
+        let response = self.drive.request(
+            "POST",
+            &url,
+            &[("Content-Type", "application/json")],
+            Some(&body.to_string()),
+        )?;
+        answer(&response)
+    }
+
+    /// Change some of a file's fields, leaving the rest alone.
+    fn patch(&mut self, id: &str, change: &Value) -> Result<Value, String> {
+        self.fresh()?;
+        let url = Url::parse(&format!(
+            "{DRIVE}/drive/v3/files/{}?fields=id,name,trashed,webViewLink",
+            encode(id)
+        ))?;
+        let response = self.drive.request(
+            "PATCH",
+            &url,
+            &[("Content-Type", "application/json")],
+            Some(&change.to_string()),
+        )?;
+        answer(&response)
+    }
+
     // ---- Sheets -----------------------------------------------------------------------------------
 
     /// The tabs in a spreadsheet, in the order they appear along the bottom.
@@ -193,21 +283,6 @@ impl Google {
             Some(&body),
         )?;
         answer(&response).map(|_| ())
-    }
-}
-
-/// One access token, whichever way this connection signs in.
-///
-/// The two ways differ in what they cost to keep working, not in what a token is worth afterwards, so
-/// this is the only place in the API that has to know which one is in use.
-fn token_for(creds: &Creds) -> Result<oauth::Token, String> {
-    match creds {
-        Creds::User {
-            client_id,
-            client_secret,
-            refresh_token,
-        } => oauth::refresh(client_id, client_secret, refresh_token),
-        Creds::Service { email, key } => oauth::service_token(email, key),
     }
 }
 

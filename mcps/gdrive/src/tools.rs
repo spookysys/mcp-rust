@@ -383,6 +383,72 @@ pub fn update_cell(ctx: &Ctx) -> Result<Out, String> {
     )
 }
 
+// ---- changing what is on the drive ------------------------------------------------------------------
+
+/// Put a file in the bin, or take it back out.
+pub fn trash_file(ctx: &Ctx) -> Result<Out, String> {
+    let id = ctx.str("file_id")?;
+    let done = config::with_google(|google| google.set_trashed(id, true))?;
+    Ok(named(
+        &done,
+        "is in the bin, and Drive keeps it there for thirty days",
+    ))
+}
+
+/// Take a file back out of the bin.
+pub fn restore_file(ctx: &Ctx) -> Result<Out, String> {
+    let id = ctx.str("file_id")?;
+    let done = config::with_google(|google| google.set_trashed(id, false))?;
+    Ok(named(&done, "is out of the bin"))
+}
+
+/// Give a file another name.
+pub fn rename_file(ctx: &Ctx) -> Result<Out, String> {
+    let id = ctx.str("file_id")?;
+    let name = ctx.str("name")?.trim();
+    if name.is_empty() {
+        return Err("a file needs a name".to_owned());
+    }
+    let done = config::with_google(|google| google.rename(id, name))?;
+    Ok(named(&done, "is renamed"))
+}
+
+/// Move a file into another folder.
+pub fn move_file(ctx: &Ctx) -> Result<Out, String> {
+    let id = ctx.str("file_id")?;
+    let folder = ctx.str("folder_id")?;
+    let done = config::with_google(|google| google.move_to(id, folder))?;
+    Ok(named(&done, "has moved"))
+}
+
+/// Make a folder.
+pub fn create_folder(ctx: &Ctx) -> Result<Out, String> {
+    let name = ctx.str("name")?.trim();
+    if name.is_empty() {
+        return Err("a folder needs a name".to_owned());
+    }
+    let parent = ctx.opt_str("parent_id");
+    let done = config::with_google(|google| google.create_folder(name, parent))?;
+    Ok(named(&done, "is made"))
+}
+
+/// What Drive said about the file, and what happened to it.
+///
+/// Drive answers a change with the file it changed, so the answer names what was touched rather than
+/// only saying it worked. A caller that addressed the wrong id finds out here.
+fn named(done: &Value, what: &str) -> Out {
+    let text = |key: &str| done.get(key).and_then(Value::as_str).unwrap_or_default();
+    let mut out = json!({
+        "file_id": text("id"),
+        "name": text("name"),
+        "did": format!("`{}` {what}.", text("name")),
+    });
+    if !text("webViewLink").is_empty() {
+        out["link"] = json!(text("webViewLink"));
+    }
+    out.into()
+}
+
 // ---- the admin door -------------------------------------------------------------------------------
 
 /// Change the switches for the Drive tools that change something. The lib announces the changed tool
@@ -416,34 +482,10 @@ pub fn set_service_account(ctx: &Ctx) -> Result<Out, String> {
     .into())
 }
 
-/// Set the OAuth client this daemon identifies itself to Google as.
-pub fn set_client(ctx: &Ctx) -> Result<Out, String> {
-    config::set_client(ctx.str("client_id")?, ctx.str("client_secret")?)?;
-    mcp::changed(mcp::STATUS);
-    Ok(
-        "the OAuth client is set. Now give the account and its refresh token to `set_account`."
-            .into(),
-    )
-}
-
-/// Set which Google account this daemon acts as.
-pub fn set_account(ctx: &Ctx) -> Result<Out, String> {
-    let account = ctx.str("account")?;
-    config::set_account(account, ctx.str("refresh_token")?)?;
-    mcp::changed(mcp::STATUS);
-    Ok(
-        format!("this daemon now acts as {account}. Call `test_connection` to prove it works.")
-            .into(),
-    )
-}
-
 /// Ask Google who we are. The one call that proves the client, the account, and the refresh token all
 /// work together.
 pub fn test_connection(_: &Ctx) -> Result<Out, String> {
-    let setup = config::setup()?;
-    let as_service = !setup.service_account.is_empty();
     let about = config::with_google(|google| google.about())?;
-
     let said = |path: &str| {
         about
             .pointer(path)
@@ -451,38 +493,22 @@ pub fn test_connection(_: &Ctx) -> Result<Out, String> {
             .unwrap_or_default()
             .to_owned()
     };
-    let number = |path: &str| {
-        about
-            .pointer(path)
-            .and_then(Value::as_str)?
-            .parse::<i64>()
-            .ok()
-    };
-
     let account = said("/user/emailAddress");
-    let mut out = json!({
+
+    // A service account starts able to reach nothing at all, and that is the state a person setting
+    // one up is most likely to be in and least likely to expect. Answering "works" without saying so
+    // would send them off to search for files it cannot see.
+    let reached = config::with_google(|google| google.search("trashed = false", 10, None))?;
+    let count = reached
+        .get("files")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+
+    Ok(json!({
         "works": true,
         "account": account,
-        "name": said("/user/displayName"),
-    });
-    if let Some(used) = number("/storageQuota/usage") {
-        out["used_bytes"] = json!(used);
-    }
-    // A free account has a limit; one on an unlimited plan sends no `limit` at all.
-    if let Some(limit) = number("/storageQuota/limit") {
-        out["limit_bytes"] = json!(limit);
-    }
-    if as_service {
-        // A service account starts able to reach nothing at all, and that is the state a person
-        // setting one up is most likely to be in and least likely to expect. Saying "works" without
-        // saying that would send them off to search for files it cannot see.
-        let reached = config::with_google(|google| google.search("trashed = false", 10, None))?;
-        let count = reached
-            .get("files")
-            .and_then(Value::as_array)
-            .map_or(0, Vec::len);
-        out["reaches_files"] = json!(count);
-        out["note"] = json!(if count == 0 {
+        "reaches_files": count,
+        "note": if count == 0 {
             format!(
                 "this works, but nothing is shared with it yet, so it can see no files. In Google \
                  Drive, share the folders you want it to read with `{account}`, the same way you \
@@ -493,16 +519,9 @@ pub fn test_connection(_: &Ctx) -> Result<Out, String> {
                 "it can reach at least {count} files. To give it more, share those folders with \
                  `{account}` in Google Drive."
             )
-        });
-    } else if !account.is_empty() && account != setup.account {
-        // Only for a person's own account, where the address names the refresh token in the keyring.
-        // Nothing breaks when it differs, but somebody with two accounts wants to know which answered.
-        out["note"] = json!(format!(
-            "the refresh token is filed under `{}`, but Google says this token belongs to `{account}`",
-            setup.account
-        ));
-    }
-    Ok(out.into())
+        },
+    })
+    .into())
 }
 
 /// Forget the account and the client, and delete both secrets.

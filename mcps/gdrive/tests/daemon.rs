@@ -109,8 +109,6 @@ fn the_admin_door_serves_the_account_and_nothing_else() {
             "test_connection",
             "offer_tools",
             "set_service_account",
-            "set_client",
-            "set_account",
             "forget"
         ]
     );
@@ -202,6 +200,129 @@ fn the_tools_that_change_something_can_be_hidden_forced_or_offered_plainly() {
     admin.tool("offer_tools", json!({ "writing": "ask", "saving": "on" }));
 }
 
+/// The tools that move or bin a file are not on the door until somebody puts them there.
+///
+/// Off rather than ask, because moving a file or binning it is not undone by knowing it happened:
+/// the file is fine, and the person who goes looking where they left it is not. A tool an agent
+/// cannot see is one it cannot reach for.
+#[test]
+fn moving_and_binning_are_not_offered_until_they_are_switched_on() {
+    let daemon = daemon();
+    let mut drive = daemon.connect();
+    drive.open();
+    drive.wants_list_changes();
+    let mut admin = daemon.door("admin");
+    admin.open();
+
+    let offered = |conn: &mut Conn| -> Vec<String> {
+        conn.list_all("tools/list", "tools")
+            .iter()
+            .map(|tool| tool["name"].as_str().expect("a name").to_owned())
+            .collect()
+    };
+
+    let start = offered(&mut drive);
+    for hidden in [
+        "trash_file",
+        "restore_file",
+        "move_file",
+        "rename_file",
+        "create_folder",
+    ] {
+        assert!(!start.contains(&hidden.to_owned()), "{hidden}: {start:?}");
+    }
+    // The reads and the two tools a person sets this up for are there from the start.
+    for there in ["search_files", "read_file", "download_file", "update_cell"] {
+        assert!(start.contains(&there.to_owned()), "{there}: {start:?}");
+    }
+    assert_eq!(
+        drive.tool("trash_file", json!({ "file_id": "x" }))["error"]["message"],
+        "no such tool: trash_file"
+    );
+
+    let reply = admin.tool(
+        "offer_tools",
+        json!({ "trashing": "ask", "organising": "on" }),
+    );
+    assert_eq!(
+        reply["result"]["isError"], false,
+        "offer_tools failed: {reply}"
+    );
+    let now = offered(&mut drive);
+    for there in [
+        "trash_file",
+        "restore_file",
+        "move_file",
+        "rename_file",
+        "create_folder",
+    ] {
+        assert!(now.contains(&there.to_owned()), "{there}: {now:?}");
+    }
+
+    // Binning went on at `ask`, so the client must put every call to the person; organising went on
+    // plainly, so it is offered with the question left to the tool's own description.
+    let marked = |conn: &mut Conn, name: &str| {
+        conn.list_all("tools/list", "tools")
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .map(|tool| tool["_meta"]["anthropic/requiresUserInteraction"].clone())
+    };
+    assert_eq!(marked(&mut drive, "trash_file"), Some(json!(true)));
+    assert_eq!(marked(&mut drive, "move_file"), Some(mcp::Value::Null));
+
+    admin.tool(
+        "offer_tools",
+        json!({ "trashing": "off", "organising": "off" }),
+    );
+}
+
+/// Every tool that changes something carries the consent rule in its own description, because that is
+/// what a client puts in front of the model on every listing.
+#[test]
+fn the_tools_that_change_the_drive_all_say_to_ask_first() {
+    let daemon = daemon();
+    let mut admin = daemon.door("admin");
+    admin.open();
+    admin.tool(
+        "offer_tools",
+        json!({ "trashing": "on", "organising": "on" }),
+    );
+
+    let mut drive = daemon.connect();
+    drive.open();
+    let tools = drive.list_all("tools/list", "tools");
+    let described = |name: &str| {
+        tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap_or_else(|| panic!("no tool called {name}"))["description"]
+            .as_str()
+            .expect("a description")
+            .to_owned()
+    };
+
+    for changing in [
+        "update_cell",
+        "create_folder",
+        "rename_file",
+        "move_file",
+        "trash_file",
+        "restore_file",
+    ] {
+        let text = described(changing);
+        assert!(text.contains("said yes"), "{changing}: {text}");
+        assert!(text.contains("not a yes"), "{changing}: {text}");
+    }
+    for reading in ["search_files", "read_file", "read_sheet"] {
+        assert!(!described(reading).contains("said yes"), "{reading}");
+    }
+
+    admin.tool(
+        "offer_tools",
+        json!({ "trashing": "off", "organising": "off" }),
+    );
+}
+
 /// A position that is not one is refused by name, and nothing changes.
 #[test]
 fn a_switch_position_that_does_not_exist_is_refused_and_changes_nothing() {
@@ -270,10 +391,16 @@ fn an_unconfigured_card_says_so_without_opening_the_keyring() {
 
     let status = admin.resource(mcp::STATUS);
     assert_eq!(status["configured"], false, "{status}");
-    assert_eq!(status["account"], "", "{status}");
-    assert_eq!(status["client_id"], "", "{status}");
     assert_eq!(status["service_account"], "", "{status}");
-    for absent in ["client_secret", "refresh_token", "service_key", "keyring"] {
+    // The card names the next thing to do, so a page always has an answer to "what now".
+    assert!(
+        status["next"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("service account"),
+        "{status}"
+    );
+    for absent in ["service_key", "keyring"] {
         assert_eq!(
             status.get(absent),
             None,
@@ -307,7 +434,7 @@ fn every_drive_tool_called_before_setup_says_what_is_missing() {
     for (name, args) in calls {
         let said = failure(&drive.tool(name, args));
         assert!(
-            said.contains("no Google account is set up"),
+            said.contains("no service account is set up"),
             "{name} said: {said}"
         );
         assert!(

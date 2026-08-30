@@ -11,11 +11,18 @@
 //! Cockpit page shows a dropdown each with no page code. `mcps/imap` does the same, and the two are
 //! deliberately alike: a person who has learned one has learned the other.
 //!
-//! They do not start at the same position, and that is on purpose. `writing` starts at `ask` because
-//! it changes a spreadsheet on Google that this daemon cannot put back. `saving` starts at `on`
-//! because it writes a file into a folder on this machine, never over another file, and reaches
-//! nobody; a question in front of every download is the kind people learn to click past, and that
-//! habit gets paid for at the one that matters.
+//! They do not start at the same position, and that is on purpose.
+//!
+//! `organising` and `trashing` start at `off`, so those tools are not on the door at all until
+//! somebody puts them there. Moving a file or binning it is not undone by knowing it happened: the
+//! file is fine, and the person who goes looking where they left it is not. An agent that cannot see
+//! the tool cannot reach for it, which is a better default than one that asks.
+//!
+//! `writing` starts at `ask` because it replaces a spreadsheet cell that this daemon cannot put back,
+//! but reading and writing cells is what a person sets this up for. `saving` starts at `on` because
+//! it writes a file into a folder on this machine, never over another file, and reaches nobody; a
+//! question in front of every download is the kind people learn to click past, and that habit gets
+//! paid for at the one that matters.
 
 use std::sync::Mutex;
 
@@ -59,8 +66,13 @@ impl Switch {
 /// reports, which is what lets the Cockpit form start at the truth.
 #[derive(Clone, Copy)]
 pub struct Offered {
-    /// `update_cell`, the only tool here that changes anything on Google.
+    /// `update_cell`, which replaces what is in a spreadsheet cell.
     pub writing: Switch,
+    /// `rename_file`, `move_file`, and `create_folder`: the file itself is untouched, but a person
+    /// looking for it in the place they left it will not find it.
+    pub organising: Switch,
+    /// `trash_file` and `restore_file`.
+    pub trashing: Switch,
     /// `download_file`, which puts a copy of something from Drive on this machine's disk.
     pub saving: Switch,
 }
@@ -90,6 +102,8 @@ pub fn offered() -> Offered {
     };
     let read = Offered {
         writing: position("writing", Switch::Ask),
+        organising: position("organising", Switch::Off),
+        trashing: position("trashing", Switch::Off),
         saving: position("saving", Switch::On),
     };
     *cached = Some(read);
@@ -106,6 +120,8 @@ pub fn set(wanted: &Value) -> Result<Offered, String> {
     };
     let now = Offered {
         writing: pick("writing", was.writing)?,
+        organising: pick("organising", was.organising)?,
+        trashing: pick("trashing", was.trashing)?,
         saving: pick("saving", was.saving)?,
     };
     store::save(&xdg::config("gdrive")?, FILE, &describe(now))?;
@@ -118,6 +134,8 @@ pub fn set(wanted: &Value) -> Result<Offered, String> {
 pub fn describe(offered: Offered) -> Value {
     json!({
         "writing": offered.writing.name(),
+        "organising": offered.organising.name(),
+        "trashing": offered.trashing.name(),
         "saving": offered.saving.name(),
     })
 }

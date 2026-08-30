@@ -26,41 +26,28 @@ pub const SERVICE: &str = "mcp-gdrive";
 /// The settings file, under `$XDG_CONFIG_HOME/mcp-gdrive/`.
 const FILE: &str = "account.json";
 
-/// What the settings file holds. A field is empty while a person is part way through setup.
+/// What the settings file holds: which service account this daemon acts as.
+///
+/// Its address, not its key. The key is a secret and lives in the keyring under this address; this is
+/// the identifier that finds it, and it is what the status card shows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Setup {
-    pub client_id: String,
-    /// A person's Google account, written as its mail address. It also names the refresh token in the
-    /// keyring.
-    pub account: String,
-    /// A service account, written as its address. It names that account's key in the keyring.
     pub service_account: String,
 }
 
 impl Setup {
-    /// True when there is enough to try Google with. It does not say the keyring has the secrets, and
-    /// it does not say Google still accepts them; `test_connection` is the call that says that.
+    /// True when an account is named. It does not say the keyring has the key, and it does not say
+    /// Google still accepts it; `test_connection` is the call that says that.
     pub fn complete(&self) -> bool {
-        !self.service_account.is_empty() || (!self.client_id.is_empty() && !self.account.is_empty())
+        !self.service_account.is_empty()
     }
 }
 
 /// Everything one signed-in connection needs, gathered from the settings and the keyring.
-///
-/// Two kinds, because Google offers two and they are not interchangeable. See [`crate::oauth`] for
-/// what each reaches and what each costs to keep working.
 #[derive(Clone)]
-pub enum Creds {
-    /// A person's own account. The address is not here: it names the refresh token in the keyring and
-    /// it is on the status card, but signing in does not use it, because Google works out whose token
-    /// this is on its own.
-    User {
-        client_id: String,
-        client_secret: String,
-        refresh_token: String,
-    },
-    /// A service account, which nobody has to re-authorise.
-    Service { email: String, key: String },
+pub struct Creds {
+    pub email: String,
+    pub key: String,
 }
 
 /// The settings, once read. `None` means they have not been read yet, not that there are none.
@@ -89,8 +76,6 @@ pub fn setup() -> Result<Setup, String> {
     let loaded = match store::load(&xdg::config("gdrive")?, FILE)? {
         None => Setup::default(),
         Some(saved) => Setup {
-            client_id: text(&saved, "client_id"),
-            account: text(&saved, "account"),
             service_account: text(&saved, "service_account"),
         },
     };
@@ -105,71 +90,16 @@ fn save(changed: impl FnOnce(&mut Setup)) -> Result<(), String> {
     store::save(
         &xdg::config("gdrive")?,
         FILE,
-        &json!({
-            "client_id": setup.client_id,
-            "account": setup.account,
-            "service_account": setup.service_account,
-        }),
+        &json!({ "service_account": setup.service_account }),
     )?;
     *mcp::lock(&SETUP, "the Google account") = Some(setup);
     drop_session();
     Ok(())
 }
 
-/// Set the OAuth client: which program Google thinks is asking.
-///
-/// The secret is filed in the keyring under the client id, because it belongs to that client and to no
-/// other. Under a fixed name instead, setting up a second client would overwrite the first one's
-/// secret, and the settings would still point at an id whose secret had quietly become somebody
-/// else's.
-pub fn set_client(client_id: &str, client_secret: &str) -> Result<(), String> {
-    let client_id = client_id.trim();
-    if client_id.is_empty() || client_secret.is_empty() {
-        return Err("both the client id and the client secret are needed".to_owned());
-    }
-    let previous = setup()?.client_id;
-    if !previous.is_empty() && previous != client_id {
-        secret::clear(SERVICE, &previous)?;
-    }
-    secret::save(
-        SERVICE,
-        client_id,
-        &format!("Google OAuth client secret for {client_id}"),
-        client_secret,
-    )?;
-    save(|setup| setup.client_id = client_id.to_owned())
-}
-
-/// Set the account and the refresh token this daemon acts with.
-pub fn set_account(account: &str, refresh_token: &str) -> Result<(), String> {
-    let account = account.trim();
-    if account.is_empty() || refresh_token.is_empty() {
-        return Err("both the account and the refresh token are needed".to_owned());
-    }
-    // The old account's token is removed first. Leaving it behind would keep a working credential in
-    // the keyring under a name nothing reads any more, which is the quiet kind of leftover.
-    let previous = setup()?.account;
-    if !previous.is_empty() && previous != account {
-        secret::clear(SERVICE, &previous)?;
-    }
-    secret::save(
-        SERVICE,
-        account,
-        &format!("Google refresh token for {account}"),
-        refresh_token,
-    )?;
-    save(|setup| setup.account = account.to_owned())
-}
-
-/// Forget the account and the client, and delete both secrets from the keyring.
+/// Forget the service account and delete its key from the keyring.
 pub fn forget() -> Result<(), String> {
     let setup = setup()?;
-    if !setup.account.is_empty() {
-        secret::clear(SERVICE, &setup.account)?;
-    }
-    if !setup.client_id.is_empty() {
-        secret::clear(SERVICE, &setup.client_id)?;
-    }
     if !setup.service_account.is_empty() {
         secret::clear(SERVICE, &setup.service_account)?;
     }
@@ -179,48 +109,27 @@ pub fn forget() -> Result<(), String> {
     Ok(())
 }
 
-/// Everything one connection needs, or a message naming the piece that is missing.
-///
-/// A service account wins when both are set up. It is the one that keeps working without anybody
-/// coming back to it, so a person who has gone to the trouble of setting one up meant to use it.
+/// Everything one connection needs, or a message naming what is missing.
 pub fn credentials() -> Result<Creds, String> {
     let setup = setup()?;
-    if !setup.service_account.is_empty() {
-        let key = secret::lookup(SERVICE, &setup.service_account)?.ok_or_else(|| {
-            format!(
-                "there is no key in the keyring for the service account {}. Set it again with \
-                 `set_service_account` on the Drive page in Cockpit.",
-                setup.service_account
-            )
-        })?;
-        return Ok(Creds::Service {
-            email: setup.service_account,
-            key,
-        });
-    }
     if !setup.complete() {
-        return Err("no Google account is set up yet. Open the Drive page in Cockpit. A service \
-                    account is the one that keeps working: give it the key file with \
-                    `set_service_account`, and share the folders you want reached with its address. \
-                    The other way is your own account, which needs the OAuth client and a refresh \
-                    token, and which Google expires every seven days for a Drive scope."
-            .to_owned());
+        return Err(
+            "no service account is set up yet. Open the Drive page in Cockpit: make a \
+                    service account in the Google Cloud console, give its JSON key to \
+                    `set_service_account`, and share the folders you want reached with its address."
+                .to_owned(),
+        );
     }
-    let client_secret = secret::lookup(SERVICE, &setup.client_id)?.ok_or(
-        "the OAuth client secret is not in the keyring. Set it again with `set_client` on the Drive \
-         page in Cockpit.",
-    )?;
-    let refresh_token = secret::lookup(SERVICE, &setup.account)?.ok_or_else(|| {
+    let key = secret::lookup(SERVICE, &setup.service_account)?.ok_or_else(|| {
         format!(
-            "there is no refresh token in the keyring for {}. Set it with `set_account` on the Drive \
-             page in Cockpit.",
-            setup.account
+            "there is no key in the keyring for the service account {}. Set it again with \
+             `set_service_account` on the Drive page in Cockpit.",
+            setup.service_account
         )
     })?;
-    Ok(Creds::User {
-        client_id: setup.client_id,
-        client_secret,
-        refresh_token,
+    Ok(Creds {
+        email: setup.service_account,
+        key,
     })
 }
 
@@ -309,34 +218,17 @@ pub fn status() -> Value {
 
     let mut out = json!({
         "configured": setup.complete(),
-        "account": setup.account,
-        "client_id": setup.client_id,
         "service_account": setup.service_account,
-        // Which of the two ways this daemon reaches Google, so a person reading the card knows
-        // whether they should expect to be asked for a token again in a week.
-        "acting_as": if setup.service_account.is_empty() { "the person's own account" } else { "a service account" },
     });
-    // A locked keyring is not a missing secret. Saying `false` for one would tell a person to paste in
-    // a refresh token they already have, and the one they pasted would replace a working one. So each
+    // A locked keyring is not a missing key. Saying `false` for one that is really there would send
+    // somebody to replace a key that works, and a replacement cannot be downloaded twice. So the
     // field is sent only when the keyring answered, and the reason goes in `keyring` when it did not.
     //
-    // Neither secret is asked about before the settings name it. With nothing set up there is nothing
-    // to ask, and a keyring the daemon never had to open is one dialog a person never has to dismiss.
-    if !setup.client_id.is_empty() {
-        match secret::present(SERVICE, &setup.client_id) {
-            Ok(stored) => out["client_secret"] = json!(stored),
-            Err(e) => out["keyring"] = json!(e),
-        }
-    }
+    // Nothing is asked before the settings name an account. With nothing set up there is nothing to
+    // ask, and a keyring the daemon never had to open is one dialog a person never has to dismiss.
     if !setup.service_account.is_empty() {
         match secret::present(SERVICE, &setup.service_account) {
             Ok(stored) => out["service_key"] = json!(stored),
-            Err(e) => out["keyring"] = json!(e),
-        }
-    }
-    if !setup.account.is_empty() {
-        match secret::present(SERVICE, &setup.account) {
-            Ok(stored) => out["refresh_token"] = json!(stored),
             Err(e) => out["keyring"] = json!(e),
         }
     }
@@ -346,31 +238,17 @@ pub fn status() -> Value {
 
 /// The one thing to do next, in a sentence.
 ///
-/// Setting this up is half a dozen steps across two websites, and a card saying only
-/// `configured: false` leaves a person to work out which of them they are on. This names the next one
-/// and nothing else, so the page always has an answer to "what now".
+/// Setting this up is a few steps across two websites, and a card saying only `configured: false`
+/// leaves a person to work out which of them they are on. This names the next one and nothing else,
+/// so the page always has an answer to "what now".
 fn next_step(setup: &Setup) -> String {
-    if !setup.service_account.is_empty() {
-        return format!(
-            "Share the Drive folders you want reached with {}, then press Test the connection.",
-            setup.service_account
-        );
-    }
-    if setup.client_id.is_empty() && setup.account.is_empty() {
+    if setup.service_account.is_empty() {
         return "Make a service account in the Google Cloud console, add a JSON key to it, and give \
-                that key to Use a service account below. It is the way that never expires."
+                that key to Use a service account below."
             .to_owned();
     }
-    if setup.client_id.is_empty() {
-        return "Set the OAuth client, or better, switch to a service account, which does not expire."
-            .to_owned();
-    }
-    if setup.account.is_empty() {
-        return "Set the account and its refresh token, or better, switch to a service account, \
-                which does not expire."
-            .to_owned();
-    }
-    "Press Test the connection. This is your own account, so Google stops accepting it after seven \
-     days; a service account does not expire."
-        .to_owned()
+    format!(
+        "Share the Drive folders you want reached with {}, then press Test the connection.",
+        setup.service_account
+    )
 }

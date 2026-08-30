@@ -32,17 +32,18 @@ function authorising(configured: boolean): HTMLElement {
         el(
             "p",
             {},
-            "There are two ways, and they are not the same bargain. Pick the first unless you have " +
-                "a reason not to.",
+            "This daemon acts as a service account, which is not a person. It has no consent " +
+                "screen, no token to renew, and it reaches only what you share with its address. " +
+                "That last part is a feature: an agent gets at the folders you chose and nothing " +
+                "else.",
         ),
-
-        el("h3", {}, "A service account - nothing expires"),
         el(
             "p",
-            {},
-            "A service account is not a person. It has no consent screen, no token to renew, and it " +
-                "reaches only what you share with its address. That last part is a feature: an agent " +
-                "gets at the folders you chose and nothing else.",
+            { class: "muted" },
+            "Signing in as yourself was the other way and it is gone. Google calls a Drive scope " +
+                "restricted, so an app in testing gets a token that stops working after seven days, " +
+                "and leaving testing needs verification and a security review. That is not a choice " +
+                "worth offering.",
         ),
         el(
             "ol",
@@ -94,54 +95,14 @@ function authorising(configured: boolean): HTMLElement {
             el("li", {}, "Press Test the connection. It reports how many files it can reach."),
         ),
 
-        el("h3", {}, "Your own account - reaches everything, expires weekly"),
-        el(
-            "p",
-            {},
-            "This reads all of your Drive. The catch is Google's: a Drive scope is what they call " +
-                "restricted, so while the app sits in Testing the refresh token stops working after " +
-                "seven days. Moving the app to production needs verification and a security review, " +
-                "which is a great deal to ask for a daemon on one laptop.",
-        ),
-        el(
-            "ol",
-            {},
-            el(
-                "li",
-                {},
-                "In the Google Cloud console, pick a project and switch on the Google Drive API " +
-                    "and the Google Sheets API.",
-            ),
-            el(
-                "li",
-                {},
-                "Under Credentials, make an OAuth client of type Web application, and add " +
-                    "https://developers.google.com/oauthplayground as an authorised redirect URI.",
-            ),
-            el("li", {}, "Paste its client id and secret into Set the OAuth client, below."),
-            el(
-                "li",
-                {},
-                "Open the OAuth Playground. In its settings tick Use your own OAuth credentials " +
-                    "and paste the same id and secret. Ask for these two scopes: " +
-                    SCOPES.join(" and ") +
-                    ". Allow it, then exchange the code for tokens and copy the refresh token.",
-            ),
-            el(
-                "li",
-                {},
-                "Put your Google address and that refresh token into Set the account, then press " +
-                    "Test the connection.",
-            ),
-        ),
-
         el(
             "p",
             { class: "muted" },
-            "Either way this daemon can read what it reaches and write spreadsheet cells. It has no " +
-                "tool that deletes a file, shares one, or sends anything. Every secret goes into the " +
-                "login keyring, and nothing here ever reads one back out. If both are set up, the " +
-                "service account is the one used.",
+            "The account can read everything shared with it, and change it too. Which of those an " +
+                "agent may do is yours to set under Active consent below: moving, renaming and " +
+                "binning start switched off, so those tools are not offered at all until you offer " +
+                "them. Nothing here shares a file with another person or deletes one for good. The " +
+                "key goes into the login keyring, and nothing ever reads it back out.",
         ),
     );
     fold.open = !configured;

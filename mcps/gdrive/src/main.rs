@@ -75,6 +75,8 @@ fn drive_tools() -> Vec<Tool> {
         .filter_map(|tool| {
             let switch = match tool.name {
                 "update_cell" => offered.writing,
+                "rename_file" | "move_file" | "create_folder" => offered.organising,
+                "trash_file" | "restore_file" => offered.trashing,
                 "download_file" => offered.saving,
                 _ => offered::Switch::On,
             };
@@ -228,6 +230,96 @@ const DRIVE_TOOLS: &[Tool] = &[
     )
     .titled("Write a cell")
     .doing(Hints::WRITES.networked()),
+    Tool::new(
+        "create_folder",
+        ask_first!("Make a folder, at the top of the drive or inside another one."),
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "What to call it." },
+                    "parent_id": { "type": "string", "description": "The `file_id` of the folder to make it in. Without it, the top of the drive." },
+                },
+                "required": ["name"],
+            })
+        },
+        tools::create_folder,
+    )
+    .titled("Make a folder")
+    .doing(Hints::WRITES.networked()),
+    Tool::new(
+        "rename_file",
+        ask_first!(
+            "Give a file another name. The file itself is untouched, but anybody looking for it \
+             under the old name will not find it."
+        ),
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "file_id": file_id_arg(),
+                    "name": { "type": "string", "description": "The new name." },
+                },
+                "required": ["file_id", "name"],
+            })
+        },
+        tools::rename_file,
+    )
+    .titled("Rename a file")
+    .doing(Hints::WRITES.networked()),
+    Tool::new(
+        "move_file",
+        ask_first!(
+            "Move a file into another folder. It leaves every folder it was in. The file is \
+             unchanged, and the person who goes looking where they left it is the one who notices."
+        ),
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "file_id": file_id_arg(),
+                    "folder_id": { "type": "string", "description": "The `file_id` of the folder to move it into, from `search_files` with kind folder." },
+                },
+                "required": ["file_id", "folder_id"],
+            })
+        },
+        tools::move_file,
+    )
+    .titled("Move a file")
+    .doing(Hints::WRITES.networked()),
+    Tool::new(
+        "restore_file",
+        ask_first!("Take a file back out of the bin, to where it was."),
+        || {
+            json!({
+                "type": "object",
+                "properties": { "file_id": file_id_arg() },
+                "required": ["file_id"],
+            })
+        },
+        tools::restore_file,
+    )
+    .titled("Restore from the bin")
+    .doing(Hints::WRITES.networked()),
+    Tool::new(
+        "trash_file",
+        ask_first!(
+            "Put a file in Drive's bin. It stays there for thirty days and `restore_file` brings it \
+             back; after that Google removes it and nothing here can. This is the nearest thing to \
+             deleting that this daemon has, and that is deliberate: there is no tool that deletes \
+             for good."
+        ),
+        || {
+            json!({
+                "type": "object",
+                "properties": { "file_id": file_id_arg() },
+                "required": ["file_id"],
+            })
+        },
+        tools::trash_file,
+    )
+    .titled("Put a file in the bin")
+    .doing(Hints::DESTROYS.networked()),
 ];
 
 const ADMIN_TOOLS: &[Tool] = &[
@@ -243,7 +335,8 @@ const ADMIN_TOOLS: &[Tool] = &[
     Tool::new(
         "offer_tools",
         "Which of the Drive tools that change something an agent gets. `writing` covers \
-         `update_cell`. `saving` covers `download_file`. Each takes one of three values.\n\n\
+         `update_cell`; `organising` covers renaming, moving and making folders; `trashing` covers \
+         the bin; `saving` covers `download_file`. Each takes one of three values.\n\n\
          `off` hides the tool. An agent does not see it, and a call to it fails.\n\n\
          `on` is soft consent. The agent gets the tool, and the tool's own description tells it to \
          show the person what it will do and to wait for a yes. Agents usually obey that. Nothing \
@@ -257,7 +350,9 @@ const ADMIN_TOOLS: &[Tool] = &[
                 "type": "object",
                 "properties": {
                     "writing": switch_arg(1, "`update_cell`, which replaces what is in a spreadsheet cell. The old value is not kept anywhere this daemon can reach."),
-                    "saving": switch_arg(2, "`download_file`, which puts a copy of something from Drive on this machine's disk. It never writes over an existing file."),
+                    "organising": switch_arg(2, "`rename_file`, `move_file` and `create_folder`. The files are unchanged; somebody looking where they left one is who notices. Off by default."),
+                    "trashing": switch_arg(3, "`trash_file` and `restore_file`. Drive's bin keeps a file for thirty days, then removes it for good. Off by default."),
+                    "saving": switch_arg(4, "`download_file`, which puts a copy of something from Drive on this machine's disk. It never writes over an existing file."),
                 },
             })
         },
@@ -291,60 +386,6 @@ const ADMIN_TOOLS: &[Tool] = &[
         tools::set_service_account,
     )
     .titled("Use a service account")
-    .doing(Hints::WRITES),
-    Tool::new(
-        "set_client",
-        "Set the OAuth client this daemon identifies itself to Google as. Both values come from one \
-         OAuth client in the Google Cloud console, and the Drive page in Cockpit says how to make it. \
-         The secret goes in the login keyring and nothing reads it back out; the id is public in OAuth \
-         and the status card shows it so you can check what you pasted.",
-        || {
-            json!({
-                "type": "object",
-                "properties": {
-                    "client_id": {
-                        "type": "string",
-                        "description": "The client id, which ends in .apps.googleusercontent.com.",
-                    },
-                    "client_secret": {
-                        "type": "string",
-                        "format": "password",
-                        "description": "The client secret from the same OAuth client.",
-                    },
-                },
-                "required": ["client_id", "client_secret"],
-            })
-        },
-        tools::set_client,
-    )
-    .titled("Set the OAuth client")
-    .doing(Hints::WRITES),
-    Tool::new(
-        "set_account",
-        "Set which Google account this daemon acts as, and the refresh token that lets it. The token \
-         goes in the login keyring and nothing reads it back out. Setting a different account removes \
-         the previous account's token, so no working credential is left behind under a name nothing \
-         uses.",
-        || {
-            json!({
-                "type": "object",
-                "properties": {
-                    "account": {
-                        "type": "string",
-                        "description": "The Google account's mail address. It names the token in the keyring.",
-                    },
-                    "refresh_token": {
-                        "type": "string",
-                        "format": "password",
-                        "description": "The refresh token for that account, authorised for Drive and Sheets. The Drive page in Cockpit says how to get one.",
-                    },
-                },
-                "required": ["account", "refresh_token"],
-            })
-        },
-        tools::set_account,
-    )
-    .titled("Set the account")
     .doing(Hints::WRITES),
     Tool::new(
         "forget",

@@ -1,20 +1,17 @@
-//! Getting an access token Google will accept, by either of the two ways it offers.
+//! Getting an access token Google will accept, as a service account.
 //!
-//! Google's APIs want `Authorization: Bearer <access token>`, and an access token lasts about an hour.
-//! What differs is the lasting credential behind it, and the choice between them is not a detail:
+//! Google's APIs want `Authorization: Bearer <access token>`, and one lasts about an hour. Behind it
+//! is a key that does not expire and that nobody has to re-authorise, which is the whole reason this
+//! backend acts as a service account and not as a person.
 //!
-//! - **A person's own account** ([`refresh`]). A refresh token, authorised once through a browser.
-//!   It reaches everything that person can reach, and for a Drive scope Google calls "restricted" it
-//!   expires after seven days unless the app has passed verification. That is a weekly interruption
-//!   for a personal daemon, and there is no setting that removes it.
-//! - **A service account** ([`service_token`]). A key that does not expire and that no person has to
-//!   re-authorise. It reaches only what has been shared with its address, which for something an
-//!   agent drives is the right amount and is strictly less than the first.
+//! A person's own account was the other way, and it is gone. Google calls a Drive scope restricted,
+//! so an OAuth app in testing gets a refresh token that stops working after seven days, and leaving
+//! testing needs verification and a security review. That is not a choice worth offering: it is a
+//! trap with instructions attached. A service account has no consent screen, so none of that applies
+//! to it, and it reaches exactly what has been shared with its address.
 //!
-//! There is no consent flow here for the first kind. Getting a refresh token needs a browser, a
-//! redirect back to this machine, and a person clicking "allow"; that is a second HTTP server inside a
-//! daemon that exists to read files. The person brings a token to the admin door, and the Cockpit page
-//! walks them through getting one. A service account needs none of that, which is the point of it.
+//! This is the JWT bearer flow. We make a claim about who we are and what we want, sign it with the
+//! account's private key, and Google hands back a token. There is nothing to renew.
 
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -28,55 +25,20 @@ use net::http::{Client, Url, encode};
 /// Where Google exchanges a refresh token for an access token.
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 
-/// What a service account asks for. The same two the person's own account is authorised for, so
-/// swapping between them changes who is reached and not what.
-pub const SCOPES: &str = "https://www.googleapis.com/auth/drive.readonly                           https://www.googleapis.com/auth/spreadsheets";
+/// What this daemon asks for: Drive, and Sheets.
+///
+/// Drive in full rather than read-only, because the tools that move a file, rename one, or put one in
+/// the bin cannot work without it. That is a restricted scope, and for a person's own account it
+/// would mean verification; for a service account it means nothing, because there is no consent
+/// screen to verify. The account still reaches only what has been shared with its address, so what
+/// widens here is what it may do to those files, not which files it sees.
+pub const SCOPES: &str =
+    "https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/spreadsheets";
 
 /// An access token, and how many seconds Google says it is good for.
 pub struct Token {
     pub value: String,
     pub lasts: u64,
-}
-
-/// Exchange the refresh token for an access token.
-///
-/// The three credentials go in the body, never in the URL: a query string reaches the server's access
-/// log, and this one carries the client secret on every call.
-pub fn refresh(client_id: &str, client_secret: &str, refresh_token: &str) -> Result<Token, String> {
-    let url = Url::parse(TOKEN_URL)?;
-    let body = format!(
-        "grant_type=refresh_token&client_id={}&client_secret={}&refresh_token={}",
-        encode(client_id),
-        encode(client_secret),
-        encode(refresh_token),
-    );
-    let mut client = Client::with_auth(&url, "");
-    let response = client.request(
-        "POST",
-        &url,
-        &[("Content-Type", "application/x-www-form-urlencoded")],
-        Some(&body),
-    )?;
-
-    let said: Value = serde_json::from_str(&response.text())
-        .map_err(|e| format!("Google's answer to the token request is not JSON: {e}"))?;
-    if !response.ok() {
-        return Err(explain(&said, response.status));
-    }
-
-    let value = said
-        .get("access_token")
-        .and_then(Value::as_str)
-        .ok_or("Google's token answer carries no `access_token`")?;
-    Ok(Token {
-        value: value.to_owned(),
-        // Google has always sent `expires_in`. If it ever stops, an hour is its documented lifetime,
-        // and the worst a wrong guess costs is one refused request and one refresh.
-        lasts: said
-            .get("expires_in")
-            .and_then(Value::as_u64)
-            .unwrap_or(3600),
-    })
 }
 
 /// Get an access token as a service account.
@@ -218,31 +180,5 @@ fn service_refusal(said: &Value, status: u16) -> String {
         ),
         "" => format!("Google refused the service account with {status}: {detail}"),
         other => format!("Google refused the service account: {other}, {detail}"),
-    }
-}
-
-/// What to tell the person about a refusal.
-///
-/// `invalid_grant` is the one that will actually happen: a refresh token stops working when the person
-/// revokes this app's access, changes their password, or leaves it unused for six months. Google's own
-/// wording for it is "Token has been expired or revoked", which does not say what to do about it, so we
-/// say that part.
-fn explain(said: &Value, status: u16) -> String {
-    let code = said.get("error").and_then(Value::as_str).unwrap_or("");
-    let detail = said
-        .get("error_description")
-        .and_then(Value::as_str)
-        .unwrap_or("Google gave no reason");
-    match code {
-        "invalid_grant" => format!(
-            "Google will not accept the refresh token: {detail}. Authorise this app again and give \
-             the new refresh token to `set_account` on the admin door."
-        ),
-        "invalid_client" => format!(
-            "Google will not accept the OAuth client: {detail}. Check the client id and secret with \
-             `set_client` on the admin door; they come from the same project as the refresh token."
-        ),
-        "" => format!("Google refused the token request with {status}: {detail}"),
-        other => format!("Google refused the token request: {other}, {detail}"),
     }
 }
