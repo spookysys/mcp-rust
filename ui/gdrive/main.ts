@@ -22,7 +22,7 @@ const OFFER = "offer_tools";
 /** How often to look, while there is still something to wait for. */
 const WATCH = 2000;
 
-page("gdrive", "Drive", {
+page("gdrive", "Drive/Google", {
     // All three are drawn here, so the panels come in the order a person meets them: set it up,
     // decide what an agent may do, and then whatever else there is.
     own: [AUTHORISE, SET_CLIENT, OFFER],
