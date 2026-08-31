@@ -231,13 +231,17 @@ function input(name: string, schema: Schema, required: boolean, initial: unknown
             ...schema.enum.map((value) => el("option", { value, selected: value === initial }, value)),
         );
     }
-    // `oneOf` with consts is a choice too, and each choice may carry the name a person reads. An
-    // optional one may also be left empty, which sends nothing.
+    // `oneOf` with consts is a choice too, and each choice may carry the name a person reads.
+    //
+    // The empty option is offered only when the field has no value yet, and then it says so. A field
+    // that already holds one has nothing to be emptied to: every position is a real answer, and
+    // picking the blank would send "" and be refused by the backend as not a position. It read as a
+    // fourth choice with no name, which is exactly what it must not be.
     if (schema.oneOf?.every((choice) => choice.const !== undefined)) {
         return el(
             "select",
             { name, required },
-            required ? null : el("option", { value: "" }, ""),
+            required || initial !== undefined ? null : el("option", { value: "" }, "(not set)"),
             ...schema.oneOf.map((choice) =>
                 el(
                     "option",
