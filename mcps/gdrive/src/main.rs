@@ -57,9 +57,9 @@ fn switch_arg(order: u32, description: &str) -> Value {
         "description": description,
         "order": order,
         "oneOf": [
-            { "const": "hidden", "title": "Not offered at all" },
-            { "const": "soft", "title": "Offered; the tool asks, nothing enforces it" },
-            { "const": "enforced", "title": "Offered; every call is put to you" },
+            { "const": "hidden", "title": "Disabled" },
+            { "const": "soft", "title": "Enabled, soft consent" },
+            { "const": "enforced", "title": "Enabled, enforced consent" },
         ],
     })
 }
@@ -342,13 +342,13 @@ const ADMIN_TOOLS: &[Tool] = &[
         "Which of the Drive tools that change something an agent gets. `writing` covers \
          `update_cell`; `organising` covers renaming, moving and making folders; `trashing` covers \
          the bin; `downloading` covers `download_file`. Each takes one of three values.\n\n\
-         `hidden` does not offer the tool at all. An agent does not see it, and a call to it fails \
-         the way a call to a tool that never existed does.\n\n\
-         `soft` offers it, and leaves the asking to the tool's own description, which tells the \
-         agent to say what it is about to do and wait for a yes. Agents usually obey that. Nothing \
+         `hidden` hides the tool. An agent does not see it, and a call to it fails.\n\n\
+         `soft` is soft consent. The agent gets the tool, and the tool's own description tells it to \
+         show the person what it will do and to wait for a yes. Agents usually obey that. Nothing \
          makes them.\n\n\
-         `enforced` offers it and marks it, so the client must put every call to the person whatever \
-         the agent decides. Claude Code obeys the mark today; other clients ignore it.\n\n\
+         `enforced` is enforced consent. The agent gets the tool, and it is marked so that the \
+         client must put every call to the person, whatever the agent decides. Claude Code obeys \
+         the mark today; other clients ignore it.\n\n\
          This tool changes only the values you give it. The tools that only read are always offered.",
         || {
             json!({

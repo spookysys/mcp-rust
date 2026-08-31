@@ -42,9 +42,9 @@ fn switch_arg(order: u32, description: &str) -> Value {
         "description": description,
         "order": order,
         "oneOf": [
-            { "const": "hidden", "title": "Not offered at all" },
-            { "const": "soft", "title": "Offered; the tool asks, nothing enforces it" },
-            { "const": "enforced", "title": "Offered; every call is put to you" },
+            { "const": "hidden", "title": "Disabled" },
+            { "const": "soft", "title": "Enabled, soft consent" },
+            { "const": "enforced", "title": "Enabled, enforced consent" },
         ],
     })
 }
@@ -631,13 +631,13 @@ const ADMIN_TOOLS: &[Tool] = &[
         "offer_tools",
         "Which mail tools an agent gets. `sending` covers the tools that send mail. `filing` covers \
          the tools that delete a message or move it. Each takes one of three values.\n\n\
-         `hidden` does not offer the tools at all. An agent does not see them, and a call to one \
-         fails the way a call to a tool that never existed does.\n\n\
-         `soft` offers them, and leaves the asking to each tool's own description, which tells the \
-         agent to say what it is about to do and wait for a yes. Agents usually obey that. Nothing \
-         makes them.\n\n\
-         `enforced` offers them and marks each one, so the client must put every call to the person \
-         whatever the agent decides. Claude Code obeys the mark today; other clients ignore it.\n\n\
+         `hidden` hides the tools. An agent does not see them, and a call to one fails.\n\n\
+         `soft` is soft consent. The agent gets the tools, and each tool's own description tells it \
+         to show the person what it will do and to wait for a yes. Agents usually obey that. \
+         Nothing makes them.\n\n\
+         `enforced` is enforced consent. The agent gets the tools, and each one is marked so that \
+         the client must put every call to the person, whatever the agent decides. Claude Code \
+         obeys the mark today; other clients ignore it.\n\n\
          This tool changes only the values you give it.",
         || {
             json!({
