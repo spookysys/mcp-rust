@@ -32,6 +32,12 @@ export interface Options {
     door?: string;
     /** The names of the tools the view draws itself. The generic cards leave them out. */
     own?: string[];
+    /**
+     * The names of the tools whose form stands open on its card rather than folded under the tool's
+     * title. For a setting a person must see without opening anything, such as which tools an agent
+     * gets and whether it has to ask first.
+     */
+    open?: string[];
     /** A view of the backend's own, placed after the status card. */
     view?: (page: Page) => Node | Promise<Node>;
 }
@@ -65,9 +71,10 @@ export async function page(backend: string, title: string, options: Options = {}
 
         if (options.view) main.append(await options.view({ mcp, main, status, tools }));
 
-        // One card per heading, each tool folded under its title, the cards in the order the backend
-        // declares their tools.
+        // One card per heading, each tool folded under its title unless the page opens it, the cards in
+        // the order the backend declares their tools.
         const own = new Set(options.own ?? []);
+        const open = new Set(options.open ?? []);
         const rest = tools.filter((tool) => !own.has(tool.name));
         const headings = [...new Set(rest.map((tool) => tool._meta?.group ?? "Tools"))];
         for (const heading of headings) {
@@ -78,7 +85,9 @@ export async function page(backend: string, title: string, options: Options = {}
                     el("h2", {}, heading),
                     ...rest
                         .filter((tool) => (tool._meta?.group ?? "Tools") === heading)
-                        .map((tool) => toolForm(mcp, tool, status)),
+                        .map((tool) =>
+                            toolForm(mcp, tool, status, open.has(tool.name) ? "open" : "folded"),
+                        ),
                 ),
             );
         }

@@ -652,7 +652,7 @@ const ADMIN_TOOLS: &[Tool] = &[
     )
     .titled("Active consent")
     .doing(Hints::WRITES)
-    .grouped("Safety"),
+    .grouped("Active consent"),
     Tool::new(
         "spam_lists",
         "The two domain lists: always spam, and never spam. The allow list wins over every other check.",

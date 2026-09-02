@@ -4,7 +4,8 @@
 // the records the status lists under `accounts`. That knowledge is imap's, so the panel is here: one
 // dropdown over the accounts, the add form behind "New account", the edit form behind an existing
 // one, and a button for each of the other account tools. `own` tells the library that these four
-// tools are drawn here, so they are left out of the generic cards.
+// tools are drawn here, so they are left out of the generic cards. `open` keeps the consent switches
+// in view: which tools an agent gets is a decision a person should see without opening a fold.
 //
 // No mail is read on this page. Reading a folder is a request to a mail server, and a page that
 // fetched one on load would hang whenever that server was slow. `test_account` is where a person
@@ -21,9 +22,11 @@ const ADD = "add_account";
 const UPDATE = "update_account";
 const ON_ONE = ["test_account", "remove_account"];
 const OWN = [ADD, UPDATE, ...ON_ONE];
+const OFFER = "offer_tools";
 
 page("imap", "Mail", {
     own: OWN,
+    open: [OFFER],
     view: ({ mcp, status, tools }: Page) => accounts(mcp, status, tools),
 });
 

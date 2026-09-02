@@ -12,6 +12,7 @@
 mod common;
 
 use mcp::json;
+use mcp::testing::Conn;
 
 use common::{daemon, tool_names};
 
@@ -45,7 +46,7 @@ fn the_admin_door_sets_up_the_browser_and_reaches_no_page() {
 
     assert_eq!(
         tool_names(&mut admin),
-        ["sign_in", "set_browser", "offer_acting", "stop_browser"]
+        ["sign_in", "set_browser", "offer_tools", "stop_browser"]
     );
 }
 
@@ -69,11 +70,12 @@ fn neither_door_can_call_the_other_ones_tools() {
     );
 }
 
-/// Switching the acting tools off takes them off the page door entirely, and an agent there is left
-/// with a browser it can read and cannot touch.
+/// Hiding the acting tools takes them off the page door entirely, and an agent there is left with a
+/// browser it can read and cannot touch.
 ///
-/// Off, not merely refused: a tool an agent can see is a tool it will try, and the refusal would come
-/// back as a failure it might work around. A tool that is not on the door is not in its list at all.
+/// Hidden, not merely refused: a tool an agent can see is a tool it will try, and the refusal would
+/// come back as a failure it might work around. A tool that is not on the door is not in its list at
+/// all.
 #[test]
 fn the_acting_tools_can_be_taken_off_the_page_door_and_put_back() {
     let daemon = daemon();
@@ -87,7 +89,10 @@ fn the_acting_tools_can_be_taken_off_the_page_door_and_put_back() {
     let all = tool_names(&mut page).len();
     assert!(all > 6, "the page door starts with everything: {all}");
 
-    admin.text("offer_acting", json!({ "acting": false }));
+    admin.text(
+        "offer_tools",
+        json!({ "acting": "hidden", "scripting": "hidden" }),
+    );
     let reading = tool_names(&mut page);
     assert_eq!(
         reading,
@@ -110,7 +115,15 @@ fn the_acting_tools_can_be_taken_off_the_page_door_and_put_back() {
         "a tool that is not offered is not there at all"
     );
 
-    admin.text("offer_acting", json!({ "acting": true }));
+    // A value that is not a position changes nothing, and the answer names the field.
+    let refused = admin.text("offer_tools", json!({ "acting": "maybe" }));
+    assert!(refused.contains("acting"), "{refused}");
+    assert_eq!(tool_names(&mut page), reading);
+
+    admin.text(
+        "offer_tools",
+        json!({ "acting": "soft", "scripting": "enforced" }),
+    );
     assert_eq!(tool_names(&mut page).len(), all);
 }
 
@@ -124,7 +137,8 @@ fn the_status_card_answers_without_starting_a_browser() {
 
     let status = admin.resource(mcp::STATUS);
     assert_eq!(status["running"], false, "{status}");
-    assert_eq!(status["acting"], true, "{status}");
+    assert_eq!(status["acting"], "soft", "{status}");
+    assert_eq!(status["scripting"], "enforced", "{status}");
     assert_eq!(status["width"], 1280, "{status}");
 }
 
@@ -178,29 +192,43 @@ fn every_acting_tool_carries_the_consent_rule_and_no_read_does() {
     }
 }
 
-/// `evaluate` runs whatever it is given as the signed-in person, so the client is told to put every
-/// call to them. `Tool::confirming` is the half a client enforces, where the description is the half a
-/// model reads.
+/// `evaluate` runs whatever it is given as the signed-in person, so a fresh daemon tells the client to
+/// put every call to them. A click is marked in its description and not here, because a browser where
+/// every click needs a dialog is a browser nobody drives. The switches on the admin door move both:
+/// `Tool::confirming` is the half a client enforces, where the description is the half a model reads.
 #[test]
-fn running_a_script_is_marked_for_the_client_to_confirm() {
+fn the_consent_switches_put_the_ask_marker_on_and_take_it_off() {
     let daemon = daemon();
     let mut page = daemon.connect();
     page.open();
-
-    let tools = page.list_all("tools/list", "tools");
-    let marked = |name: &str| {
-        tools
+    let mut admin = daemon.door("admin");
+    admin.open();
+    let marked = |conn: &mut Conn, name: &str| {
+        conn.list_all("tools/list", "tools")
             .iter()
             .find(|tool| tool["name"] == name)
             .unwrap_or_else(|| panic!("no tool called {name}"))["_meta"]
             .get("anthropic/requiresUserInteraction")
             .cloned()
     };
-    assert_eq!(marked("evaluate"), Some(json!(true)));
-    // A click is marked in its description and not here, because a browser where every click needs a
-    // dialog is a browser nobody drives. The marker is kept for the one tool that can do anything.
-    assert_eq!(marked("click"), None);
-    assert_eq!(marked("snapshot"), None);
+    assert_eq!(marked(&mut page, "evaluate"), Some(json!(true)));
+    assert_eq!(marked(&mut page, "click"), None);
+    assert_eq!(marked(&mut page, "snapshot"), None);
+
+    admin.text(
+        "offer_tools",
+        json!({ "acting": "enforced", "scripting": "soft" }),
+    );
+    assert_eq!(marked(&mut page, "evaluate"), None);
+    assert_eq!(marked(&mut page, "click"), Some(json!(true)));
+    assert_eq!(marked(&mut page, "snapshot"), None);
+
+    admin.text(
+        "offer_tools",
+        json!({ "acting": "soft", "scripting": "enforced" }),
+    );
+    assert_eq!(marked(&mut page, "evaluate"), Some(json!(true)));
+    assert_eq!(marked(&mut page, "click"), None);
 }
 
 /// Each door tells a connecting model what that door is for, and the page door says the thing that
@@ -218,7 +246,7 @@ fn each_door_says_what_it_is_for_when_a_client_connects() {
     assert!(on_page.contains("signed in as the person"), "{on_page}");
 
     let on_admin = admin.instructions().expect("the admin door instructs");
-    assert!(on_admin.contains("offer_acting"), "{on_admin}");
+    assert!(on_admin.contains("offer_tools"), "{on_admin}");
     assert!(
         !on_admin.contains("Call `snapshot` first"),
         "the admin door must not send a client to a tool it does not have: {on_admin}"

@@ -16,7 +16,7 @@ use mcp::{Ctx, Msg};
 use net::Stamp;
 use net::tz;
 
-use crate::config;
+use crate::offered;
 
 /// The clock, in the words the tools use, so a range like "tomorrow" needs no guess.
 fn clock() -> String {
@@ -40,7 +40,7 @@ fn in_calendar(ctx: &Ctx) -> String {
 /// call something it cannot see.
 pub fn agenda(ctx: &Ctx) -> Result<Vec<Msg>, String> {
     let range = ctx.opt_str("range").unwrap_or("today");
-    let (tasks_step, tasks_line) = if config::tasks_offered() {
+    let (tasks_step, tasks_line) = if offered::offered().tasks {
         (
             "3. Call `list_todos` and take the ones due inside that window.\n",
             " Put anything due that has no time of day at the end, marked as due rather than \

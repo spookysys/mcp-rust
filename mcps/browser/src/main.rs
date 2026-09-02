@@ -8,7 +8,7 @@
 //!
 //! Two doors. The bare `mcp-browser.sock` serves the page: reading it, and, unless a person has
 //! switched that off, acting on it. `mcp-browser-admin.sock` serves the browser itself: which build,
-//! which profile, whether it shows a window, and whether the acting tools are offered at all.
+//! which profile, whether it shows a window, and which of the acting tools are offered, and how.
 //!
 //! ```text
 //! agent  --> mcpcat browser   --> mcp-browser.sock       --> the page
@@ -25,6 +25,7 @@ mod act;
 mod cdp;
 mod chrome;
 mod config;
+mod offered;
 mod sha1;
 mod snapshot;
 mod tools;
@@ -54,6 +55,20 @@ macro_rules! ask_first {
              a yes to the next."
         )
     };
+}
+
+/// One switch of `offer_tools`: a position, with the person-facing name of each beside its value.
+fn switch_arg(order: u32, description: &str) -> Value {
+    json!({
+        "type": "string",
+        "description": description,
+        "order": order,
+        "oneOf": [
+            { "const": "hidden", "title": "Disabled" },
+            { "const": "soft", "title": "Enabled, soft consent" },
+            { "const": "enforced", "title": "Enabled, enforced consent" },
+        ],
+    })
 }
 
 /// The `ref` argument every tool that acts on one element takes.
@@ -185,7 +200,7 @@ const READS: &[Tool] = &[
 ///
 /// It grants an agent nothing. Every other tool here does something to a page; this one closes the
 /// browser the agent was driving and gives the profile to a person. The only thing it can do is hand
-/// control over, which is why it is safe on a door where `offer_acting` has taken everything else
+/// control over, which is why it is safe on a door where `offer_tools` has taken everything else
 /// away: a read-only agent meets a login wall exactly as often.
 const SIGN_IN: Tool = Tool::new(
     "sign_in",
@@ -461,24 +476,33 @@ const ACTS: &[Tool] = &[
         },
         tools::evaluate,
     )
-    .confirming()
     .titled("Run a script in the page")
     .doing(Hints::WRITES.networked()),
 ];
 
-/// What the page door serves right now.
+/// What the page door serves right now: the reads, `sign_in`, and the acting tools minus the ones a
+/// switch hid, with the consent marker on the ones whose switch says `enforced`.
 ///
-/// Asked for on each request, so the admin switch takes effect at once. Nothing here announces the
-/// change: the lib asks this again after every tool call and tells this door's clients when the answer
-/// moves.
+/// Asked for on each request, so a switch takes effect at once. Nothing here announces the change:
+/// the lib asks this again after every tool call and tells this door's clients when the answer moves.
 fn page_tools() -> Vec<Tool> {
+    let offered = offered::offered();
     let mut tools = READS.to_vec();
-    // Always offered, even with the acting tools switched off: a door that can only read still meets
-    // sites that will not show a page to somebody who is not signed in.
+    // Always offered, even with the acting tools hidden: a door that can only read still meets sites
+    // that will not show a page to somebody who is not signed in.
     tools.push(SIGN_IN);
-    if config::acting() {
-        tools.extend_from_slice(ACTS);
-    }
+    tools.extend(ACTS.iter().filter_map(|tool| {
+        let switch = match tool.name {
+            "evaluate" => offered.scripting,
+            _ => offered.acting,
+        };
+        if switch == offered::Switch::Hidden {
+            return None;
+        }
+        let mut tool = tool.clone();
+        tool.confirm = switch == offered::Switch::Enforced;
+        Some(tool)
+    }));
     tools
 }
 
@@ -503,24 +527,33 @@ const ADMIN_TOOLS: &[Tool] = &[
     .titled("Set the browser")
     .doing(Hints::WRITES),
     Tool::new(
-        "offer_acting",
-        "Offer the tools that act on a page, or stop offering them. Switched off, the eleven tools \
-         that click, type, and run scripts leave the page door entirely, and an agent connecting \
-         there can read pages and nothing else. Nothing about the browser changes, and switching it \
-         back brings them back.",
+        "offer_tools",
+        "Which of the tools that act on a page an agent gets. `acting` covers the tools that open a \
+         page, click, type, press keys, answer dialogs, and manage tabs. `scripting` covers \
+         `evaluate`. Each takes one of three values.\n\n\
+         `hidden` hides the tools. An agent does not see them, and a call to one fails.\n\n\
+         `soft` is soft consent. The agent gets the tools, and each tool's own description tells it \
+         to show the person what it will do and to wait for a yes. Agents usually obey that. \
+         Nothing makes them.\n\n\
+         `enforced` is enforced consent. The agent gets the tools, and each one is marked so that \
+         the client must put every call to the person, whatever the agent decides. Claude Code \
+         obeys the mark today; other clients ignore it.\n\n\
+         This tool changes only the values you give it. The tools that only read, and `sign_in`, \
+         are always offered. Nothing about the browser changes.",
         || {
             json!({
                 "type": "object",
                 "properties": {
-                    "acting": { "type": "boolean", "description": "true offers them, false takes them off the page door. The status card reports the current state under the same name." },
+                    "acting": switch_arg(1, "The tools that open a page, click, type, press keys, answer dialogs, and manage tabs. This browser is signed in as you, so a click here can send, buy, or delete as you."),
+                    "scripting": switch_arg(2, "`evaluate`, which runs a script in the page as you. It can read anything the page can read and do anything a click could do."),
                 },
-                "required": ["acting"],
             })
         },
-        tools::offer_acting,
+        tools::offer_tools,
     )
-    .titled("Offer the acting tools")
-    .doing(Hints::WRITES),
+    .titled("Active consent")
+    .doing(Hints::WRITES)
+    .grouped("Active consent"),
     Tool::new(
         "stop_browser",
         "Close the browser. Whatever is typed into a page is lost, and the profile keeps the logins, \
@@ -547,7 +580,7 @@ const DOORS: &[Door] = &[
              with their cookies and their sessions, so anything you do here is done as them and can \
              reach other people: ask before each action, and ask again before anything that sends, \
              buys, posts, or deletes. If the tools that click and type are not in your list, the \
-             person has switched them off on the Browser page in Cockpit, and this door reads only. \
+             person has hidden them on the Browser page in Cockpit, and this door reads only. \
              If a site will not let you in at all, `sign_in` hands the browser to the person so they \
              can sign in by hand, and you carry on afterwards on the session they made.",
         ),
@@ -555,9 +588,10 @@ const DOORS: &[Door] = &[
         .described("browser MCP - the admin door, where a person sets up the browser")
         .instructing(
             "The browser this daemon runs: which build, which profile, and whether it shows a \
-             window. `offer_acting` decides whether the page door offers the tools that click and \
-             type at all, which is how a person gives an agent a browser it can read and not touch. \
-             Nothing here opens a page.",
+             window. `offer_tools` decides which of the tools that click, type, and run scripts the \
+             page door offers, and whether the client must put each call to the person, which is \
+             how a person gives an agent a browser it can read and not touch. Nothing here opens a \
+             page.",
         ),
 ];
 
@@ -574,7 +608,14 @@ impl Mcp for Browser {
     /// Settings only, and never a command to Chrome. A page reads this on every load and subscribes
     /// to it, so a browser that was slow to answer would make the page hang.
     fn status() -> Value {
-        config::status()
+        let mut out = config::status();
+        // Under the names `offer_tools` takes, so the Cockpit form's switches start at the truth.
+        if let Some(switches) = offered::describe(offered::offered()).as_object() {
+            for (key, value) in switches {
+                out[key] = value.clone();
+            }
+        }
+        out
     }
 }
 

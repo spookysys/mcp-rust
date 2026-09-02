@@ -622,23 +622,12 @@ pub fn set_browser(ctx: &Ctx) -> Result<Out, String> {
     .into())
 }
 
-/// Offer the tools that change a page, or stop offering them.
-pub fn offer_acting(ctx: &Ctx) -> Result<Out, String> {
-    let acting = ctx
-        .args
-        .get("acting")
-        .and_then(Value::as_bool)
-        .ok_or("`acting` is required and must be true or false")?;
-    config::save(|settings| settings.acting = acting)?;
+/// Change the switches for the tools that act on a page. The lib announces the changed tool list to
+/// the page door's connections on its own.
+pub fn offer_tools(ctx: &Ctx) -> Result<Out, String> {
+    let now = crate::offered::set(ctx.args)?;
     mcp::changed(mcp::STATUS);
-    mcp::relist();
-    Ok(if acting {
-        "The page door now offers the tools that click, type, and run scripts.".into()
-    } else {
-        "The page door now offers only the tools that read. An agent there can look at pages and \
-         cannot act on them."
-            .into()
-    })
+    Ok(crate::offered::describe(now).into())
 }
 
 /// Open a plain browser so a person can sign in by hand.

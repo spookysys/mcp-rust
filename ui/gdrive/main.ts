@@ -94,7 +94,8 @@ function consent(mcp: Mcp, status: Record<string, unknown>, tools: Tool[]): HTML
                 "ask you first. Reading is always offered; moving, renaming and binning start " +
                 "switched off entirely.",
         ),
-        form ? toolForm(mcp, form, status) : el("p", { class: "muted" }, "The tool is not offered."),
+        // Open, not folded: which tools an agent gets is a decision a person should see at once.
+        form ? toolForm(mcp, form, status, "open") : el("p", { class: "muted" }, "The tool is not offered."),
     );
 }
 

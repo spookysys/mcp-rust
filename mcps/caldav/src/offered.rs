@@ -1,0 +1,148 @@
+//! What the calendar door offers: the switches for the tools that change something, and whether the
+//! task tools are there at all.
+//!
+//! A consent switch has three positions. `hidden` removes its tools from the calendar door: a call
+//! then answers `no such tool`, the same as for a tool that never existed. `enforced` offers the tools
+//! and marks each one `anthropic/requiresUserInteraction`, so the client must put every call to the
+//! person; Claude Code enforces that, and other clients ignore it today. `soft` offers the tools and
+//! leaves the asking to each tool's own description. One value per action, so there is no impossible
+//! combination to guard against.
+//!
+//! The switches are settings, so they live in the config directory through [`mcp::store`]. The admin
+//! door's `offer_tools` changes them, and the status card reports them under the same names, so the
+//! Cockpit page shows a dropdown each with no page code. `mcps/imap` does the same, and the two are
+//! deliberately alike: a person who has learned one has learned the other.
+//!
+//! `writing` starts at `soft`, because an entry in the person's own calendar reaches nobody and can be
+//! changed back, and each tool's own description already asks for a yes. `deleting` starts at
+//! `enforced`, because a removed entry is gone from the server.
+//!
+//! `tasks` is a different kind of choice: whether this daemon serves tasks at all, for somebody who
+//! keeps a calendar here and their tasks elsewhere. It lives in the same file because forgetting the
+//! account must not reset it, and one module owns the file so two writers cannot clobber each other.
+
+use std::sync::Mutex;
+
+use mcp::{Value, json, store, xdg};
+
+/// Kept apart from the account on purpose: what the door offers is a preference about this daemon,
+/// not about the server, so forgetting the server must not reset it.
+const FILE: &str = "tools.json";
+
+/// One switch's position.
+///
+/// The names say which is stricter: `soft` still expects the agent to ask, and `enforced` makes the
+/// client ask for it.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Switch {
+    /// The tools are not offered.
+    Hidden,
+    /// The tools are offered, and the client must put every call to the person.
+    Enforced,
+    /// The tools are offered, and the asking is left to each tool's own description.
+    Soft,
+}
+
+impl Switch {
+    fn parse(text: &str) -> Result<Switch, String> {
+        match text {
+            "hidden" => Ok(Switch::Hidden),
+            "enforced" => Ok(Switch::Enforced),
+            "soft" => Ok(Switch::Soft),
+            other => Err(format!(
+                "`{other}` is not a switch position; use hidden, soft, or enforced"
+            )),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Switch::Hidden => "hidden",
+            Switch::Enforced => "enforced",
+            Switch::Soft => "soft",
+        }
+    }
+}
+
+/// What the door offers, as it stands. A field's name here is the name the admin tools take and the
+/// status reports, which is what lets the Cockpit form start at the truth.
+#[derive(Clone, Copy)]
+pub struct Offered {
+    /// Whether the five task tools are on the door at all.
+    pub tasks: bool,
+    /// `create_event`, `update_event`, `create_todo`, `update_todo`, and `complete_todo`.
+    pub writing: Switch,
+    /// `delete_event` and `delete_todo`.
+    pub deleting: Switch,
+}
+
+/// The settings, once read. `None` means the file has not been read yet.
+static CACHE: Mutex<Option<Offered>> = Mutex::new(None);
+
+/// What the door offers right now. The lib asks on every `tools/list` and `tools/call`, so this
+/// answers from memory after the first read. A file that will not parse answers with the defaults,
+/// because losing tools over a broken file would be a worse failure than offering them.
+pub fn offered() -> Offered {
+    let mut cached = mcp::lock(&CACHE, "the tool switches");
+    if let Some(known) = *cached {
+        return known;
+    }
+    let saved = xdg::config("caldav")
+        .and_then(|dir| store::load(&dir, FILE))
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| json!({}));
+    let position = |key: &str, fallback: Switch| {
+        saved
+            .get(key)
+            .and_then(Value::as_str)
+            .and_then(|text| Switch::parse(text).ok())
+            .unwrap_or(fallback)
+    };
+    let read = Offered {
+        tasks: saved.get("tasks").and_then(Value::as_bool).unwrap_or(true),
+        writing: position("writing", Switch::Soft),
+        deleting: position("deleting", Switch::Enforced),
+    };
+    *cached = Some(read);
+    read
+}
+
+/// Change the consent switches named in `wanted` and keep the rest. A value that is not a position is
+/// an error naming the field, and nothing changes. Answers the new state.
+pub fn set(wanted: &Value) -> Result<Offered, String> {
+    let was = offered();
+    let pick = |key: &str, keep: Switch| match wanted.get(key).and_then(Value::as_str) {
+        None => Ok(keep),
+        Some(text) => Switch::parse(text).map_err(|e| format!("`{key}`: {e}")),
+    };
+    let now = Offered {
+        writing: pick("writing", was.writing)?,
+        deleting: pick("deleting", was.deleting)?,
+        ..was
+    };
+    save(now)?;
+    Ok(now)
+}
+
+/// Offer the task tools, or stop offering them.
+pub fn set_tasks(tasks: bool) -> Result<(), String> {
+    let now = Offered { tasks, ..offered() };
+    save(now)
+}
+
+fn save(now: Offered) -> Result<(), String> {
+    store::save(&xdg::config("caldav")?, FILE, &describe(now))?;
+    *mcp::lock(&CACHE, "the tool switches") = Some(now);
+    Ok(())
+}
+
+/// The settings as JSON, under the names the admin tools take: the settings file, the tools' answers,
+/// and the status card's fields are the same shape on purpose.
+pub fn describe(offered: Offered) -> Value {
+    json!({
+        "tasks": offered.tasks,
+        "writing": offered.writing.name(),
+        "deleting": offered.deleting.name(),
+    })
+}

@@ -365,7 +365,7 @@ const ADMIN_TOOLS: &[Tool] = &[
     )
     .titled("Active consent")
     .doing(Hints::WRITES)
-    .grouped("Safety"),
+    .grouped("Active consent"),
     Tool::new(
         "authorise",
         "Start authorising this daemon with Google. It answers with an address to open; go there, \

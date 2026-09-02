@@ -33,8 +33,6 @@ pub struct Settings {
     pub headless: bool,
     pub width: u32,
     pub height: u32,
-    /// Whether the tools that change a page are on the page door at all.
-    pub acting: bool,
 }
 
 impl Settings {
@@ -51,7 +49,6 @@ impl Settings {
                 && std::env::var_os("DISPLAY").is_none(),
             width: 1280,
             height: 800,
-            acting: true,
         })
     }
 }
@@ -96,9 +93,6 @@ pub fn settings() -> Result<Settings, String> {
         if let Some(headless) = flag("headless") {
             settings.headless = headless;
         }
-        if let Some(acting) = flag("acting") {
-            settings.acting = acting;
-        }
         if let Some(width) = size("width") {
             settings.width = width;
         }
@@ -124,14 +118,11 @@ pub fn save(changed: impl FnOnce(&mut Settings)) -> Result<Settings, String> {
             "headless": settings.headless,
             "width": settings.width,
             "height": settings.height,
-            "acting": settings.acting,
         }),
     )?;
     *mcp::lock(&SETTINGS, "the browser settings") = Some(settings.clone());
 
-    // Only a change the running browser cannot follow costs it its life. Offering or hiding the
-    // acting tools is about this daemon, not about Chrome, so it never closes a window somebody was
-    // looking at.
+    // Only a change the running browser cannot follow costs it its life.
     let same_browser = (&before.binary, &before.profile, before.headless)
         == (&settings.binary, &settings.profile, settings.headless);
     if !same_browser {
@@ -140,15 +131,6 @@ pub fn save(changed: impl FnOnce(&mut Settings)) -> Result<Settings, String> {
         let _ = with_browser(|session| resize(&session.cdp, settings.width, settings.height));
     }
     Ok(settings)
-}
-
-/// Whether the tools that change a page are on the page door.
-///
-/// The lib asks this on every `tools/list` and every `tools/call`, so it must be cheap and must never
-/// fail. Settings that will not parse answer `true`, because hiding tools over a broken file would be
-/// a stranger failure than showing them.
-pub fn acting() -> bool {
-    settings().map(|settings| settings.acting).unwrap_or(true)
 }
 
 /// Close whichever browser is open. The next page tool starts a new automated one.
@@ -283,7 +265,6 @@ pub fn status() -> Value {
             "headless": settings.headless,
             "width": settings.width,
             "height": settings.height,
-            "acting": settings.acting,
             // Whether a window is up right now. This is the only field that is about the moment
             // rather than the settings, and it is read from the slot without touching Chrome.
             "running": mcp::lock(&SESSION, "the browser session")

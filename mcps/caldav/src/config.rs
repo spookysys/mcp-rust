@@ -26,9 +26,6 @@ use crate::dav::Dav;
 pub const SERVICE: &str = "mcp-caldav";
 /// The settings file, under `$XDG_CONFIG_HOME/mcp-caldav/`.
 const FILE: &str = "account.json";
-/// Which groups of tools this backend offers. Kept apart from the account on purpose: it is a
-/// preference about this daemon, not about the server, so forgetting the server must not reset it.
-const TOOLS_FILE: &str = "tools.json";
 
 /// Which server, and who we are on it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,8 +39,6 @@ static ACCOUNT: Mutex<Option<Option<Account>>> = Mutex::new(None);
 /// The open connection, kept between calls, and a count of how often the settings it was built from
 /// have changed. A connection that was out on a call when the count moved is not put back.
 static SESSION: Mutex<(u64, Option<Dav>)> = Mutex::new((0, None));
-/// Whether the task tools are offered, once read.
-static TASKS: Mutex<Option<bool>> = Mutex::new(None);
 
 /// The configured account, or `None` when the admin page has not set one up yet.
 ///
@@ -178,46 +173,14 @@ pub fn with_server<T>(work: impl FnOnce(&mut Dav) -> Result<T, String>) -> Resul
     result
 }
 
-/// Whether the five task tools are on the calendar door.
-///
-/// The lib asks this on every `tools/list` and every `tools/call`, so it answers from memory after the
-/// first read. A settings file that will not parse answers `true`, because hiding tools over a broken
-/// file would be a worse failure than showing them. Nothing reports the broken file; the next
-/// `offer_tasks` writes a whole one.
-pub fn tasks_offered() -> bool {
-    let mut cached = mcp::lock(&TASKS, "the tool settings");
-    if let Some(known) = *cached {
-        return known;
-    }
-    let offered = xdg::config("caldav")
-        .and_then(|dir| store::load(&dir, TOOLS_FILE))
-        .ok()
-        .flatten()
-        .and_then(|saved| saved.get("tasks").and_then(Value::as_bool))
-        .unwrap_or(true);
-    *cached = Some(offered);
-    offered
-}
-
-/// Offer the task tools, or stop offering them.
-pub fn set_tasks(offered: bool) -> Result<(), String> {
-    store::save(
-        &xdg::config("caldav")?,
-        TOOLS_FILE,
-        &json!({ "tasks": offered }),
-    )?;
-    *mcp::lock(&TASKS, "the tool settings") = Some(offered);
-    Ok(())
-}
-
 /// What the status card shows. Local facts only: reading it must never wait on the network, because a
-/// page refreshes it on every load and subscribes to it.
+/// page refreshes it on every load and subscribes to it. What the door offers is added by the caller,
+/// under the names the admin tools take.
 pub fn status() -> Value {
     match account() {
         Ok(Some(account)) => {
             let mut out = json!({
                 "configured": true,
-                "tasks": tasks_offered(),
                 "server": account.url.text(),
                 "user": account.user,
             });
@@ -232,11 +195,11 @@ pub fn status() -> Value {
         }
         // No server and no user, rather than two nulls: a field with no value is left out everywhere
         // on this wire, and `configured` is the one field a page has to read either way.
-        Ok(None) => json!({ "configured": false, "password": false, "tasks": tasks_offered() }),
+        Ok(None) => json!({ "configured": false, "password": false }),
         // A settings file that will not parse is worth saying on the card, because the tools will all
         // fail with the same message and this is where somebody looks first. Nothing is said about
         // the password: without the account id the keyring cannot be asked, and `false` would tell a
         // person to set one they may already have.
-        Err(e) => json!({ "configured": false, "tasks": tasks_offered(), "problem": e }),
+        Err(e) => json!({ "configured": false, "problem": e }),
     }
 }
