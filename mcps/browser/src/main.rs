@@ -436,8 +436,8 @@ const ACTS: &[Tool] = &[
     Tool::new(
         "resize",
         ask_first!(
-            "Change the size of the page, to see how a site lays out at that width. The size is \
-             remembered for the next browser too."
+            "Change the size of the browser window, so the page lays out at that width. The size \
+             is remembered for the next browser too."
         ),
         || {
             json!({

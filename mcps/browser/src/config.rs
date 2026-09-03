@@ -242,17 +242,44 @@ fn start() -> Result<Session, String> {
     })
 }
 
-/// Set the size of the page inside the window.
+/// Size the window so that the page inside it measures `width` by `height`.
 ///
-/// Chrome's `--window-size` sizes the window with its chrome on; a page that lays out at 1280 wants
-/// 1280 of page. Overriding the metrics is what gives it exactly that, and it is also the only way to
-/// change the size without restarting.
+/// Chrome's `--window-size` sizes the window with its frame on; a page that lays out at 1280 wants
+/// 1280 of page. The frame's share is not known in advance, so the window is set once, the page is
+/// asked what it got, and the difference is added. Two commands instead of one, and the person's
+/// window stays a real window: no device emulation, so a window they drag or maximize afterwards is
+/// laid out at the size they gave it, in every tab.
 pub fn resize(cdp: &Cdp, width: u32, height: u32) -> Result<(), String> {
-    cdp.page(
-        "Emulation.setDeviceMetricsOverride",
-        json!({ "width": width, "height": height, "deviceScaleFactor": 0, "mobile": false }),
-    )
-    .map(|_| ())
+    let window = cdp.browser(
+        "Browser.getWindowForTarget",
+        json!({ "targetId": cdp.driving() }),
+    )?;
+    let id = window["windowId"]
+        .as_u64()
+        .ok_or("Chrome named no window for the tab")?;
+    let bounds = |w: u32, h: u32| {
+        cdp.browser(
+            "Browser.setWindowBounds",
+            json!({ "windowId": id, "bounds": { "width": w, "height": h, "windowState": "normal" } }),
+        )
+    };
+    bounds(width, height)?;
+    let measured = cdp.page(
+        "Runtime.evaluate",
+        json!({ "expression": "[innerWidth, innerHeight]", "returnByValue": true }),
+    )?;
+    let got = |i: usize| {
+        measured
+            .pointer(&format!("/result/value/{i}"))
+            .and_then(Value::as_u64)
+            .map(|n| n as u32)
+    };
+    if let (Some(w), Some(h)) = (got(0), got(1))
+        && (w, h) != (width, height)
+    {
+        bounds(width + width.saturating_sub(w), height + height.saturating_sub(h))?;
+    }
+    Ok(())
 }
 
 /// What the status card shows. Settings only, and never a command to Chrome: a page reads this on
