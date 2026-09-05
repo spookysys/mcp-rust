@@ -22,7 +22,9 @@ const PAGE: &str = "data:text/html,<title>Roof</title><h1>Roof plan</h1>\
 <form><label>Email <input name=email></label>\
 <label>Country <select><option>NO</option><option>DE</option></select></label>\
 <button onclick='document.querySelector(\"h1\").textContent=\"Sent to \"+\
-document.querySelector(\"input\").value;return false'>Send</button></form>\
+document.querySelector(\"input\").value;return false'>Send</button>\
+<label>Photo <input type=file name=photo onchange='document.querySelector(\"h1\").textContent=\
+\"Got \"+this.files[0].name'></label></form>\
 <script>console.warn('careful')</script>";
 
 /// A profile directory this test alone uses.
@@ -126,6 +128,33 @@ fn a_page_can_be_read_filled_in_and_clicked() {
     assert!(
         written.contains(r#"- heading "Sent to ada@example.org""#),
         "the click never reached the page:\n{written}"
+    );
+
+    // A file reaches the page through the chooser its file input opens, with the window of the
+    // operating system never shown. The page's `change` handler runs, as it would for a person.
+    let photo = std::env::temp_dir().join(format!("mcp-browser-live-{}.txt", std::process::id()));
+    std::fs::write(&photo, "not a photo").expect("a file to upload");
+    let chooser = written
+        .lines()
+        .find(|line| line.contains("Photo"))
+        .and_then(|line| line.split("[ref=").nth(1))
+        .and_then(|rest| rest.split(']').next())
+        .unwrap_or_else(|| panic!("no file input in:\n{written}"))
+        .to_owned();
+    let uploaded = answer(
+        &mut page,
+        "upload",
+        json!({ "ref": chooser, "paths": [photo.display().to_string()] }),
+    );
+    let _ = std::fs::remove_file(&photo);
+    let written = uploaded["page"].as_str().expect("the page").to_owned();
+    assert!(
+        written.contains(&format!(
+            r#"- heading "Got mcp-browser-live-{}.txt""#,
+            std::process::id()
+        )),
+        "the file never reached the page: {}\n{written}",
+        uploaded["did"]
     );
 
     // What the page printed is kept, and asking for problems gives the warning without the noise.

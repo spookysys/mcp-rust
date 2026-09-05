@@ -344,6 +344,32 @@ const ACTS: &[Tool] = &[
     .titled("Fill in a form")
     .doing(Hints::WRITES),
     Tool::new(
+        "upload",
+        ask_first!(
+            "Give files to a file chooser. Name the thing whose click opens the chooser, such as an \
+             \"Attach\" button or the \"Photo\" entry in the menu it opens, and the files by their \
+             paths on this machine. The chooser window never opens: the page gets the files as if \
+             the person had picked them."
+        ),
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "ref": ref_arg(),
+                    "paths": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "The files, by their paths on this machine.",
+                    },
+                },
+                "required": ["ref", "paths"],
+            })
+        },
+        tools::upload,
+    )
+    .titled("Give files to a file chooser")
+    .doing(Hints::WRITES),
+    Tool::new(
         "select_option",
         ask_first!(
             "Choose in a dropdown, by the option's text or its value. Give more than one only for a \

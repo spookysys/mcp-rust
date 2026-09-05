@@ -344,6 +344,49 @@ pub fn fill_form(ctx: &Ctx) -> Result<Out, String> {
     })
 }
 
+/// Give files to the chooser that a click opens.
+pub fn upload(ctx: &Ctx) -> Result<Out, String> {
+    let handle = ctx.str("ref")?.to_owned();
+    let named: Vec<String> = ctx
+        .args
+        .get("paths")
+        .and_then(Value::as_array)
+        .map(|paths| {
+            paths
+                .iter()
+                .filter_map(|path| path.as_str().map(str::to_owned))
+                .collect()
+        })
+        .filter(|paths: &Vec<String>| !paths.is_empty())
+        .ok_or("`paths` is required and must be a list of files on this machine")?;
+    // Chrome takes any string and says nothing about a file that is not there, so the page would get
+    // an empty file with a name. Checked here, where a missing file can be named.
+    let mut paths = Vec::new();
+    for name in &named {
+        let path = std::fs::canonicalize(name).map_err(|e| format!("{name}: {e}"))?;
+        if !path.is_file() {
+            return Err(format!("{name} is not a file"));
+        }
+        paths.push(path.display().to_string());
+    }
+
+    config::with_browser(|session| {
+        let target = act::resolve(&session.refs, &handle)?;
+        act::upload(&session.cdp, &target, &paths)?;
+        let names: Vec<&str> = named
+            .iter()
+            .map(|name| name.rsplit('/').next().unwrap_or(name))
+            .collect();
+        let what = format!(
+            "Gave {} to the file chooser that {} \"{}\" opened.",
+            names.join(", "),
+            target.role,
+            target.name
+        );
+        described(session, None, Some(what))
+    })
+}
+
 /// Choose from a dropdown.
 pub fn select_option(ctx: &Ctx) -> Result<Out, String> {
     let handle = ctx.str("ref")?.to_owned();

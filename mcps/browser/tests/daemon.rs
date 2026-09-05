@@ -171,6 +171,7 @@ fn every_acting_tool_carries_the_consent_rule_and_no_read_does() {
         "hover",
         "type",
         "fill_form",
+        "upload",
         "select_option",
         "press_key",
         "handle_dialog",
