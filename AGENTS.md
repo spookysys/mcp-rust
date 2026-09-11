@@ -575,8 +575,9 @@ a backend makes you decide. `mcps/browser` does not ask: it speaks to Chrome on 
 encoder would be a megabyte for twenty lines.
 
 `mcps/browser` also reaches two programs outside this workspace, and both are worth naming here. It
-runs **Chrome** and speaks its DevTools Protocol, which is the whole point of it; nothing else on this
-machine speaks that protocol, so Firefox and LibreWolf cannot be driven by this backend. And it stops a
+runs **Chrome** and speaks its DevTools Protocol, which is the whole point of it. An Electron app
+speaks it too, so `set_browser` can point the daemon at one and its windows become the tabs; Firefox
+and LibreWolf do not, so this backend cannot drive them. And it stops a
 browser through **`kill`**, because sending a signal to a process group needs `libc` and this workspace
 does not build it. That is the same trade `mcp::secret` makes when it reaches the keyring through
 `secret-tool`.

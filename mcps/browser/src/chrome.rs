@@ -1,5 +1,10 @@
 //! The Chrome this daemon starts and owns.
 //!
+//! Or an Electron app: it is Chromium inside, takes the same two flags, writes the same port file,
+//! and lists each of its windows as a page. `set_browser` with the app's binary is all it takes, and
+//! `config::start` allows for the two ways it differs from Chrome: the first window comes a moment
+//! after the port file, and there is no command to size it.
+//!
 //! One browser per daemon, started on the first tool call and killed when the daemon stops. That
 //! follows from the same rule as everything else here: one daemon per user, so one browser per user.
 //! An agent in one conversation and an agent in another share this window, which is what makes a login

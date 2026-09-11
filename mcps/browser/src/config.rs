@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Child;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use mcp::{Value, json, store, xdg};
 
@@ -23,6 +24,9 @@ use crate::chrome::{self, Chrome};
 
 /// The settings file, under `$XDG_CONFIG_HOME/mcp-browser/`.
 const FILE: &str = "browser.json";
+
+/// How long to wait for a started browser to open its first window.
+const FIRST_WINDOW: Duration = Duration::from_secs(15);
 
 /// How the browser is started.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -384,19 +388,48 @@ fn start() -> Result<Session, String> {
     let chrome = Chrome::launch(&settings)?;
     let cdp = Arc::new(Cdp::connect("127.0.0.1", chrome.port, &chrome.path)?);
 
-    let first = pages(&cdp)?
-        .first()
-        .and_then(|page| page["targetId"].as_str())
-        .ok_or("the browser started with no tab in it")?
-        .to_owned();
+    // Chrome has its first tab up by the time it writes the port file. An Electron app writes the
+    // file first and opens its window a moment later, so the first tab is waited for rather than
+    // demanded.
+    let deadline = std::time::Instant::now() + FIRST_WINDOW;
+    let first = loop {
+        if let Some(id) = pages(&cdp)?
+            .first()
+            .and_then(|page| page["targetId"].as_str())
+        {
+            break id.to_owned();
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("the browser started with no tab in it".to_owned());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
     let mut session = Session {
         _chrome: chrome,
         cdp: cdp.clone(),
         tabs: HashMap::new(),
     };
     let tab = session.keep(cdp.attach(&first)?);
-    resize(&tab, settings.width, settings.height)?;
+    // An Electron app keeps the window size it chose; only a browser takes the one in the settings.
+    if sizable(&tab)? {
+        resize(&tab, settings.width, settings.height)?;
+    }
     Ok(session)
+}
+
+/// Whether the running program lets its window be sized over the protocol.
+///
+/// Chrome does. An Electron app has no `Browser.getWindowForTarget` at all, and JLCONE is the one
+/// that showed it: asking for the window is the one command that a start on it cannot survive.
+fn sizable(tab: &Tab) -> Result<bool, String> {
+    match tab.browser(
+        "Browser.getWindowForTarget",
+        json!({ "targetId": tab.target }),
+    ) {
+        Ok(_) => Ok(true),
+        Err(e) if e.contains("wasn't found") => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Size the window so that the page inside it measures `width` by `height`.

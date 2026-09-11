@@ -542,7 +542,7 @@ const ADMIN_TOOLS: &[Tool] = &[
             json!({
                 "type": "object",
                 "properties": {
-                    "binary": { "type": "string", "description": "The browser to run, such as /usr/bin/google-chrome. It must be Chrome or Chromium: nothing else speaks this protocol." },
+                    "binary": { "type": "string", "description": "The program to run, such as /usr/bin/google-chrome. It must speak the DevTools Protocol: Chrome, Chromium, or an Electron app, whose windows then appear as tabs. Firefox does not." },
                     "profile": { "type": "string", "description": "The profile directory, which is where the logins live. Point it at an existing profile to inherit those sessions." },
                     "headless": { "type": "boolean", "description": "false shows a window, which is how you sign into a site by hand and how you watch what an agent does. Default is a window when there is a display and none when there is not." },
                 },
