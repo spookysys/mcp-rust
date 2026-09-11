@@ -97,6 +97,16 @@ fn strings(ctx: &Ctx, key: &str) -> Vec<String> {
     }
 }
 
+/// Addresses from one argument: a string with commas between them, or an array. The string is split
+/// on the commas outside quotes and angle brackets, so a display name written as
+/// `"Paege, Manuela" <m@example.org>` stays one address.
+fn addresses(ctx: &Ctx, key: &str) -> Vec<String> {
+    match ctx.args.get(key) {
+        Some(Value::String(one)) => mail::addresses(Some(one)),
+        _ => strings(ctx, key),
+    }
+}
+
 /// A date argument. A full timestamp is taken as the day it falls on here, because IMAP SEARCH
 /// compares dates and nothing finer.
 pub fn date(ctx: &Ctx, key: &str) -> Result<Option<Date>, String> {
@@ -672,7 +682,7 @@ pub fn delete(ctx: &Ctx) -> Result<Out, String> {
 
 /// Build the common parts of an outgoing message from the arguments.
 fn draft_from(ctx: &Ctx, account: &Account) -> Draft {
-    let mut bcc = strings(ctx, "bcc");
+    let mut bcc = addresses(ctx, "bcc");
     // The account's own quiet copy list, merged with whatever this call asked for.
     for address in &account.bcc {
         if !bcc.iter().any(|have| have.eq_ignore_ascii_case(address)) {
@@ -685,8 +695,8 @@ fn draft_from(ctx: &Ctx, account: &Account) -> Draft {
         } else {
             format!("{} <{}>", account.name, account.address)
         },
-        to: strings(ctx, "to"),
-        cc: strings(ctx, "cc"),
+        to: addresses(ctx, "to"),
+        cc: addresses(ctx, "cc"),
         bcc,
         subject: ctx.opt_str("subject").unwrap_or_default().to_owned(),
         text: ctx.opt_str("text").map(str::to_owned),
@@ -761,20 +771,28 @@ pub fn send(ctx: &Ctx) -> Result<Out, String> {
     Ok(deliver(&account, &draft)?.into())
 }
 
-/// Reply to a message, keeping the thread together.
-pub fn reply(ctx: &Ctx) -> Result<Out, String> {
+/// The message an argument names, and the account it is in.
+///
+/// The arguments are read before the account is looked up, so a caller that wrote a bad message
+/// number hears about the number and not about the account.
+fn message_named(ctx: &Ctx, key: &str) -> Result<(Account, mime::Message), String> {
+    let uid = ctx.i64(key)? as u32;
     let folder = folder(ctx);
-    let uid = ctx.i64("uid")? as u32;
+    let account = account(ctx)?;
+    let raw = accounts::with_account(&account, |session| mail::raw(session, &folder, uid))?;
+    Ok((account, mime::parse(&raw)))
+}
+
+/// An answer to `original`, shaped as a mail client shapes one: `Re:` in front of the subject, the
+/// threading headers that keep the conversation together, and the sender as the recipient unless
+/// the call names somebody else.
+fn answering(ctx: &Ctx, account: &Account, original: &mime::Message) -> Draft {
+    let headers = &original.headers;
     let to_all = ctx
         .args
         .get("all")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-
-    let account = account(ctx)?;
-    let raw = accounts::with_account(&account, |session| mail::raw(session, &folder, uid))?;
-    let original = mime::parse(&raw);
-    let headers = &original.headers;
 
     let subject = headers.text("subject").unwrap_or_default();
     let subject = if subject.to_ascii_lowercase().starts_with("re:") {
@@ -785,7 +803,7 @@ pub fn reply(ctx: &Ctx) -> Result<Out, String> {
 
     // Reply-To is what the sender asked replies to go to, and it wins over From. A `to` given in
     // the call wins over both: it is the recipient the person approved.
-    let mut to = strings(ctx, "to");
+    let mut to = addresses(ctx, "to");
     if to.is_empty() {
         to.push(
             headers
@@ -822,24 +840,19 @@ pub fn reply(ctx: &Ctx) -> Result<Out, String> {
         references.push(parent.clone());
     }
 
-    let draft = Draft {
+    Draft {
         to,
         subject,
         in_reply_to: parent,
         references,
-        ..draft_from(ctx, &account)
-    };
-    Ok(deliver(&account, &draft)?.into())
+        ..draft_from(ctx, account)
+    }
 }
 
-/// Pass a message on to somebody else.
-pub fn forward(ctx: &Ctx) -> Result<Out, String> {
-    let folder = folder(ctx);
-    let uid = ctx.i64("uid")? as u32;
-
-    let account = account(ctx)?;
-    let raw = accounts::with_account(&account, |session| mail::raw(session, &folder, uid))?;
-    let original = mime::parse(&raw);
+/// `original` passed on: quoted below whatever the call wrote, with `Fwd:` in front of its subject
+/// and its attachments along. A forwarded invoice without its PDF is not the message the person
+/// asked to pass on.
+fn passing_on(ctx: &Ctx, account: &Account, original: &mime::Message) -> Draft {
     let headers = &original.headers;
 
     let subject = headers.text("subject").unwrap_or_default();
@@ -863,8 +876,6 @@ pub fn forward(ctx: &Ctx) -> Result<Out, String> {
 
     let mut draft = Draft {
         subject,
-        // What was attached to the original goes along. A forwarded invoice without its PDF is not the
-        // message the person asked to pass on.
         attachments: original
             .attachments()
             .into_iter()
@@ -877,27 +888,65 @@ pub fn forward(ctx: &Ctx) -> Result<Out, String> {
                 bytes: part.body.clone(),
             })
             .collect(),
-        ..draft_from(ctx, &account)
+        ..draft_from(ctx, account)
     };
     draft.text = Some(format!("{}{quoted}", draft.text.unwrap_or_default()));
     // The forwarded message is quoted as text, so an HTML body from the arguments would show the note
     // and lose the quote.
     draft.html = None;
+    draft
+}
+
+/// Reply to a message, keeping the thread together.
+pub fn reply(ctx: &Ctx) -> Result<Out, String> {
+    let (account, original) = message_named(ctx, "uid")?;
+    let draft = answering(ctx, &account, &original);
+    Ok(deliver(&account, &draft)?.into())
+}
+
+/// Pass a message on to somebody else.
+pub fn forward(ctx: &Ctx) -> Result<Out, String> {
+    let (account, original) = message_named(ctx, "uid")?;
+    let draft = passing_on(ctx, &account, &original);
     if draft.to.is_empty() {
         return Err("the message names nobody to forward it to".to_owned());
     }
-    let attached = draft.attachments.len();
     let mut out = deliver(&account, &draft)?;
-    out["attachments"] = json!(attached);
+    out["attachments"] = json!(draft.attachments.len());
     Ok(out.into())
 }
 
 /// Write a message and keep it, without sending it.
+///
+/// The draft is a fresh message, or an answer to the message `reply_to` names, or a forward of the
+/// one `forward` names. The last two are built by the same code as `reply` and `forward`, so what
+/// is kept is exactly what would have been sent.
 pub fn save_draft(ctx: &Ctx) -> Result<Out, String> {
-    let account = account(ctx)?;
-    let draft = draft_from(ctx, &account);
+    let (account, draft) = match (ctx.args.get("reply_to"), ctx.args.get("forward")) {
+        (Some(_), Some(_)) => {
+            return Err(
+                "a draft answers a message or passes one on, not both: give `reply_to` or `forward`"
+                    .to_owned(),
+            );
+        }
+        (Some(_), None) => {
+            let (account, original) = message_named(ctx, "reply_to")?;
+            let draft = answering(ctx, &account, &original);
+            (account, draft)
+        }
+        (None, Some(_)) => {
+            let (account, original) = message_named(ctx, "forward")?;
+            let draft = passing_on(ctx, &account, &original);
+            (account, draft)
+        }
+        (None, None) => {
+            let account = account(ctx)?;
+            let draft = draft_from(ctx, &account);
+            (account, draft)
+        }
+    };
     let (_, bytes) = smtp::compose(&draft)?;
-    let named = ctx.opt_str("folder").map(str::to_owned);
+    let named = ctx.opt_str("keep_in").map(str::to_owned);
 
     let folder = accounts::with_account(&account, |session| {
         let folder = match &named {
@@ -906,14 +955,18 @@ pub fn save_draft(ctx: &Ctx) -> Result<Out, String> {
                 .map(|folder| folder.name.clone())
                 .ok_or(
                     "this server advertises no Drafts folder and none of the usual names matched. \
-                     Pass `folder` to say where to put it.",
+                     Pass `keep_in` to say where to put it.",
                 )?,
         };
         mail::append(session, &folder, &["\\Draft", "\\Seen"], &bytes)?;
         Ok(folder)
     })?;
 
-    Ok(json!({ "saved": true, "folder": folder }).into())
+    let mut out = json!({ "saved": true, "folder": folder });
+    if !draft.attachments.is_empty() {
+        out["attachments"] = json!(draft.attachments.len());
+    }
+    Ok(out.into())
 }
 
 // ---- threads --------------------------------------------------------------------------------------

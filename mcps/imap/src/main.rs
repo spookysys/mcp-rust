@@ -42,9 +42,9 @@ fn switch_arg(order: u32, description: &str) -> Value {
         "description": description,
         "order": order,
         "oneOf": [
-            { "const": "off", "title": "Disabled" },
-            { "const": "on", "title": "Enabled, soft consent" },
-            { "const": "ask", "title": "Enabled, enforced consent" },
+            { "const": "hidden", "title": "Disabled" },
+            { "const": "soft", "title": "Enabled, soft consent" },
+            { "const": "enforced", "title": "Enabled, enforced consent" },
         ],
     })
 }
@@ -123,7 +123,8 @@ macro_rules! ask_twice {
              word for word, and once to sending it. A request to write a draft, or to change one, is \
              never a yes to send. \"ok\", a thumbs up, or no objection is not a yes. If you are not \
              certain you hold both, ask again. While the wording is still being agreed, use \
-             `save_draft`, which sends nothing."
+             `save_draft`, which sends nothing; with `reply_to` or `forward` it drafts an answer \
+             or a forward."
         )
     };
 }
@@ -433,12 +434,20 @@ const MAIL_TOOLS: &[Tool] = &[
     Tool::new(
         "save_draft",
         "Write a message and keep it in the Drafts folder without sending it. This sends nothing, so \
-         it is how you put a draft in front of a person while the wording is still being agreed.",
+         it is how you put a draft in front of a person while the wording is still being agreed. \
+         With `reply_to` the draft answers that message: the subject, the recipient and the \
+         threading headers come from the original, as in `reply`. With `forward` the draft passes \
+         that message on: it is quoted below your text and its attachments go along, as in \
+         `forward`.",
         || {
             let mut schema = json!({ "type": "object" });
             schema["properties"] = compose_args();
             schema["properties"]["account"] = account_arg();
-            schema["properties"]["folder"] = json!({ "type": "string", "description": "Where to keep it. Defaults to the Drafts folder." });
+            schema["properties"]["reply_to"] = json!({ "type": "integer", "description": "The message to draft an answer to." });
+            schema["properties"]["forward"] = json!({ "type": "integer", "description": "The message to draft a forward of." });
+            schema["properties"]["folder"] = json!({ "type": "string", "description": "The folder that message is in, exactly as `list_folders` gives it. Defaults to INBOX." });
+            schema["properties"]["all"] = json!({ "type": "boolean", "description": "With `reply_to`: answer everybody on the original, not only the sender. Your own address is left out." });
+            schema["properties"]["keep_in"] = json!({ "type": "string", "description": "Where to keep the draft. Defaults to the Drafts folder." });
             schema
         },
         tools::save_draft,
@@ -622,13 +631,13 @@ const ADMIN_TOOLS: &[Tool] = &[
         "offer_tools",
         "Which mail tools an agent gets. `sending` covers the tools that send mail. `filing` covers \
          the tools that delete a message or move it. Each takes one of three values.\n\n\
-         `off` hides the tools. An agent does not see them, and a call to one fails.\n\n\
-         `on` is soft consent. The agent gets the tools, and each tool's own description tells it \
+         `hidden` hides the tools. An agent does not see them, and a call to one fails.\n\n\
+         `soft` is soft consent. The agent gets the tools, and each tool's own description tells it \
          to show the person what it will do and to wait for a yes. Agents usually obey that. \
          Nothing makes them.\n\n\
-         `ask` is enforced consent. The agent gets the tools, and each one is marked so that the \
-         client must put every call to the person, whatever the agent decides. Claude Code obeys \
-         the mark today; other clients ignore it.\n\n\
+         `enforced` is enforced consent. The agent gets the tools, and each one is marked so that \
+         the client must put every call to the person, whatever the agent decides. Claude Code \
+         obeys the mark today; other clients ignore it.\n\n\
          This tool changes only the values you give it.",
         || {
             json!({
@@ -643,7 +652,7 @@ const ADMIN_TOOLS: &[Tool] = &[
     )
     .titled("Active consent")
     .doing(Hints::WRITES)
-    .grouped("Safety"),
+    .grouped("Active consent"),
     Tool::new(
         "spam_lists",
         "The two domain lists: always spam, and never spam. The allow list wins over every other check.",
@@ -777,13 +786,13 @@ fn mail_tools() -> Vec<Tool> {
             let switch = match tool.name {
                 "send" | "reply" | "forward" => offered.sending,
                 "delete" | "move" => offered.filing,
-                _ => offered::Switch::On,
+                _ => offered::Switch::Soft,
             };
-            if switch == offered::Switch::Off {
+            if switch == offered::Switch::Hidden {
                 return None;
             }
             let mut tool = tool.clone();
-            tool.confirm = switch == offered::Switch::Ask;
+            tool.confirm = switch == offered::Switch::Enforced;
             Some(tool)
         })
         .collect()
@@ -867,9 +876,10 @@ const DOORS: &[Door] = &[
              without the person saying so: `send`, `reply` and `forward` need a yes to the exact \
              wording, shown word for word, and a second, separate yes to sending it. Neither yes \
              implies the other, and neither carries over to the next message. `save_draft` sends \
-             nothing, so use it while the wording is still being agreed. A missing send, delete or \
-             move tool means the person has switched it off on the Mail page; ask them, rather than \
-             look for another way.",
+             nothing, so use it while the wording is still being agreed; with `reply_to` or \
+             `forward` it drafts an answer or a forward. A missing send, delete or move tool means \
+             the person has switched it off on the Mail page; ask them, rather than look for \
+             another way.",
         )
         .prompts(PROMPTS),
     Door::new(Some("admin"), ADMIN_TOOLS)

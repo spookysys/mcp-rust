@@ -1,19 +1,21 @@
-//! Enough HTTP/1.1 for the backends here, and no more.
+//! Enough HTTP/1.1 to speak CalDAV and a JSON API, and no more.
 //!
-//! CalDAV is HTTP with four extra methods and an XML body, and a model provider's API is JSON over
-//! POST, so this is a request writer and a response reader over a [`Stream`]. It does what those
-//! requests need: auth (Basic, or a header the caller adds), `Content-Length` and chunked
-//! bodies, and a connection kept open between requests to one host. It does not do cookies, caching,
-//! compression, HTTP/2, or redirects. A redirect comes back as a status and a `Location` header for the
-//! caller to act on, because the one place CalDAV follows one is discovery, and there it must decide.
+//! This is a request writer and a response reader over a [`Stream`]. It does what those two callers
+//! need: one `Authorization` header of whatever kind, `Content-Length` and chunked bodies, and a
+//! connection kept open between requests to one host. It does not do cookies, caching, compression, or
+//! HTTP/2.
 //!
-//! Bodies are text. Every body here is XML, iCalendar, or JSON, all UTF-8, so a body is decoded once here
-//! and every reader above gets a `&str`. A byte that is not valid UTF-8 becomes the replacement
-//! character rather than failing the request, because a mangled description should not lose you the
-//! rest of the calendar.
+//! It does not follow a redirect either. A redirect comes back as a status and a `Location` header, and
+//! the caller decides, because the two callers decide differently: CalDAV discovery has to know which
+//! URL it ended up at, and a file download must drop the account's token before it follows a redirect
+//! to a storage host.
+//!
+//! A body is bytes. Most of them are UTF-8 text - XML, iCalendar, JSON - and [`Response::text`] reads
+//! one back as text, replacing any byte that is not. A download is the case that is not text at all,
+//! and decoding it here would hand the caller a corrupt file.
 
+use std::borrow::Cow;
 use std::io::{BufRead, BufReader, Read, Write};
-
 use std::time::Duration;
 
 use crate::b64;
@@ -123,13 +125,35 @@ impl Url {
     }
 }
 
+/// Percent-encode one value for a query string or a path segment.
+///
+/// Everything outside the unreserved set of RFC 3986 is escaped, `/` and `&` and `=` included, so the
+/// result is safe wherever a single value goes and never ends that value early. A search term and a
+/// spreadsheet range both arrive in a tool argument, and both hold characters that would otherwise be
+/// read as structure.
+pub fn encode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
 /// What the server said.
 #[derive(Debug)]
 pub struct Response {
     pub status: u16,
     /// Header names lowercased, so a lookup never has to guess the server's capitalisation.
     pub headers: Vec<(String, String)>,
-    pub body: String,
+    /// The body as it arrived. Bytes, because a file download is not text: decoding one to a `String`
+    /// would replace every byte that is not UTF-8 and hand back a corrupt file. Call [`Response::text`]
+    /// for the answers that are text, which is all of the XML and JSON ones.
+    pub body: Vec<u8>,
 }
 
 impl Response {
@@ -144,6 +168,11 @@ impl Response {
     /// True for 2xx.
     pub fn ok(&self) -> bool {
         (200..300).contains(&self.status)
+    }
+
+    /// The body read as text, with anything that is not UTF-8 replaced.
+    pub fn text(&self) -> Cow<'_, str> {
+        String::from_utf8_lossy(&self.body)
     }
 }
 
@@ -182,27 +211,40 @@ pub struct Client {
     host: String,
     port: u16,
     tls: bool,
-    /// `Basic <base64>`, built once, or `None` from [`Client::bare`]. Every CalDAV request carries
-    /// it, because those servers answer 401 to an unauthenticated request and a challenge round trip
-    /// per request would double the traffic. A provider API wants a header of its own instead, and
-    /// the caller passes that through `headers`.
-    auth: Option<String>,
+    /// The whole `Authorization` header value, built once and sent on every request, because a server
+    /// that answers 401 to an unauthenticated request would otherwise cost a challenge round trip each
+    /// time. Empty for a host that wants no credentials.
+    auth: String,
     /// The read and write deadline for the sockets this client opens.
     read: Duration,
     open: Option<Stream>,
 }
 
 impl Client {
-    /// A client for the server `url` names, authenticating as `user`.
+    /// A client for the server `url` names, authenticating as `user`. HTTP Basic, which is what CalDAV
+    /// and the mail providers here want.
     pub fn new(url: &Url, user: &str, password: &str) -> Client {
+        Client::with_auth(
+            url,
+            &format!(
+                "Basic {}",
+                b64::encode(format!("{user}:{password}").as_bytes())
+            ),
+        )
+    }
+
+    /// A client that sends `auth` as its whole `Authorization` header, or none when `auth` is empty.
+    ///
+    /// `Bearer <token>` is the OAuth case. The empty case is for a host that must be reached without
+    /// credentials, such as the storage host a download redirects to: that URL carries its own
+    /// permission in the query, and sending the account's token to another host would be handing it to
+    /// whoever the first host named.
+    pub fn with_auth(url: &Url, auth: &str) -> Client {
         Client {
             host: url.host.clone(),
             port: url.port,
             tls: url.scheme == "https",
-            auth: Some(format!(
-                "Basic {}",
-                b64::encode(format!("{user}:{password}").as_bytes())
-            )),
+            auth: auth.to_owned(),
             read: TIMEOUT,
             open: None,
         }
@@ -211,14 +253,7 @@ impl Client {
     /// A client that writes no `Authorization` line, for a server whose key travels in a header of
     /// its own, or in none, as a local model server wants.
     pub fn bare(url: &Url) -> Client {
-        Client {
-            host: url.host.clone(),
-            port: url.port,
-            tls: url.scheme == "https",
-            auth: None,
-            read: TIMEOUT,
-            open: None,
-        }
+        Client::with_auth(url, "")
     }
 
     /// The same client, with `read` as the deadline for the sockets it opens from now on. The
@@ -226,6 +261,15 @@ impl Client {
     pub fn patient(mut self, read: Duration) -> Client {
         self.read = read;
         self
+    }
+
+    /// Replace the `Authorization` header on a client that is already open.
+    ///
+    /// An OAuth access token lasts an hour and the client outlives it, so the refreshed token arrives
+    /// here rather than in a new client. The kept connection is still the right one: the token changed,
+    /// the host did not.
+    pub fn set_auth(&mut self, auth: &str) {
+        self.auth = auth.to_owned();
     }
 
     /// The same credentials, for the server `url` names. For a server the configured one pointed at:
@@ -261,15 +305,26 @@ impl Client {
         body: Option<&str>,
     ) -> Result<Response, Failure> {
         if !self.serves(url) {
+            let mine = format!(
+                "{}://{}:{}",
+                if self.tls { "https" } else { "http" },
+                self.host,
+                self.port
+            );
+            let message = if self.auth.is_empty() {
+                format!(
+                    "this client is for {mine} and cannot reach {}",
+                    url.origin()
+                )
+            } else {
+                format!(
+                    "refusing to send credentials to {}: this account is on {mine}",
+                    url.origin()
+                )
+            };
             return Err(Failure {
                 sent: false,
-                message: format!(
-                    "refusing to send to {}: this client is for {}://{}:{}",
-                    url.origin(),
-                    if self.tls { "https" } else { "http" },
-                    self.host,
-                    self.port
-                ),
+                message,
             });
         }
 
@@ -301,6 +356,8 @@ impl Client {
         headers: &[(&str, &str)],
         body: Option<&str>,
     ) -> Result<Response, Failure> {
+        // Nothing has left this machine until the first write, so a failure here is one a caller may
+        // retry without sending twice.
         let early = |message: String| Failure {
             sent: false,
             message,
@@ -322,8 +379,8 @@ impl Client {
         } else {
             request.push_str(&format!("Host: {}:{}\r\n", self.host, self.port));
         }
-        if let Some(auth) = &self.auth {
-            request.push_str(&format!("Authorization: {auth}\r\n"));
+        if !self.auth.is_empty() {
+            request.push_str(&format!("Authorization: {}\r\n", self.auth));
         }
         request.push_str("User-Agent: mcp-rust\r\n");
         request.push_str("Accept: */*\r\n");
@@ -347,10 +404,11 @@ impl Client {
             })?;
 
         let mut reader = BufReader::new(stream);
-        let response = read_response(&mut reader).map_err(|e| Failure {
-            sent: true,
-            message: format!("cannot read the answer to {method} {}: {e}", url.text()),
-        })?;
+        let response = read_response(&mut reader)
+            .map_err(|e| Failure {
+                sent: true,
+                message: format!("cannot read the answer to {method} {}: {e}", url.text()),
+            })?;
 
         // Keep the connection only if both sides still want it. HTTP/1.1 keeps by default, so the test
         // is for the header that opts out.
@@ -418,7 +476,7 @@ fn read_response(reader: &mut BufReader<Stream>) -> Result<Response, String> {
     Ok(Response {
         status,
         headers,
-        body: String::from_utf8_lossy(&body).into_owned(),
+        body,
     })
 }
 
@@ -528,6 +586,18 @@ mod tests {
         assert!(client.serves(&Url::parse("https://dav.example.org/other/").expect("same host")));
         assert!(!client.serves(&Url::parse("https://elsewhere.example/dav/").expect("other host")));
         assert!(!client.serves(&Url::parse("http://dav.example.org/dav/").expect("other scheme")));
+    }
+
+    /// A value goes into a query string with its structure characters escaped, so a search term with
+    /// an ampersand in it stays one value instead of becoming two parameters.
+    #[test]
+    fn a_value_encoded_for_a_query_cannot_end_that_value_early() {
+        assert_eq!(encode("plain-Text_09.~"), "plain-Text_09.~");
+        assert_eq!(encode("a b&c=d"), "a%20b%26c%3Dd");
+        assert_eq!(encode("Sheet 1!A1:B2"), "Sheet%201%21A1%3AB2");
+        assert_eq!(encode("/etc/passwd"), "%2Fetc%2Fpasswd");
+        // Multi-byte characters are escaped one byte at a time, which is what UTF-8 in a URL is.
+        assert_eq!(encode("\u{e5}"), "%C3%A5");
     }
 
     /// The request a bare client writes: no `Authorization`, the caller's own header instead, and

@@ -18,13 +18,14 @@ MCP server on the `mcp` crate.
 
 ## The MCP servers
 
-Two servers are here today: `imap` for mail and `caldav` for calendars and tasks. This part
+Four servers are here today: `imap` for mail, `caldav` for calendars and tasks, `gdrive` for
+Google Drive, and `browser` for a Chrome window and the desktop apps built on Chromium. This part
 describes each of them, then how they run on your machine, how you set them up, and how you manage
 the installation afterwards.
 
-Both work the same way underneath. The daemon keeps no copy of your data: every read asks your
-server, so your agent always sees the mailbox and the calendar as they are right now. Passwords go
-to the login keyring, and nothing reads one back out.
+All of them work the same way underneath. The daemon keeps no copy of your data: every read asks
+your server, so your agent always sees the mailbox and the calendar as they are right now.
+Passwords go to the login keyring, and nothing reads one back out.
 
 ### imap
 
@@ -47,6 +48,31 @@ Two limits to know. When your agent lists a window of days, a repeating event ap
 start of the whole series; the daemon does not expand it into its occurrences, and a cancelled
 occurrence is not shown. And a timed event is written with its zone's name and no `VTIMEZONE` block;
 every server we tried accepts that, and a strict one may not.
+
+### gdrive
+
+The `gdrive` server gives your agent the files on your Google Drive and the cells in a Google
+spreadsheet. Your agent can search files, read or download one, read a sheet and update a cell,
+make a folder, and rename, move, trash and restore a file. Nothing is mirrored: every read is a
+request to Google. You authorise it once, and the token goes to the keyring.
+
+### browser
+
+The `browser` server gives your agent a Chrome window this machine owns, driven over the DevTools
+Protocol. Your agent reads a page as a list of what is on it, each thing with a handle, and it can
+click, type, fill a form, choose in a dropdown, press keys, answer a dialog, run a script, and take
+a screenshot. The window is signed into whatever its profile is signed into, so an agent acting
+there acts as you. On the Browser page in Cockpit you decide which of the acting tools an agent
+gets, and whether Claude Code must ask you before each call.
+
+Every agent that connects shares that one window, and each works in a tab of its own. An agent
+opens a tab, gives it a name, and names it on every call, so two agents in two tabs never move each
+other off a page. Beside the browser, your agent can start a desktop app built on Chromium, such as
+an Electron app or Spotify, once you have named it on the Browser page with its data directory.
+The app starts signed in, and each of its windows is a tab like any other.
+
+When a site refuses an automated browser, `sign_in` opens a plain window on the same profile, with
+nothing attached, so you sign in by hand and the agent carries on with the session you made.
 
 ### How they run
 

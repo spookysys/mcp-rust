@@ -663,6 +663,14 @@ pub fn test_connection(_: &Ctx) -> Result<Out, String> {
     .into())
 }
 
+/// Change the switches for the tools that change something. The lib announces the changed tool list
+/// to the calendar door's connections on its own.
+pub fn offer_tools(ctx: &Ctx) -> Result<Out, String> {
+    let now = crate::offered::set(ctx.args)?;
+    mcp::changed(mcp::STATUS);
+    Ok(crate::offered::describe(now).into())
+}
+
 /// Offer the task tools, or stop offering them.
 pub fn offer_tasks(ctx: &Ctx) -> Result<Out, String> {
     let offered = ctx
@@ -671,7 +679,7 @@ pub fn offer_tasks(ctx: &Ctx) -> Result<Out, String> {
         .and_then(Value::as_bool)
         .ok_or("`tasks` is required and must be true or false")?;
 
-    config::set_tasks(offered)?;
+    crate::offered::set_tasks(offered)?;
     mcp::changed(mcp::STATUS);
     Ok(if offered {
         "the task tools are on the calendar door again".into()

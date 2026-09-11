@@ -165,7 +165,7 @@ impl Dav {
             match self.request("PROPFIND", &url, &[("Depth", "0")], Some(ASK)) {
                 Ok(response) if response.status == 401 || response.status == 403 => refused = true,
                 Ok(response) if response.ok() || response.status == 207 => {
-                    if let Ok(parsed) = xml::parse(&response.body)
+                    if let Ok(parsed) = xml::parse(&response.text())
                         && let Some(href) = href_in(&parsed, "current-user-principal")
                     {
                         let principal = url.join(&href)?;
@@ -377,7 +377,8 @@ impl Dav {
         if response.status != 207 && !response.ok() {
             return Err(failed("read", url, &response));
         }
-        xml::parse(&response.body).map_err(|e| format!("{} answered PROPFIND with {e}", url.text()))
+        xml::parse(&response.text())
+            .map_err(|e| format!("{} answered PROPFIND with {e}", url.text()))
     }
 
     fn report(&mut self, url: &Url, body: &str) -> Result<Node, String> {
@@ -385,7 +386,7 @@ impl Dav {
         if response.status != 207 && !response.ok() {
             return Err(failed("read", url, &response));
         }
-        xml::parse(&response.body).map_err(|e| format!("{} answered REPORT with {e}", url.text()))
+        xml::parse(&response.text()).map_err(|e| format!("{} answered REPORT with {e}", url.text()))
     }
 
     fn request(
@@ -421,7 +422,8 @@ impl Dav {
 
 /// A short line saying what failed and what the server said about it.
 fn failed(verb: &str, url: &Url, response: &Response) -> String {
-    let said = response.body.trim();
+    let said = response.text();
+    let said = said.trim();
     // A server's error body is often a whole HTML page. The first line of it is usually the useful
     // part, and the rest would drown the message.
     let first = said

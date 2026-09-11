@@ -17,33 +17,38 @@ use mcp::{Value, json, store, xdg};
 const FILE: &str = "tools.json";
 
 /// One switch's position.
+///
+/// The names say which is stricter, which the old ones did not: `on` and `ask` gave no hint that
+/// `ask` was the tighter of the two, or that `on` still expects the agent to ask.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Switch {
     /// The tools are not offered.
-    Off,
-    /// The tools are offered, and the client must ask the person before each call.
-    Ask,
-    /// The tools are offered, with no forced question.
-    On,
+    Hidden,
+    /// The tools are offered, and the client must put every call to the person.
+    Enforced,
+    /// The tools are offered, and the asking is left to each tool's own description.
+    Soft,
 }
 
 impl Switch {
+    /// The old names are still read, because a settings file written before they changed is still
+    /// a person's choice. Only the new ones are written.
     fn parse(text: &str) -> Result<Switch, String> {
         match text {
-            "off" => Ok(Switch::Off),
-            "ask" => Ok(Switch::Ask),
-            "on" => Ok(Switch::On),
+            "hidden" | "off" => Ok(Switch::Hidden),
+            "enforced" | "ask" => Ok(Switch::Enforced),
+            "soft" | "on" => Ok(Switch::Soft),
             other => Err(format!(
-                "`{other}` is not a switch position; use off, ask, or on"
+                "`{other}` is not a switch position; use hidden, soft, or enforced"
             )),
         }
     }
 
     fn name(self) -> &'static str {
         match self {
-            Switch::Off => "off",
-            Switch::Ask => "ask",
-            Switch::On => "on",
+            Switch::Hidden => "hidden",
+            Switch::Enforced => "enforced",
+            Switch::Soft => "soft",
         }
     }
 }
@@ -80,7 +85,7 @@ pub fn offered() -> Offered {
             .get(key)
             .and_then(Value::as_str)
             .and_then(|text| Switch::parse(text).ok())
-            .unwrap_or(Switch::Ask)
+            .unwrap_or(Switch::Enforced)
     };
     let read = Offered {
         sending: position("sending"),

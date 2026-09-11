@@ -100,7 +100,8 @@ pub fn draft_reply(ctx: &Ctx) -> Result<Vec<Msg>, String> {
          body. Show it to me before anything else happens.\n\n\
          Do not call `send`, `reply` or `forward`. My approving the wording is not my approval to \
          send it: those are two separate yeses and I have to give both. If I approve the wording and \
-         ask you to keep it, use `save_draft`, which sends nothing.",
+         ask you to keep it, use `save_draft` with `reply_to`, which sends nothing and keeps the \
+         thread together.",
         clock()
     ))])
 }

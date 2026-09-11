@@ -20,6 +20,7 @@
 mod config;
 mod dav;
 mod ical;
+mod offered;
 mod prompts;
 mod tools;
 mod xml;
@@ -89,6 +90,20 @@ macro_rules! ask_first {
              a yes."
         )
     };
+}
+
+/// One switch of `offer_tools`: a position, with the person-facing name of each beside its value.
+fn switch_arg(order: u32, description: &str) -> Value {
+    json!({
+        "type": "string",
+        "description": description,
+        "order": order,
+        "oneOf": [
+            { "const": "hidden", "title": "Disabled" },
+            { "const": "soft", "title": "Enabled, soft consent" },
+            { "const": "enforced", "title": "Enabled, enforced consent" },
+        ],
+    })
 }
 
 /// The appointments half, which this backend always serves.
@@ -190,7 +205,6 @@ const EVENT_TOOLS: &[Tool] = &[
         },
         tools::delete_event,
     )
-    .confirming()
     .titled("Remove an appointment")
     .doing(Hints::DESTROYS.networked()),
 ];
@@ -313,22 +327,38 @@ const TASK_TOOLS: &[Tool] = &[
         },
         tools::delete_todo,
     )
-    .confirming()
     .titled("Remove a task")
     .doing(Hints::DESTROYS.networked()),
 ];
 
-/// What the calendar door serves right now.
+/// What the calendar door serves right now: the event tools, the task tools while they are offered,
+/// minus the ones a consent switch hid, and with the consent marker on the ones whose switch says
+/// `enforced`.
 ///
-/// Asked for on each request, so the switch below takes effect at once. Nothing here announces the
-/// change: the lib asks this again after every tool call and tells the calendar door's clients when
-/// the answer moves.
+/// Asked for on each request, so a switch takes effect at once. Nothing here announces the change:
+/// the lib asks this again after every tool call and tells the calendar door's clients when the
+/// answer moves.
 fn calendar_tools() -> Vec<Tool> {
-    let mut tools = EVENT_TOOLS.to_vec();
-    if config::tasks_offered() {
-        tools.extend_from_slice(TASK_TOOLS);
-    }
-    tools
+    let offered = offered::offered();
+    let tasks = if offered.tasks { TASK_TOOLS } else { &[] };
+    EVENT_TOOLS
+        .iter()
+        .chain(tasks)
+        .filter_map(|tool| {
+            let switch = match tool.name {
+                "create_event" | "update_event" | "create_todo" | "update_todo"
+                | "complete_todo" => offered.writing,
+                "delete_event" | "delete_todo" => offered.deleting,
+                _ => offered::Switch::Soft,
+            };
+            if switch == offered::Switch::Hidden {
+                return None;
+            }
+            let mut tool = tool.clone();
+            tool.confirm = switch == offered::Switch::Enforced;
+            Some(tool)
+        })
+        .collect()
 }
 
 const ADMIN_TOOLS: &[Tool] = &[
@@ -383,6 +413,33 @@ const ADMIN_TOOLS: &[Tool] = &[
     )
     .titled("Test the connection")
     .doing(Hints::READS.networked()),
+    Tool::new(
+        "offer_tools",
+        "Which of the calendar tools that change something an agent gets. `writing` covers the tools \
+         that add an entry or change one, including finishing a task. `deleting` covers the tools \
+         that remove one. Each takes one of three values.\n\n\
+         `hidden` hides the tools. An agent does not see them, and a call to one fails.\n\n\
+         `soft` is soft consent. The agent gets the tools, and each tool's own description tells it \
+         to show the person what it will do and to wait for a yes. Agents usually obey that. \
+         Nothing makes them.\n\n\
+         `enforced` is enforced consent. The agent gets the tools, and each one is marked so that \
+         the client must put every call to the person, whatever the agent decides. Claude Code \
+         obeys the mark today; other clients ignore it.\n\n\
+         This tool changes only the values you give it. The tools that only read are always offered.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "writing": switch_arg(1, "`create_event`, `update_event`, `create_todo`, `update_todo`, and `complete_todo`. An entry lands on your own server and nobody else is told."),
+                    "deleting": switch_arg(2, "`delete_event` and `delete_todo`. A removed entry is gone from the server."),
+                },
+            })
+        },
+        tools::offer_tools,
+    )
+    .titled("Active consent")
+    .doing(Hints::WRITES)
+    .grouped("Active consent"),
     Tool::new(
         "offer_tasks",
         "Offer the task tools on the calendar door, or stop offering them. Switched off, the five \
@@ -527,7 +584,14 @@ impl Mcp for CalDav {
     /// Settings only, and never a request to the server. A page reads this on every load and subscribes
     /// to it, so a status that connected would make an unreachable server into a page that hangs.
     fn status() -> Value {
-        config::status()
+        let mut out = config::status();
+        // Under the names the admin tools take, so the Cockpit form's switches start at the truth.
+        if let Some(switches) = offered::describe(offered::offered()).as_object() {
+            for (key, value) in switches {
+                out[key] = value.clone();
+            }
+        }
+        out
     }
 }
 

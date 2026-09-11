@@ -160,6 +160,7 @@ fn the_calendar_door_cannot_reconfigure_the_account_and_the_admin_door_cannot_re
         [
             "forget",
             "offer_tasks",
+            "offer_tools",
             "set_password",
             "set_server",
             "test_connection"
@@ -445,6 +446,72 @@ fn the_task_tools_can_be_switched_off_and_then_they_are_not_there() {
     admin.text("offer_tasks", json!({ "tasks": true }));
     assert_eq!(tool_names(&mut calendar).len(), 10);
     assert_eq!(calendar.seen("notifications/tools/list_changed").len(), 2);
+}
+
+/// The consent switches on the admin door take the tools that change something off the calendar
+/// door, or mark them so the client must put every call to the person. A fresh daemon asks for a
+/// delete and leaves a write to its own description, and the status reports the switches under the
+/// names `offer_tools` takes.
+///
+/// This test puts the switches back where it found them, because every test in this file shares one
+/// settings directory.
+#[test]
+fn the_consent_switches_hide_the_changing_tools_or_mark_them_to_ask() {
+    let daemon = daemon();
+    let mut calendar = daemon.connect();
+    calendar.open();
+    let mut admin = daemon.door("admin");
+    admin.open();
+    let confirming = |conn: &mut Conn, name: &str| {
+        conn.list_all("tools/list", "tools")
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap_or_else(|| panic!("{name} is not listed"))["_meta"]["anthropic/requiresUserInteraction"]
+            == true
+    };
+
+    let status = admin.resource(mcp::STATUS);
+    assert_eq!(status["writing"], "soft", "{status}");
+    assert_eq!(status["deleting"], "enforced", "{status}");
+    for asks in ["delete_event", "delete_todo"] {
+        assert!(confirming(&mut calendar, asks), "{asks} does not ask");
+    }
+    for free in ["create_event", "update_todo", "list_events"] {
+        assert!(!confirming(&mut calendar, free), "{free} asks");
+    }
+
+    admin.text(
+        "offer_tools",
+        json!({ "writing": "enforced", "deleting": "hidden" }),
+    );
+    let left = tool_names(&mut calendar);
+    for gone in ["delete_event", "delete_todo"] {
+        assert!(!left.contains(&gone.to_owned()), "`{gone}` is still listed");
+    }
+    assert_eq!(left.len(), 8, "{left:?}");
+    assert!(
+        confirming(&mut calendar, "create_event"),
+        "create_event does not ask"
+    );
+    assert!(
+        !confirming(&mut calendar, "list_events"),
+        "list_events asks"
+    );
+
+    // A value that is not a position changes nothing, and the answer names the field.
+    let refused = admin.text("offer_tools", json!({ "writing": "maybe" }));
+    assert!(refused.contains("writing"), "{refused}");
+    assert_eq!(admin.resource(mcp::STATUS)["writing"], "enforced");
+
+    admin.text(
+        "offer_tools",
+        json!({ "writing": "soft", "deleting": "enforced" }),
+    );
+    assert_eq!(tool_names(&mut calendar).len(), 10);
+    assert!(
+        !confirming(&mut calendar, "create_event"),
+        "create_event still asks"
+    );
 }
 
 /// The slash commands belong to the person whose calendar it is, so they are on the calendar door.

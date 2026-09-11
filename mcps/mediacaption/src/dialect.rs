@@ -245,15 +245,16 @@ impl Wire {
             let quick = began.elapsed() < Duration::from_secs(30);
 
             let failure = match outcome {
-                Ok(response) if response.ok() => return Ok(response.body),
+                Ok(response) if response.ok() => return Ok(response.text().into_owned()),
                 Ok(response) => {
                     let said: Value =
-                        mcp::serde_json::from_str(&response.body).unwrap_or(Value::Null);
+                        mcp::serde_json::from_str(&response.text()).unwrap_or(Value::Null);
                     let their_words = said["error"]["message"]
                         .as_str()
                         .map(str::to_owned)
                         .unwrap_or_else(|| {
-                            let text = response.body.trim();
+                            let body = response.text();
+                            let text = body.trim();
                             let mut short = text.chars().take(200).collect::<String>();
                             if short.is_empty() {
                                 short = "no body".to_owned();

@@ -1,0 +1,146 @@
+//! The switches for the Drive tools that change something.
+//!
+//! Each switch has three positions. `off` removes its tool from the drive door: a call then answers
+//! `no such tool`, the same as for a tool that never existed. `ask` offers the tool and marks it
+//! `anthropic/requiresUserInteraction`, so the client must put every call to the person; Claude Code
+//! enforces that, and other clients ignore it today. `on` offers the tool with no forced question.
+//! One value per action, so there is no impossible combination to guard against.
+//!
+//! The switches are settings, so they live in the config directory through [`mcp::store`]. The admin
+//! door's `offer_tools` changes them, and the status card reports them under the same names, so the
+//! Cockpit page shows a dropdown each with no page code. `mcps/imap` does the same, and the two are
+//! deliberately alike: a person who has learned one has learned the other.
+//!
+//! They do not start at the same position, and that is on purpose.
+//!
+//! `organising` and `trashing` start at `off`, so those tools are not on the door at all until
+//! somebody puts them there. Moving a file or binning it is not undone by knowing it happened: the
+//! file is fine, and the person who goes looking where they left it is not. An agent that cannot see
+//! the tool cannot reach for it, which is a better default than one that asks.
+//!
+//! `writing` starts at `ask` because it replaces a spreadsheet cell that this daemon cannot put back,
+//! but reading and writing cells is what a person sets this up for. `downloading` starts at `on` because
+//! it writes a file into a folder on this machine, never over another file, and reaches nobody; a
+//! question in front of every download is the kind people learn to click past, and that habit gets
+//! paid for at the one that matters.
+
+use std::sync::Mutex;
+
+use mcp::{Value, json, store, xdg};
+
+const FILE: &str = "tools.json";
+
+/// One switch's position.
+///
+/// The names say which is stricter, which the old ones did not: `on` and `ask` gave no hint that
+/// `ask` was the tighter of the two, or that `on` still expects the agent to ask.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Switch {
+    /// The tool is not offered.
+    Hidden,
+    /// The tool is offered, and the client must put every call to the person.
+    Enforced,
+    /// The tool is offered, and the asking is left to its own description.
+    Soft,
+}
+
+impl Switch {
+    /// The old names are still read, because a settings file written before they changed is still
+    /// a person's choice. Only the new ones are written.
+    fn parse(text: &str) -> Result<Switch, String> {
+        match text {
+            "hidden" | "off" => Ok(Switch::Hidden),
+            "enforced" | "ask" => Ok(Switch::Enforced),
+            "soft" | "on" => Ok(Switch::Soft),
+            other => Err(format!(
+                "`{other}` is not a switch position; use hidden, soft, or enforced"
+            )),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Switch::Hidden => "hidden",
+            Switch::Enforced => "enforced",
+            Switch::Soft => "soft",
+        }
+    }
+}
+
+/// The switches, as they stand. A field's name here is the name `offer_tools` takes and the status
+/// reports, which is what lets the Cockpit form start at the truth.
+#[derive(Clone, Copy)]
+pub struct Offered {
+    /// `update_cell`, which replaces what is in a spreadsheet cell.
+    pub writing: Switch,
+    /// `rename_file`, `move_file`, and `create_folder`: the file itself is untouched, but a person
+    /// looking for it in the place they left it will not find it.
+    pub organising: Switch,
+    /// `trash_file` and `restore_file`.
+    pub trashing: Switch,
+    /// `download_file`, which puts a copy of something from Drive on this machine's disk.
+    pub downloading: Switch,
+}
+
+/// The switches, once read. `None` means the file has not been read yet.
+static CACHE: Mutex<Option<Offered>> = Mutex::new(None);
+
+/// The switches right now. The lib asks on every `tools/list` and `tools/call`, so this answers from
+/// memory after the first read. A file that will not parse answers with the defaults, because losing
+/// tools over a broken file would be a worse failure than offering them.
+pub fn offered() -> Offered {
+    let mut cached = mcp::lock(&CACHE, "the tool switches");
+    if let Some(known) = *cached {
+        return known;
+    }
+    let saved = xdg::config("gdrive")
+        .and_then(|dir| store::load(&dir, FILE))
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| json!({}));
+    let position = |key: &str, fallback: Switch| {
+        saved
+            .get(key)
+            .and_then(Value::as_str)
+            .and_then(|text| Switch::parse(text).ok())
+            .unwrap_or(fallback)
+    };
+    let read = Offered {
+        writing: position("writing", Switch::Enforced),
+        organising: position("organising", Switch::Hidden),
+        trashing: position("trashing", Switch::Hidden),
+        downloading: position("downloading", Switch::Soft),
+    };
+    *cached = Some(read);
+    read
+}
+
+/// Change the switches named in `wanted` and keep the rest. A value that is not a position is an
+/// error naming the field, and nothing changes. Answers the new state.
+pub fn set(wanted: &Value) -> Result<Offered, String> {
+    let was = offered();
+    let pick = |key: &str, keep: Switch| match wanted.get(key).and_then(Value::as_str) {
+        None => Ok(keep),
+        Some(text) => Switch::parse(text).map_err(|e| format!("`{key}`: {e}")),
+    };
+    let now = Offered {
+        writing: pick("writing", was.writing)?,
+        organising: pick("organising", was.organising)?,
+        trashing: pick("trashing", was.trashing)?,
+        downloading: pick("downloading", was.downloading)?,
+    };
+    store::save(&xdg::config("gdrive")?, FILE, &describe(now))?;
+    *mcp::lock(&CACHE, "the tool switches") = Some(now);
+    Ok(now)
+}
+
+/// The switches as JSON, under the names `offer_tools` takes: the settings file, the tool's answer,
+/// and the status card's fields are the same shape on purpose.
+pub fn describe(offered: Offered) -> Value {
+    json!({
+        "writing": offered.writing.name(),
+        "organising": offered.organising.name(),
+        "trashing": offered.trashing.name(),
+        "downloading": offered.downloading.name(),
+    })
+}

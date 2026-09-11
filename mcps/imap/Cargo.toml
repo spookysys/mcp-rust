@@ -17,5 +17,6 @@ modern = ["mcp/modern"]
 
 [dependencies]
 mcp = { workspace = true }
-net = { workspace = true }
+# `tls` because this backend reaches a server on the internet. See net/Cargo.toml.
+net = { workspace = true, features = ["tls"] }
 serde_json = { workspace = true }

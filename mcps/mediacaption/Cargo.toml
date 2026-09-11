@@ -17,7 +17,7 @@ modern = ["mcp/modern"]
 
 [dependencies]
 mcp = { workspace = true }
-net = { workspace = true }
+net = { workspace = true, features = ["tls"] }
 serde_json = { workspace = true }
 # The caption table is the product here: it is queried by state and by batch, and it is the only copy
 # once a client deletes its file, so it is a database and not a JSON file rewritten on every caption.
