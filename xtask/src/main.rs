@@ -372,17 +372,22 @@ fn install(chosen: &[String], ui: bool, modern: bool) -> Result<(), String> {
     }
 
     println!("\nRegister with an agent:\n");
-    // One line per door, because each door is its own MCP. Register against the door an agent should
-    // have, not all of them. From the answer taken above, not a second ask: by here the units are
-    // written, reloaded and enabled, and a daemon that failed to answer now would abort an install that
-    // has already happened.
+    // One line per door, because each door is its own MCP. The `admin` door is the one the Cockpit page
+    // dials, by the convention `ui/libs/transport.ts` holds, so it is left off the list: an agent that
+    // should configure a backend is the exception, and the person adds that line by hand. From the
+    // answer taken above, not a second ask: by here the units are written, reloaded and enabled, and a
+    // daemon that failed to answer now would abort an install that has already happened.
     for door in serving.iter().flat_map(|(_, doors)| doors) {
+        if door.fd == "admin" {
+            continue;
+        }
         let target = door.target();
         println!(
             "  claude mcp add {target} -- {} {target}",
             mcpcat().display()
         );
     }
+    println!("\nThe admin door of each backend is for its Cockpit page, so it is not listed.");
     println!(
         "\nOpenCode: {{\"type\": \"local\", \"command\": [\"{}\", \"<backend-door>\"]}}",
         mcpcat().display()

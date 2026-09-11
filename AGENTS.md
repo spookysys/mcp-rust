@@ -173,7 +173,8 @@ the keyboard, never for a caller.
   the tools on it - and each is its own MCP that `mcpcat` dials by name. Doors do not nest, and none is a
   superset of another: an agent registers against the door it should have, and one that needs two
   registers twice. The lib has no notion of "admin". That a door named `admin` is where a person
-  configures a backend is a convention held by the backends and by `ui/libs/transport.ts`, nowhere else.
+  configures a backend is a convention held by the backends, by `ui/libs/transport.ts`, and by the
+  registration list `cargo xtask install` prints, which leaves that door off. Nowhere else.
 - **A door is named once, in `const DOORS`.** The `.socket` units and the service's `Requires=` are
   generated from it: `cargo xtask install` runs the daemon with `--doors`, and writes the units from the
   answer. That is the one argument a daemon reads, and it starts no listener. Adding a door used to be
