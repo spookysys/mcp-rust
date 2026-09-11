@@ -116,9 +116,7 @@ pub fn find(name: &str) -> Result<&'static Kind, String> {
 }
 
 /// The sample rates MP3 has. An enum, not a range, because the encoder refuses anything else.
-pub const MP3_RATES: &[i64] = &[
-    8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000,
-];
+pub const MP3_RATES: &[i64] = &[8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000];
 
 /// MP3's bitrate table for 24000 Hz and below (MPEG-2 and 2.5), in kbit/s.
 pub const LOW_BITRATES: &[i64] = &[8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
@@ -144,7 +142,9 @@ pub fn check(field: &str, value: i64, sample_rate: i64) -> Result<(), String> {
         if (low..=high).contains(&value) {
             Ok(())
         } else {
-            Err(format!("`{field}` must be between {low} and {high}, not {value}"))
+            Err(format!(
+                "`{field}` must be between {low} and {high}, not {value}"
+            ))
         }
     };
     match field {
@@ -260,8 +260,19 @@ mod tests {
             &scratch,
             "clip.mkv",
             &[
-                "-f", "lavfi", "-i", "testsrc=d=2:s=320x240", "-f", "lavfi", "-i", "sine=d=2",
-                "-c:v", "mpeg4", "-c:a", "libmp3lame", "-shortest",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=d=2:s=320x240",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=d=2",
+                "-c:v",
+                "mpeg4",
+                "-c:a",
+                "libmp3lame",
+                "-shortest",
             ],
         );
         let kind = kind_named("video");
@@ -270,7 +281,14 @@ mod tests {
         let names: Vec<&str> = parts.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(
             names,
-            ["frame-1.jpg", "frame-2.jpg", "frame-3.jpg", "frame-4.jpg", "frame-5.jpg", "audio.mp3"]
+            [
+                "frame-1.jpg",
+                "frame-2.jpg",
+                "frame-3.jpg",
+                "frame-4.jpg",
+                "frame-5.jpg",
+                "audio.mp3"
+            ]
         );
         for part in &parts[..5] {
             assert!(part.width.expect("a width") <= 640, "{part:?}");
@@ -283,7 +301,10 @@ mod tests {
             "the last frame sits at 1.8 s, inside the clip: {:?}",
             parts[4].label
         );
-        assert!(!dir.with_extension("new").exists(), "the .new was renamed away");
+        assert!(
+            !dir.with_extension("new").exists(),
+            "the .new was renamed away"
+        );
     }
 
     /// A clip shorter than a second is one frame, because five would land on the same picture.
@@ -293,7 +314,14 @@ mod tests {
         let clip = media(
             &scratch,
             "short.mkv",
-            &["-f", "lavfi", "-i", "testsrc=d=0.2:s=320x240", "-c:v", "mpeg4"],
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=d=0.2:s=320x240",
+                "-c:v",
+                "mpeg4",
+            ],
         );
         let kind = kind_named("video");
         let parts = prepare(kind, &clip, kind.fields, &scratch.path("parts")).expect("prepared");
@@ -309,20 +337,48 @@ mod tests {
         let cover = media(
             &scratch,
             "cover.png",
-            &["-f", "lavfi", "-i", "color=c=blue:s=64x64", "-frames:v", "1"],
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=64x64",
+                "-frames:v",
+                "1",
+            ],
         );
         let tagged = scratch.path("tagged.mp3");
         let ran = std::process::Command::new("ffmpeg")
             .args([
-                "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-                "-i", sound.to_str().expect("UTF-8"), "-i", cover.to_str().expect("UTF-8"),
-                "-map", "0:a", "-map", "1:v", "-c:a", "copy", "-c:v", "png",
-                "-disposition:v:0", "attached_pic", "-id3v2_version", "3",
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-i",
+                sound.to_str().expect("UTF-8"),
+                "-i",
+                cover.to_str().expect("UTF-8"),
+                "-map",
+                "0:a",
+                "-map",
+                "1:v",
+                "-c:a",
+                "copy",
+                "-c:v",
+                "png",
+                "-disposition:v:0",
+                "attached_pic",
+                "-id3v2_version",
+                "3",
                 tagged.to_str().expect("UTF-8"),
             ])
             .output()
             .expect("ffmpeg runs");
-        assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
+        assert!(
+            ran.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
 
         let kind = kind_named("video");
         let fault = prepare(kind, &tagged, kind.fields, &scratch.path("parts"))
@@ -344,7 +400,14 @@ mod tests {
         let picture = media(
             &scratch,
             "big.png",
-            &["-f", "lavfi", "-i", "color=c=red:s=2560x1440", "-frames:v", "1"],
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=2560x1440",
+                "-frames:v",
+                "1",
+            ],
         );
         let kind = kind_named("document");
         let parts = prepare(kind, &picture, kind.fields, &scratch.path("parts")).expect("a page");
@@ -459,7 +522,10 @@ fn run(binary: &str, args: &[&str]) -> Result<Vec<u8>, Fault> {
         let said = String::from_utf8_lossy(&out.stderr);
         return Err(Fault::Rejected(format!(
             "{binary}: {}",
-            said.trim().lines().last().unwrap_or("failed with no message")
+            said.trim()
+                .lines()
+                .last()
+                .unwrap_or("failed with no message")
         )));
     }
     Ok(out.stdout)
@@ -486,17 +552,24 @@ struct Probed {
 }
 
 fn probe(path: &std::path::Path) -> Result<Probed, Fault> {
-    let text = path.to_str().ok_or_else(|| {
-        Fault::Rejected(format!("`{}` is not a UTF-8 path", path.display()))
-    })?;
+    let text = path
+        .to_str()
+        .ok_or_else(|| Fault::Rejected(format!("`{}` is not a UTF-8 path", path.display())))?;
     let out = run(
         "ffprobe",
         &[
-            "-v", "error", "-print_format", "json", "-show_format", "-show_streams", text,
+            "-v",
+            "error",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+            text,
         ],
     )?;
-    let parsed: serde_json::Value = serde_json::from_slice(&out)
-        .map_err(|e| Fault::Rejected(format!("ffprobe answered something that is not JSON: {e}")))?;
+    let parsed: serde_json::Value = serde_json::from_slice(&out).map_err(|e| {
+        Fault::Rejected(format!("ffprobe answered something that is not JSON: {e}"))
+    })?;
     let mut probed = Probed {
         video: false,
         picture: false,
@@ -505,7 +578,11 @@ fn probe(path: &std::path::Path) -> Result<Probed, Fault> {
             .as_str()
             .and_then(|d| d.parse().ok()),
     };
-    for stream in parsed["streams"].as_array().map(Vec::as_slice).unwrap_or_default() {
+    for stream in parsed["streams"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    {
         match stream["codec_type"].as_str() {
             Some("video") => {
                 probed.picture = true;
@@ -536,8 +613,15 @@ fn picture_size(path: &std::path::Path) -> (Option<i64>, Option<i64>) {
     let Ok(out) = run(
         "ffprobe",
         &[
-            "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
-            "-print_format", "json", text,
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height",
+            "-print_format",
+            "json",
+            text,
         ],
     ) else {
         return (None, None);
@@ -549,7 +633,13 @@ fn picture_size(path: &std::path::Path) -> (Option<i64>, Option<i64>) {
 
 /// The largest bitrate the table allows that still fits the budget, or `None` when even the floor
 /// does not fit. The floor is 16 kbit/s where the kind's default says speech, 32 where music.
-fn fitted_bitrate(wanted: i64, sample_rate: i64, floor: i64, budget: u64, duration: f64) -> Option<i64> {
+fn fitted_bitrate(
+    wanted: i64,
+    sample_rate: i64,
+    floor: i64,
+    budget: u64,
+    duration: f64,
+) -> Option<i64> {
     let ceiling = (budget as f64 * 8.0 / duration.max(0.1) / 1000.0) as i64;
     let fitted = bitrates(sample_rate)
         .iter()
@@ -571,7 +661,9 @@ fn setting(values: &[(&str, i64)], name: &str) -> i64 {
 /// The scale filter: fit the longest edge under `long_edge`, and never upscale. The `min` against
 /// the input size is what stops a small picture from being blown up to the box.
 fn scaled(long_edge: i64) -> String {
-    format!("scale=min(iw\\,{long_edge}):min(ih\\,{long_edge}):force_original_aspect_ratio=decrease")
+    format!(
+        "scale=min(iw\\,{long_edge}):min(ih\\,{long_edge}):force_original_aspect_ratio=decrease"
+    )
 }
 
 /// `mm:ss` for a frame's instant, the way its label says it.
@@ -633,7 +725,12 @@ fn build(
             }
             let out = into.join("image.jpg");
             let label = ocr_label(text, into)?;
-            picture(text, &out, setting(values, "long_edge"), setting(values, "quality"))?;
+            picture(
+                text,
+                &out,
+                setting(values, "long_edge"),
+                setting(values, "quality"),
+            )?;
             Ok(vec![part_of_picture(&out, "image.jpg", label)])
         }
         "document" => {
@@ -659,8 +756,12 @@ fn build(
                     bytes,
                     mime: "application/pdf",
                     label: None,
-                    width: None, height: None, duration: None,
-                    sample_rate: None, channels: None, bitrate: None,
+                    width: None,
+                    height: None,
+                    duration: None,
+                    sample_rate: None,
+                    channels: None,
+                    bitrate: None,
                 }]);
             }
             if !probed.picture {
@@ -670,7 +771,12 @@ fn build(
             }
             let out = into.join("page.jpg");
             let label = ocr_label(text, into)?;
-            picture(text, &out, setting(values, "long_edge"), setting(values, "quality"))?;
+            picture(
+                text,
+                &out,
+                setting(values, "long_edge"),
+                setting(values, "quality"),
+            )?;
             Ok(vec![part_of_picture(&out, "page.jpg", label)])
         }
         "speech" | "music" => {
@@ -693,7 +799,11 @@ fn build(
             let duration = duration_or_counted(text, probed.duration)?;
             // A clip shorter than a second is one frame; nothing is taken at the very end, where
             // a seek writes nothing.
-            let frames = if duration < 1.0 { 1 } else { setting(values, "frames") };
+            let frames = if duration < 1.0 {
+                1
+            } else {
+                setting(values, "frames")
+            };
             let long_edge = setting(values, "long_edge");
             let quality = setting(values, "quality");
             let mut parts = Vec::new();
@@ -702,8 +812,16 @@ fn build(
                 let name = format!("frame-{}.jpg", i + 1);
                 let out = into.join(&name);
                 ffmpeg(&[
-                    "-ss", &format!("{at:.3}"), "-i", text, "-frames:v", "1",
-                    "-vf", &scaled(long_edge), "-q:v", &jpeg_q(quality).to_string(),
+                    "-ss",
+                    &format!("{at:.3}"),
+                    "-i",
+                    text,
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    &scaled(long_edge),
+                    "-q:v",
+                    &jpeg_q(quality).to_string(),
                     out.to_str().expect("made from UTF-8"),
                 ])?;
                 parts.push(part_of_picture(
@@ -745,8 +863,14 @@ fn ocr_label(from: &str, into: &std::path::Path) -> Result<Option<String>, Fault
 /// of an error.
 fn picture(from: &str, to: &std::path::Path, long_edge: i64, quality: i64) -> Result<(), Fault> {
     ffmpeg(&[
-        "-i", from, "-frames:v", "1", "-vf", &scaled(long_edge),
-        "-q:v", &jpeg_q(quality).to_string(),
+        "-i",
+        from,
+        "-frames:v",
+        "1",
+        "-vf",
+        &scaled(long_edge),
+        "-q:v",
+        &jpeg_q(quality).to_string(),
         to.to_str().expect("made from UTF-8"),
     ])
 }
@@ -758,8 +882,12 @@ fn part_of_picture(path: &std::path::Path, name: &str, label: Option<String>) ->
         bytes: path.metadata().map(|m| m.len()).unwrap_or(0),
         mime: "image/jpeg",
         label,
-        width, height, duration: None,
-        sample_rate: None, channels: None, bitrate: None,
+        width,
+        height,
+        duration: None,
+        sample_rate: None,
+        channels: None,
+        bitrate: None,
     }
 }
 
@@ -775,17 +903,27 @@ fn encode_audio(
     let channels = setting(values, "channels");
     let sample_rate = setting(values, "sample_rate");
     let wanted = setting(values, "bitrate");
-    let bitrate = fitted_bitrate(wanted, sample_rate, floor, budget, duration).ok_or_else(|| {
-        Fault::Rejected(format!(
-            "{:.0} s of audio does not fit the {budget} byte budget even at {floor} kbit/s; \
+    let bitrate =
+        fitted_bitrate(wanted, sample_rate, floor, budget, duration).ok_or_else(|| {
+            Fault::Rejected(format!(
+                "{:.0} s of audio does not fit the {budget} byte budget even at {floor} kbit/s; \
              this recording is too long",
-            duration
-        ))
-    })?;
+                duration
+            ))
+        })?;
     let out = into.join("audio.mp3");
     ffmpeg(&[
-        "-i", from, "-vn", "-ac", &channels.to_string(), "-ar", &sample_rate.to_string(),
-        "-b:a", &format!("{bitrate}k"), "-codec:a", "libmp3lame",
+        "-i",
+        from,
+        "-vn",
+        "-ac",
+        &channels.to_string(),
+        "-ar",
+        &sample_rate.to_string(),
+        "-b:a",
+        &format!("{bitrate}k"),
+        "-codec:a",
+        "libmp3lame",
         out.to_str().expect("made from UTF-8"),
     ])?;
     Ok(Part {
@@ -793,7 +931,8 @@ fn encode_audio(
         bytes: out.metadata().map(|m| m.len()).unwrap_or(0),
         mime: "audio/mpeg",
         label: None,
-        width: None, height: None,
+        width: None,
+        height: None,
         duration: Some(duration),
         sample_rate: Some(sample_rate),
         channels: Some(channels),
@@ -810,9 +949,16 @@ fn duration_or_counted(text: &str, said: Option<f64>) -> Result<f64, Fault> {
     let out = run(
         "ffprobe",
         &[
-            "-v", "error", "-select_streams", "v:0", "-count_frames",
-            "-show_entries", "stream=nb_read_frames,avg_frame_rate",
-            "-print_format", "json", text,
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-count_frames",
+            "-show_entries",
+            "stream=nb_read_frames,avg_frame_rate",
+            "-print_format",
+            "json",
+            text,
         ],
     )?;
     let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap_or_default();

@@ -13,7 +13,11 @@ pub fn update_kind(ctx: &Ctx) -> Result<Out, String> {
     let kind = prepare::find(ctx.str("kind")?)?;
     let touched = settings::update_kind(kind, ctx.args)?;
     mcp::changed(mcp::STATUS);
-    journal::info!("update_kind kind={} fields={}", kind.name, touched.join(","));
+    journal::info!(
+        "update_kind kind={} fields={}",
+        kind.name,
+        touched.join(",")
+    );
     Ok(format!("changed {} of `{}`", touched.join(", "), kind.name).into())
 }
 
@@ -233,7 +237,11 @@ pub fn forget(ctx: &Ctx) -> Result<Out, String> {
     mcp::changed(mcp::STATUS);
     journal::info!("forget kind={} sha256={sha256}", kind.name);
     Ok(if was_there {
-        format!("forgot {}/{sha256}; the next request does the work again", kind.name).into()
+        format!(
+            "forgot {}/{sha256}; the next request does the work again",
+            kind.name
+        )
+        .into()
     } else {
         format!("there was nothing under {}/{sha256}", kind.name).into()
     })

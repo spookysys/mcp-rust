@@ -69,7 +69,10 @@ macro_rules! say {
 /// A caption as the report shows it: whole, indented, and marked off from the prose around it, so
 /// a person reading afterwards sees exactly what the model said rather than how long it was.
 fn quoted(caption: &str) -> String {
-    let body: Vec<String> = caption.lines().map(|line| format!("      | {line}")).collect();
+    let body: Vec<String> = caption
+        .lines()
+        .map(|line| format!("      | {line}"))
+        .collect();
     body.join("\n")
 }
 
@@ -78,11 +81,23 @@ fn quoted(caption: &str) -> String {
 /// purpose - so this is the shape of the run, and the report above is what was said.
 fn journal_since(began: &str) -> String {
     let out = Command::new("journalctl")
-        .args(["--user", "-u", "mcp-mediacaption", "--since", began, "--no-pager", "-o", "cat"])
+        .args([
+            "--user",
+            "-u",
+            "mcp-mediacaption",
+            "--since",
+            began,
+            "--no-pager",
+            "-o",
+            "cat",
+        ])
         .output();
     match out {
         Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
-        Ok(out) => format!("(journalctl said: {})", String::from_utf8_lossy(&out.stderr).trim()),
+        Ok(out) => format!(
+            "(journalctl said: {})",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
         Err(e) => format!("(journalctl could not be run: {e})"),
     }
 }
@@ -129,7 +144,10 @@ fn main() {
         Err(_) => say!("\nFAILED - see the assertion above."),
     }
     let report = write_report(&fixtures.dir, &began);
-    println!("\nThe report, with every caption in full: {}", report.display());
+    println!(
+        "\nThe report, with every caption in full: {}",
+        report.display()
+    );
     if outcome.is_err() {
         std::process::exit(1);
     }
@@ -160,9 +178,16 @@ fn one_of_each_kind(f: &Fixtures) {
         assert_eq!(reply["result"]["isError"], false, "{}: {reply}", fx.kind);
         let item = &reply["result"]["structuredContent"];
         assert_eq!(item["state"], "done", "{} did not finish: {item}", fx.kind);
-        let caption = item["caption"].as_str().unwrap_or_else(|| panic!("{} has no caption: {item}", fx.kind));
+        let caption = item["caption"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{} has no caption: {item}", fx.kind));
         assert!(!caption.is_empty(), "{}: an empty caption", fx.kind);
-        say!("  {:<8} ok - {}, {} characters:", fx.kind, item["model"].as_str().unwrap_or("?"), caption.len());
+        say!(
+            "  {:<8} ok - {}, {} characters:",
+            fx.kind,
+            item["model"].as_str().unwrap_or("?"),
+            caption.len()
+        );
         say!("{}", quoted(caption));
     }
 }
@@ -181,8 +206,15 @@ fn a_model_slower_than_the_caller(fx: &Fixture) {
     );
     assert_eq!(reply["result"]["isError"], false, "{reply}");
     let item = &reply["result"]["structuredContent"];
-    assert_eq!(item["state"], "working", "a real ask answered inside 10 ms? {item}");
-    assert_eq!(item["sha256"], json!(fx.sha256), "the hash to come back with: {item}");
+    assert_eq!(
+        item["state"], "working",
+        "a real ask answered inside 10 ms? {item}"
+    );
+    assert_eq!(
+        item["sha256"],
+        json!(fx.sha256),
+        "the hash to come back with: {item}"
+    );
     // The parts are on disk by now, so the file is not needed again whatever happens next.
     assert_eq!(item["needs_original"], false, "{item}");
     say!(
@@ -195,22 +227,35 @@ fn a_model_slower_than_the_caller(fx: &Fixture) {
     let caption = loop {
         std::thread::sleep(Duration::from_millis(500));
         waited += Duration::from_millis(500);
-        let looked = conn.tool("lookup", json!({ "items": [{ "kind": fx.kind, "sha256": fx.sha256 }] }));
+        let looked = conn.tool(
+            "lookup",
+            json!({ "items": [{ "kind": fx.kind, "sha256": fx.sha256 }] }),
+        );
         let item = &looked["result"]["structuredContent"]["items"][0];
         match item["state"].as_str() {
             Some("done") => break item["caption"].as_str().expect("a caption").to_owned(),
             Some("working") => {}
             _ => panic!("the ask ended in something else: {item}"),
         }
-        assert!(waited < Duration::from_secs(300), "the caption never landed: {item}");
+        assert!(
+            waited < Duration::from_secs(300),
+            "the caption never landed: {item}"
+        );
     };
     assert!(!caption.is_empty());
-    say!("  ok - the ask went on, and lookup had the caption {} s later:", waited.as_secs());
+    say!(
+        "  ok - the ask went on, and lookup had the caption {} s later:",
+        waited.as_secs()
+    );
     say!("{}", quoted(&caption));
 
     // And it was asked once, not once per call.
     let record = inspect_one(&mut conn, fx.kind, &fx.sha256);
-    assert_eq!(record["asks"].as_i64(), Some(1), "asked more than once: {record}");
+    assert_eq!(
+        record["asks"].as_i64(),
+        Some(1),
+        "asked more than once: {record}"
+    );
     say!("  ok - the model was asked once");
 }
 
@@ -245,9 +290,15 @@ fn a_picture_the_provider_refuses(f: &Fixtures) {
     };
 
     let mut conn = bare();
-    let reply = conn.tool("caption", json!({ "kind": fx.kind, "path": path_str(&fx.path) }));
+    let reply = conn.tool(
+        "caption",
+        json!({ "kind": fx.kind, "path": path_str(&fx.path) }),
+    );
     // The call itself must come back. A refusal is the provider's answer, not this tool's failure.
-    assert_eq!(reply["result"]["isError"], false, "the call did not answer: {reply}");
+    assert_eq!(
+        reply["result"]["isError"], false,
+        "the call did not answer: {reply}"
+    );
     let item = &reply["result"]["structuredContent"];
 
     // Whatever the daemon made of it, the provider's own answer is the evidence: whether a refusal
@@ -255,7 +306,10 @@ fn a_picture_the_provider_refuses(f: &Fixtures) {
     // field, Gemini's `SAFETY` - or as ordinary prose that nothing can tell from a description.
     let record = inspect_one(&mut conn, fx.kind, &fx.sha256);
     say!("  the provider's own answer, whole:");
-    say!("{}", quoted(&mcp::serde_json::to_string_pretty(&record["response"]).unwrap_or_default()));
+    say!(
+        "{}",
+        quoted(&mcp::serde_json::to_string_pretty(&record["response"]).unwrap_or_default())
+    );
     if let Some(caption) = record["caption"].as_str() {
         say!("  stored as the caption:");
         say!("{}", quoted(caption));
@@ -270,7 +324,10 @@ fn a_picture_the_provider_refuses(f: &Fixtures) {
                 let said = item[named].as_str().unwrap_or("");
                 assert!(!said.is_empty(), "a failed row with no `{named}`: {item}");
             }
-            assert_eq!(item["needs_original"], false, "the parts were dropped: {item}");
+            assert_eq!(
+                item["needs_original"], false,
+                "the parts were dropped: {item}"
+            );
             say!(
                 "  ok - {} at step {}, parts kept. The provider said: {}",
                 item["class"].as_str().unwrap_or(""),
@@ -294,9 +351,15 @@ fn a_picture_the_provider_refuses(f: &Fixtures) {
     }
 
     // `lookup` must tell the same story afterwards, from the table and with no second ask.
-    let looked = conn.tool("lookup", json!({ "items": [{ "kind": fx.kind, "sha256": fx.sha256 }] }));
+    let looked = conn.tool(
+        "lookup",
+        json!({ "items": [{ "kind": fx.kind, "sha256": fx.sha256 }] }),
+    );
     let same = &looked["result"]["structuredContent"]["items"][0];
-    assert_eq!(same["state"], item["state"], "lookup disagrees with the caption reply: {same}");
+    assert_eq!(
+        same["state"], item["state"],
+        "lookup disagrees with the caption reply: {same}"
+    );
     say!("  ok - lookup tells the same story from the table");
 }
 
@@ -307,7 +370,10 @@ fn a_repeat_is_a_hit(f: &Fixtures) {
         let before = inspect_one(&mut conn, fx.kind, &fx.sha256);
         let hits_before = before["hits"].as_i64().expect("hits");
         let asks_before = before["asks"].as_i64().expect("asks");
-        let first_caption = before["caption"].as_str().expect("a caption already there").to_owned();
+        let first_caption = before["caption"]
+            .as_str()
+            .expect("a caption already there")
+            .to_owned();
 
         let reply = conn.tool("caption", json!({ "kind": fx.kind, "sha256": fx.sha256 }));
         assert_eq!(reply["result"]["isError"], false, "{}: {reply}", fx.kind);
@@ -338,7 +404,9 @@ fn a_repeat_is_a_hit(f: &Fixtures) {
 }
 
 fn a_race_by_path_then_by_hash(fx: &Fixture) {
-    say!("\n== two calls for a fresh file, close together: one by path, one right after by hash ==");
+    say!(
+        "\n== two calls for a fresh file, close together: one by path, one right after by hash =="
+    );
     let path = path_str(&fx.path);
     let kind = fx.kind;
     let sha256 = fx.sha256.clone();
@@ -356,20 +424,29 @@ fn a_race_by_path_then_by_hash(fx: &Fixture) {
             let mut conn = bare();
             conn.tool("caption", json!({ "kind": kind, "sha256": sha256 }))
         });
-        (a.join().expect("the path call"), b.join().expect("the hash call"))
+        (
+            a.join().expect("the path call"),
+            b.join().expect("the hash call"),
+        )
     });
 
     for (label, reply) in [("by path", &by_path), ("by hash", &by_hash)] {
         assert_eq!(reply["result"]["isError"], false, "{label}: {reply}");
         assert_eq!(
-            reply["result"]["structuredContent"]["state"],
-            "done",
+            reply["result"]["structuredContent"]["state"], "done",
             "{label} did not finish: {reply}"
         );
     }
-    let caption_a = by_path["result"]["structuredContent"]["caption"].as_str().unwrap_or("");
-    let caption_b = by_hash["result"]["structuredContent"]["caption"].as_str().unwrap_or("");
-    assert_eq!(caption_a, caption_b, "the two calls came back with different captions");
+    let caption_a = by_path["result"]["structuredContent"]["caption"]
+        .as_str()
+        .unwrap_or("");
+    let caption_b = by_hash["result"]["structuredContent"]["caption"]
+        .as_str()
+        .unwrap_or("");
+    assert_eq!(
+        caption_a, caption_b,
+        "the two calls came back with different captions"
+    );
     assert!(!caption_a.is_empty());
 
     let item = inspect_one(&mut bare(), fx.kind, &fx.sha256);
@@ -391,7 +468,10 @@ fn a_batch_reservation_and_a_pre_empting_caption(fx: &Fixture) {
     );
     assert_eq!(first["result"]["isError"], false, "{first}");
     let item = &first["result"]["structuredContent"]["items"][0];
-    assert_eq!(item["state"], "batched", "a fresh batch item did not read `batched`: {item}");
+    assert_eq!(
+        item["state"], "batched",
+        "a fresh batch item did not read `batched`: {item}"
+    );
     say!("  submitted - state is `batched`");
 
     let again = conn.tool(
@@ -409,7 +489,10 @@ fn a_batch_reservation_and_a_pre_empting_caption(fx: &Fixture) {
     let now = conn.tool("caption", json!({ "kind": fx.kind, "sha256": fx.sha256 }));
     assert_eq!(now["result"]["isError"], false, "{now}");
     let item = &now["result"]["structuredContent"];
-    assert_eq!(item["state"], "done", "caption did not take the reservation away: {item}");
+    assert_eq!(
+        item["state"], "done",
+        "caption did not take the reservation away: {item}"
+    );
     assert!(!item["caption"].as_str().unwrap_or("").is_empty());
     say!("  caption on the batched item - took the reservation away and answered `done`");
 }
@@ -475,7 +558,10 @@ fn admin() -> Conn {
 }
 
 fn inspect_one(conn: &mut Conn, kind: &str, sha256: &str) -> Value {
-    let reply = conn.tool("inspect", json!({ "items": [{ "kind": kind, "sha256": sha256 }] }));
+    let reply = conn.tool(
+        "inspect",
+        json!({ "items": [{ "kind": kind, "sha256": sha256 }] }),
+    );
     assert_eq!(reply["result"]["isError"], false, "{reply}");
     reply["result"]["structuredContent"]["items"][0].clone()
 }
@@ -521,9 +607,26 @@ impl Fixtures {
         std::fs::create_dir_all(&dir).expect("a scratch directory");
 
         let picture = |name: &str, color: &str| {
-            make(&dir, name, &["-f", "lavfi", "-i", &format!("color=c={color}:s=64x64"), "-frames:v", "1"])
+            make(
+                &dir,
+                name,
+                &[
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("color=c={color}:s=64x64"),
+                    "-frames:v",
+                    "1",
+                ],
+            )
         };
-        let tone = |name: &str, hz: u32| make(&dir, name, &["-f", "lavfi", "-i", &format!("sine=f={hz}:d=1")]);
+        let tone = |name: &str, hz: u32| {
+            make(
+                &dir,
+                name,
+                &["-f", "lavfi", "-i", &format!("sine=f={hz}:d=1")],
+            )
+        };
 
         let image = picture("image.jpg", "blue");
         let document = picture("document.jpg", "white");
@@ -531,9 +634,19 @@ impl Fixtures {
             &dir,
             "video.mkv",
             &[
-                "-f", "lavfi", "-i", "testsrc=d=2:s=320x240",
-                "-f", "lavfi", "-i", "sine=d=2",
-                "-c:v", "mpeg4", "-c:a", "libmp3lame", "-shortest",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=d=2:s=320x240",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=d=2",
+                "-c:v",
+                "mpeg4",
+                "-c:a",
+                "libmp3lame",
+                "-shortest",
             ],
         );
         let speech = tone("speech.mp3", 400);
@@ -561,13 +674,26 @@ impl Fixtures {
     }
 
     fn one_of_each_kind(&self) -> [&Fixture; 5] {
-        [&self.image, &self.document, &self.video, &self.speech, &self.music]
+        [
+            &self.image,
+            &self.document,
+            &self.video,
+            &self.speech,
+            &self.music,
+        ]
     }
 
     fn all(&self) -> Vec<&Fixture> {
         let mut every: Vec<&Fixture> = vec![
-            &self.image, &self.document, &self.video, &self.speech, &self.music,
-            &self.race, &self.slow, &self.batch_a, &self.batch_b,
+            &self.image,
+            &self.document,
+            &self.video,
+            &self.speech,
+            &self.music,
+            &self.race,
+            &self.slow,
+            &self.batch_a,
+            &self.batch_b,
         ];
         every.extend(&self.refused);
         every
@@ -608,7 +734,11 @@ fn sha256_of(path: &Path) -> String {
         .arg(path)
         .output()
         .expect("sha256sum runs");
-    assert!(out.status.success(), "sha256sum failed on {}", path.display());
+    assert!(
+        out.status.success(),
+        "sha256sum failed on {}",
+        path.display()
+    );
     String::from_utf8_lossy(&out.stdout)
         .split_whitespace()
         .next()

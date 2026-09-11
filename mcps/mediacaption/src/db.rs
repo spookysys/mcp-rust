@@ -357,8 +357,7 @@ pub fn parts_gone(kind: &str, sha256: &str) -> Result<(), String> {
 /// Every item in `state`, oldest first, for `list_work`.
 pub fn in_state(state: &str) -> Result<Vec<Row>, String> {
     with(|conn| {
-        let mut ask =
-            conn.prepare("SELECT * FROM item WHERE state = ?1 ORDER BY updated ASC")?;
+        let mut ask = conn.prepare("SELECT * FROM item WHERE state = ?1 ORDER BY updated ASC")?;
         let rows = ask.query_map((state,), read_row)?;
         rows.collect()
     })
@@ -422,8 +421,7 @@ pub fn open_batch_rows() -> Result<Vec<BatchRow>, String> {
 /// The open batches of one provider, by its stored spelling.
 pub fn open_of(provider: &str) -> Result<Vec<BatchRow>, String> {
     with(|conn| {
-        let mut ask =
-            conn.prepare("SELECT * FROM batch WHERE closed IS NULL AND provider = ?1")?;
+        let mut ask = conn.prepare("SELECT * FROM batch WHERE closed IS NULL AND provider = ?1")?;
         let rows = ask.query_map((provider,), read_batch)?;
         rows.collect()
     })
@@ -516,7 +514,16 @@ pub fn asked(
                              asked = ?8, answered = NULL, response = NULL, model_version = NULL,
                              asks = asks + 1, updated = ?8
              WHERE kind = ?1 AND sha256 = ?2",
-            (kind, sha256, provider, dialect, model, prompt, request, now()),
+            (
+                kind,
+                sha256,
+                provider,
+                dialect,
+                model,
+                prompt,
+                request,
+                now(),
+            ),
         )?;
         Ok(())
     })
@@ -594,7 +601,9 @@ pub fn submitted(
                                  step = NULL, class = NULL, error = NULL,
                                  asks = asks + 1, updated = ?9
                  WHERE kind = ?1 AND sha256 = ?2",
-                (kind, sha256, id, provider, dialect, &full, prompt, request, &moment),
+                (
+                    kind, sha256, id, provider, dialect, &full, prompt, request, &moment,
+                ),
             )?;
         }
         tx.commit()?;
