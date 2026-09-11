@@ -611,5 +611,64 @@ fn the_tools_that_need_a_real_site_work_against_one() {
     let still = answer(&mut page, "snapshot", json!({}));
     assert_eq!(still["title"], "First", "{still}");
 
+    // An app beside the browser. A second Chrome on a profile of its own stands in for an Electron
+    // app: it is started by name, its windows are tabs under that name, and a tool reaches one by
+    // id while the browser's tab stays where it was. Quitting it leaves the browser alone.
+    let chrome = std::fs::read_to_string(std::path::Path::new("/usr/bin/google-chrome"))
+        .map(|_| "/usr/bin/google-chrome")
+        .unwrap_or("/usr/bin/google-chrome-canary");
+    admin.text(
+        "set_app",
+        json!({ "name": "twin", "binary": chrome, "profile": profile("twin"), "headless": true }),
+    );
+    let apps = answer(&mut page, "apps", json!({}));
+    assert_eq!(apps["apps"][0]["app"], "twin", "{apps}");
+    assert_eq!(apps["apps"][0]["running"], false, "{apps}");
+
+    let started = answer(
+        &mut page,
+        "apps",
+        json!({ "action": "launch", "app": "twin" }),
+    );
+    assert_eq!(started["apps"][0]["running"], true, "{started}");
+    let both = answer(&mut page, "tabs", json!({}));
+    let twins: Vec<&mcp::Value> = both["tabs"]
+        .as_array()
+        .expect("the tabs")
+        .iter()
+        .filter(|tab| tab["app"] == "twin")
+        .collect();
+    assert_eq!(
+        twins.len(),
+        1,
+        "the app's window must be listed under its name: {both}"
+    );
+    assert!(
+        both["tabs"]
+            .as_array()
+            .expect("the tabs")
+            .iter()
+            .any(|tab| tab["app"] == "browser" && tab["tab"] == first.as_str()),
+        "the browser's tab must still be listed: {both}"
+    );
+    let in_app = twins[0]["tab"].as_str().expect("an id").to_owned();
+    let read = answer(&mut page, "snapshot", json!({ "tab": in_app }));
+    assert_eq!(
+        read["tab"], in_app,
+        "the snapshot must come from the app's tab: {read}"
+    );
+    let mine = answer(&mut page, "snapshot", json!({ "tab": first }));
+    assert_eq!(mine["title"], "First", "{mine}");
+
+    let stopped = answer(
+        &mut page,
+        "apps",
+        json!({ "action": "quit", "app": "twin" }),
+    );
+    assert_eq!(stopped["apps"][0]["running"], false, "{stopped}");
+    let left = answer(&mut page, "tabs", json!({}));
+    assert_eq!(left["tabs"].as_array().map(Vec::len), Some(1), "{left}");
+    admin.text("remove_app", json!({ "name": "twin" }));
+
     admin.text("stop_browser", json!({}));
 }

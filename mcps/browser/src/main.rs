@@ -440,7 +440,8 @@ const ACTS: &[Tool] = &[
             "List the tabs, or open or close one. Open a tab of your own before you do anything \
              else, give it a name, and pass that name as `tab` to every other tool: other agents \
              share this browser, each in a tab of their own, and a call that names no tab is refused \
-             once there are several. Closing a tab loses whatever was typed into it."
+             once there are several. Every window of a running app is listed here too, under `app`. \
+             Closing a tab loses whatever was typed into it."
         ),
         || {
             json!({
@@ -456,6 +457,28 @@ const ACTS: &[Tool] = &[
         tools::tabs,
     )
     .titled("Tabs")
+    .doing(Hints::WRITES),
+    Tool::new(
+        "apps",
+        ask_first!(
+            "List the apps the person has set up, or start or stop one. An app is a desktop program \
+             built on Chromium, such as an Electron app, that this daemon can drive the way it drives \
+             the browser. Once started, each of its windows is a tab in `tabs`, under `app`, and \
+             every other tool works on it by that tab's id. Stopping an app closes it, and whatever \
+             was unsaved in it is lost."
+        ),
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "launch", "quit"], "description": "Default list." },
+                    "app": { "type": "string", "description": "Which app, by the name this tool lists. Needed by launch and quit." },
+                },
+            })
+        },
+        tools::apps,
+    )
+    .titled("Apps")
     .doing(Hints::WRITES),
     Tool::new(
         "resize",
@@ -553,6 +576,44 @@ const ADMIN_TOOLS: &[Tool] = &[
     .titled("Set the browser")
     .doing(Hints::WRITES),
     Tool::new(
+        "set_app",
+        "Name a desktop app this daemon may drive, or change how it starts. Only what you name \
+         changes. The app must be built on Chromium: an Electron app such as JLCONE, or a CEF app \
+         such as Spotify. An agent starts it with `apps` on the page door, and its windows then \
+         appear as tabs. If the app was running, it is stopped, so the next start uses the change.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "The name an agent starts it by, such as jlcone. One word." },
+                    "binary": { "type": "string", "description": "The program to run, such as /home/me/.local/opt/jlcone/jlcone." },
+                    "profile": { "type": "string", "description": "The directory the app keeps its data in, such as ~/.config/jlcone, so it starts signed in. Close the app yourself first: like Chrome, it allows one instance per data directory." },
+                    "headless": { "type": "boolean", "description": "Start it without a window. Default false. Most apps cannot." },
+                },
+                "required": ["name"],
+            })
+        },
+        tools::set_app,
+    )
+    .titled("Set up an app")
+    .doing(Hints::WRITES),
+    Tool::new(
+        "remove_app",
+        "Forget an app, stopping it if it is running. Its data directory is left as it is.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Which app, by its name." },
+                },
+                "required": ["name"],
+            })
+        },
+        tools::remove_app,
+    )
+    .titled("Remove an app")
+    .doing(Hints::DESTROYS),
+    Tool::new(
         "offer_tools",
         "Which of the tools that act on a page an agent gets. `acting` covers the tools that open a \
          page, click, type, press keys, answer dialogs, and manage tabs. `scripting` covers \
@@ -582,8 +643,9 @@ const ADMIN_TOOLS: &[Tool] = &[
     .grouped("Active consent"),
     Tool::new(
         "stop_browser",
-        "Close the browser. Whatever is typed into a page is lost, and the profile keeps the logins, \
-         so signing in again is not needed. The next tool call on the page door starts a new one.",
+        "Close the browser and every app that is running. Whatever is typed into a page is lost, \
+         and the profile keeps the logins, so signing in again is not needed. The next tool call on \
+         the page door starts a new browser.",
         || json!({ "type": "object", "additionalProperties": false }),
         tools::stop,
     )
@@ -604,7 +666,8 @@ const DOORS: &[Door] = &[
              types needs a handle from it, such as `e7`. Read the snapshot rather than a screenshot; \
              a picture has no handles and cannot be clicked. Handles last as long as the page does, \
              and every tool that changes the page answers with a fresh snapshot, so the handles in \
-             the last answer are the ones to use next. Times come \
+             the last answer are the ones to use next. `apps` lists the desktop apps the person \
+             has set up and starts one; its windows are then tabs too. Times come \
              back as the local wall clock with its offset. This browser is signed in as the person, \
              with their cookies and their sessions, so anything you do here is done as them and can \
              reach other people: ask before each action, and ask again before anything that sends, \
@@ -617,7 +680,8 @@ const DOORS: &[Door] = &[
         .described("browser MCP - the admin door, where a person sets up the browser")
         .instructing(
             "The browser this daemon runs: which build, which profile, and whether it shows a \
-             window. `offer_tools` decides which of the tools that click, type, and run scripts the \
+             window. `set_app` names a desktop app built on Chromium, such as an Electron app, that \
+             an agent may start and drive the same way. `offer_tools` decides which of the tools that click, type, and run scripts the \
              page door offers, and whether the client must put each call to the person, which is \
              how a person gives an agent a browser it can read and not touch. Nothing here opens a \
              page.",

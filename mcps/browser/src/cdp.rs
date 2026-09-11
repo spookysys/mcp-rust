@@ -317,6 +317,8 @@ pub struct Tab {
     session: String,
     /// Chrome's id for the tab.
     pub target: String,
+    /// Which program the tab belongs to: the browser, or an app by its name.
+    pub app: String,
     /// What the caller that opened the tab called it, so it can name the tab by that instead of by
     /// Chrome's id. Chrome has no such thing: a tab's title is the page's, and changes with the page.
     pub name: Option<String>,
@@ -418,6 +420,7 @@ impl Cdp {
             cdp: self.clone(),
             session,
             target: target.to_owned(),
+            app: String::new(),
             name: None,
             events,
             refs: Mutex::new(Refs::new()),

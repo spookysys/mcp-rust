@@ -46,7 +46,14 @@ fn the_admin_door_sets_up_the_browser_and_reaches_no_page() {
 
     assert_eq!(
         tool_names(&mut admin),
-        ["sign_in", "set_browser", "offer_tools", "stop_browser"]
+        [
+            "sign_in",
+            "set_browser",
+            "set_app",
+            "remove_app",
+            "offer_tools",
+            "stop_browser"
+        ]
     );
 }
 
@@ -175,6 +182,7 @@ fn every_acting_tool_carries_the_consent_rule_and_no_read_does() {
         "press_key",
         "handle_dialog",
         "tabs",
+        "apps",
         "resize",
         "evaluate",
     ] {

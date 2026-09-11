@@ -478,6 +478,46 @@ pub fn tabs(ctx: &Ctx) -> Result<Out, String> {
     Ok(out.into())
 }
 
+/// List the apps, or start or stop one.
+pub fn apps(ctx: &Ctx) -> Result<Out, String> {
+    let doing = ctx.opt_str("action").unwrap_or("list");
+    let mut out = json!({});
+    if doing != "list" {
+        let name = ctx
+            .str("app")
+            .map_err(|_| format!("`{doing}` needs an `app`, by the name this tool lists"))?;
+        match doing {
+            "launch" => {
+                let started = config::launch(name)?;
+                out["did"] = json!(if started {
+                    format!("Started {name}. Its windows are in `tabs` now, under `app`: {name}.")
+                } else {
+                    format!("{name} was already running.")
+                });
+            }
+            "quit" => {
+                config::settings()?.app(name)?;
+                config::quit(name);
+                out["did"] = json!(format!("Stopped {name}."));
+            }
+            other => {
+                return Err(format!(
+                    "`{other}` is not something to do with an app: list, launch, or quit"
+                ));
+            }
+        }
+    }
+    let up = config::running();
+    let listed: Vec<Value> = config::settings()?
+        .apps
+        .keys()
+        .map(|name| json!({ "app": name, "running": up.contains(name) }))
+        .collect();
+    out["apps"] = json!(listed);
+    out["browser_running"] = json!(up.iter().any(|name| name == config::BROWSER));
+    Ok(out.into())
+}
+
 /// Answer a dialog the page has opened.
 pub fn handle_dialog(ctx: &Ctx) -> Result<Out, String> {
     let accept = ctx
@@ -542,6 +582,80 @@ pub fn set_browser(ctx: &Ctx) -> Result<Out, String> {
     .into())
 }
 
+/// Name an app, or change how it starts. An app whose settings changed is stopped, so the next
+/// start uses them.
+pub fn set_app(ctx: &Ctx) -> Result<Out, String> {
+    let name = ctx.str("name")?.trim().to_owned();
+    if name.is_empty() || name == config::BROWSER {
+        return Err(format!(
+            "`name` must be a word of its own, and not `{}`, which is the browser",
+            config::BROWSER
+        ));
+    }
+    let binary = ctx.opt_str("binary").map(PathBuf::from);
+    let profile = ctx.opt_str("profile").map(PathBuf::from);
+    let headless = ctx.args.get("headless").and_then(Value::as_bool);
+    if let Some(binary) = &binary
+        && !binary.exists()
+    {
+        return Err(format!("there is no {} on this machine", binary.display()));
+    }
+
+    let settings = config::save(|settings| {
+        let app = settings
+            .apps
+            .entry(name.clone())
+            .or_insert_with(|| config::App {
+                binary: PathBuf::new(),
+                profile: PathBuf::new(),
+                headless: false,
+            });
+        if let Some(binary) = binary {
+            app.binary = binary;
+        }
+        if let Some(profile) = profile {
+            app.profile = profile;
+        }
+        if let Some(headless) = headless {
+            app.headless = headless;
+        }
+    })?;
+    let app = settings.app(&name)?;
+    if app.binary.as_os_str().is_empty() {
+        return Err(format!(
+            "`{name}` has no `binary` yet. Name the program to run, such as \
+             /home/me/.local/opt/jlcone/jlcone."
+        ));
+    }
+    if app.profile.as_os_str().is_empty() {
+        return Err(format!(
+            "`{name}` has no `profile` yet. Name the directory the app keeps its data in, such as \
+             ~/.config/jlcone, so it starts signed in."
+        ));
+    }
+    mcp::changed(mcp::STATUS);
+    Ok(json!({
+        "app": name,
+        "binary": app.binary.display().to_string(),
+        "profile": app.profile.display().to_string(),
+        "headless": app.headless,
+        "note": "An agent starts it with `apps` on the page door. If it was running, it was stopped.",
+    })
+    .into())
+}
+
+/// Forget an app, stopping it if it is running.
+pub fn remove_app(ctx: &Ctx) -> Result<Out, String> {
+    let name = ctx.str("name")?.to_owned();
+    config::settings()?.app(&name)?;
+    config::save(|settings| {
+        settings.apps.remove(&name);
+    })?;
+    config::quit(&name);
+    mcp::changed(mcp::STATUS);
+    Ok(format!("`{name}` is forgotten, and stopped if it was running.").into())
+}
+
 /// Change the switches for the tools that act on a page. The lib announces the changed tool list to
 /// the page door's connections on its own.
 pub fn offer_tools(ctx: &Ctx) -> Result<Out, String> {
@@ -566,11 +680,15 @@ pub fn sign_in(ctx: &Ctx) -> Result<Out, String> {
     .into())
 }
 
-/// Close the browser. The next page tool starts a new one.
+/// Close the browser and every app. The next page tool starts a new browser.
 pub fn stop(_: &Ctx) -> Result<Out, String> {
     config::stop();
     mcp::changed(mcp::STATUS);
-    Ok("The browser is closed. The next tool call on the page door starts a new one.".into())
+    Ok(
+        "The browser and every app are closed. The next tool call on the page door starts a new \
+        browser."
+            .into(),
+    )
 }
 
 // ---- shared ---------------------------------------------------------------------------------------

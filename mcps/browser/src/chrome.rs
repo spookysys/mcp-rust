@@ -11,20 +11,40 @@
 //! done once stay done.
 //!
 //! The port is not chosen; Chrome is asked for any free one with `--remote-debugging-port=0` and
-//! writes back which it took. A fixed port is a fight with whatever else on the machine wants it, and
-//! it lets any other program on this machine drive the browser. Port 0 means the number is known only
-//! to whoever can read the profile directory, which is this user.
+//! says which it took. A fixed port is a fight with whatever else on the machine wants it, and it lets
+//! any other program on this machine drive the browser. Port 0 means the number is known only to
+//! whoever can read the program's stderr, which is this daemon.
+//!
+//! The answer is read from stderr, where every Chromium prints one line, `DevTools listening on
+//! ws://...`. Chrome also writes a `DevToolsActivePort` file into its profile, and that was read
+//! before, but a CEF app such as Spotify ignores `--user-data-dir` and writes the file into a directory
+//! of its own choosing. The stderr line is the one answer every one of them gives.
 
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
 use std::time::{Duration, Instant};
 
-use crate::config::Settings;
+/// What to start, and how.
+pub struct Launch<'a> {
+    pub binary: &'a Path,
+    /// Passed as `--user-data-dir`. Chrome and Electron keep their profile there; the pid file this
+    /// daemon writes goes there whatever the program does with the flag.
+    pub profile: &'a Path,
+    pub headless: bool,
+    /// The window size, and with it a blank first page. A browser gets both; an app gets neither,
+    /// because it opens its own windows at the size it chose.
+    pub size: Option<(u32, u32)>,
+}
 
-/// How long to wait for Chrome to write its port file. A cold start with a large profile takes a few
-/// seconds; longer than this and something is wrong that waiting will not fix.
+/// How long to wait for the program to say which port it took. A cold start with a large profile takes
+/// a few seconds; longer than this and something is wrong that waiting will not fix.
 const PATIENCE: Duration = Duration::from_secs(30);
+
+/// What every Chromium prints to stderr once its DevTools endpoint is listening.
+const LISTENING: &str = "DevTools listening on ws://";
 
 /// Where a daemon records the browser it started, inside the profile that browser is using.
 ///
@@ -45,8 +65,8 @@ pub struct Chrome {
 
 impl Chrome {
     /// Start Chrome and wait until it says which port it took.
-    pub fn launch(settings: &Settings) -> Result<Chrome, String> {
-        let profile = &settings.profile;
+    pub fn launch(launch: &Launch) -> Result<Chrome, String> {
+        let profile = launch.profile;
         std::fs::create_dir_all(profile).map_err(|e| {
             format!(
                 "cannot make the browser profile at {}: {e}",
@@ -57,12 +77,7 @@ impl Chrome {
         // Anything the last daemon left running has to go before Chrome will start here at all.
         reclaim(profile);
 
-        // A port file left by a previous Chrome would be read as this one's, and every command would
-        // go to a port nothing is listening on any more.
-        let port_file = profile.join("DevToolsActivePort");
-        let _ = std::fs::remove_file(&port_file);
-
-        let mut command = Command::new(&settings.binary);
+        let mut command = Command::new(launch.binary);
         command
             .arg("--remote-debugging-port=0")
             .arg(format!("--user-data-dir={}", profile.display()))
@@ -70,60 +85,72 @@ impl Chrome {
             // profile. Nobody is watching this window when it starts, so nobody would answer.
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
-            .arg(format!(
-                "--window-size={},{}",
-                settings.width, settings.height
-            ))
-            .arg("about:blank")
             .stdin(Stdio::null())
-            // Chrome is talkative on stderr. It goes to the journal with the daemon's own records,
-            // which is where a person looks when the browser will not start.
             .stdout(Stdio::null())
+            // Read for the one line that names the port, then passed on to the journal with the
+            // daemon's own records, which is where a person looks when the browser will not start.
+            .stderr(Stdio::piped())
             // Its own process group, so one signal reaches the browser and every process it starts.
             // Chrome runs a zygote, a GPU process, and one renderer per tab, and killing the browser
             // alone leaves those behind.
             .process_group(0);
-        if settings.headless {
+        if let Some((width, height)) = launch.size {
+            command
+                .arg(format!("--window-size={width},{height}"))
+                .arg("about:blank");
+        }
+        if launch.headless {
             command.arg("--headless=new");
         }
 
-        let child = command.spawn().map_err(|e| {
+        let mut child = command.spawn().map_err(|e| {
             format!(
-                "cannot start {}: {e}. Set another browser with `set_browser` on the admin door.",
-                settings.binary.display()
+                "cannot start {}: {e}. Set another program with `set_browser` or `set_app` on the \
+                 admin door.",
+                launch.binary.display()
             )
         })?;
         // Written before the wait below, so a daemon that dies during a slow start still leaves the
         // note that lets the next one clean up.
         let _ = std::fs::write(profile.join(PID_FILE), child.id().to_string());
+        let announced = relay(
+            child
+                .stderr
+                .take()
+                .ok_or("the program's stderr was not piped")?,
+        );
 
         let mut chrome = Chrome {
             child,
-            profile: profile.clone(),
+            profile: profile.to_path_buf(),
             port: 0,
             path: String::new(),
         };
 
-        let (port, path) = chrome.wait_for_port(&port_file)?;
+        let (port, path) = chrome.wait_for_port(&announced)?;
         chrome.port = port;
         chrome.path = path;
         Ok(chrome)
     }
 
-    /// Wait for the two lines Chrome writes once its DevTools endpoint is listening.
-    ///
-    /// The file is the only answer Chrome gives. It holds the port on the first line and the browser's
-    /// own WebSocket path on the second, so reading it is also what removes the need to ask over HTTP.
-    fn wait_for_port(&mut self, port_file: &Path) -> Result<(u16, String), String> {
+    /// Wait for the program to say which port it took.
+    fn wait_for_port(
+        &mut self,
+        announced: &Receiver<(u16, String)>,
+    ) -> Result<(u16, String), String> {
         let deadline = Instant::now() + PATIENCE;
         loop {
-            // A Chrome that has already exited will never write the file, and the exit code says more
-            // than "timed out" would.
-            if let Ok(Some(status)) = self.child.try_wait() {
+            // A program that has failed will never say, and the exit code says more than "timed
+            // out" would. An exit with status 0 is not that: Spotify's launcher is a script that
+            // starts the real program in the background and exits at once, and the real program
+            // still holds the pipe, so its line is still on the way.
+            if let Ok(Some(status)) = self.child.try_wait()
+                && !status.success()
+            {
                 // Chrome allows one process per profile and stops rather than corrupt one. It is the
                 // likeliest reason a launch fails here, and its own exit code says nothing, so the
                 // lock file is what turns "it stopped" into something a person can act on.
-                let held = port_file.with_file_name("SingletonLock").exists();
+                let held = self.profile.join("SingletonLock").exists();
                 return Err(if held {
                     "another Chrome is already using this profile, and Chrome allows only one. \
                      Close that window, or give this daemon a profile of its own with `set_browser` \
@@ -136,15 +163,17 @@ impl Chrome {
                     )
                 });
             }
-            if let Ok(said) = std::fs::read_to_string(port_file) {
-                let mut lines = said.lines();
-                // Chrome writes the two lines separately, so a read can land between them.
-                if let (Some(port), Some(path)) = (lines.next(), lines.next())
-                    && let Ok(port) = port.trim().parse::<u16>()
-                    && !path.trim().is_empty()
-                {
-                    return Ok((port, path.trim().to_owned()));
+            match announced.recv_timeout(Duration::from_millis(20)) {
+                Ok(found) => return Ok(found),
+                // Every holder of the pipe has closed it without the line, so nothing will say.
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(
+                        "the program stopped before it opened its DevTools port. The \
+                                journal has what it printed."
+                            .to_owned(),
+                    );
                 }
+                Err(RecvTimeoutError::Timeout) => {}
             }
             if Instant::now() >= deadline {
                 let _ = self.child.kill();
@@ -153,9 +182,36 @@ impl Chrome {
                     PATIENCE.as_secs()
                 ));
             }
-            std::thread::sleep(Duration::from_millis(20));
         }
     }
+}
+
+/// Pass the program's stderr on to ours, and send back the port and path from the one line that
+/// names them.
+///
+/// A thread, because the program keeps printing for as long as it runs and somebody has to keep
+/// reading, or the pipe fills and the program blocks on its next line. The thread ends when the
+/// program closes its stderr, which is when it exits.
+fn relay(stderr: std::process::ChildStderr) -> Receiver<(u16, String)> {
+    let (tx, rx) = sync_channel(1);
+    std::thread::spawn(move || {
+        let mut tx = Some(tx);
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if let Some(rest) = line.trim().strip_prefix(LISTENING)
+                && let Some(sender) = tx.take()
+            {
+                // `127.0.0.1:44465/devtools/browser/<uuid>`: the port up to the first slash, the
+                // path from it.
+                let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+                if let Some(port) = host.rsplit(':').next().and_then(|p| p.parse().ok()) {
+                    let _ = sender.send((port, path.to_owned()));
+                }
+            }
+            let mut ours = std::io::stderr().lock();
+            let _ = writeln!(ours, "{line}");
+        }
+    });
+    rx
 }
 
 impl Drop for Chrome {
@@ -182,34 +238,64 @@ impl Drop for Chrome {
 /// with Chrome's own refusal, which reads as a bug in this daemon and is not one. So a launch begins
 /// by clearing up after the launch before it.
 ///
-/// Only a process that is certainly ours is killed, and the test is deliberately strict: it has to be
-/// the pid we wrote down, and its command line has to name both this profile and the debugging port
-/// that only we ask for. A person's own Chrome has neither, and a pid that has since been reused for
-/// something else has neither. Killing a window somebody was working in would be far worse than
-/// failing to start.
+/// Only a group that is certainly ours is killed, and the test is deliberately strict: it has to be
+/// the group we wrote down, and a process in it has to have a command line that names both this
+/// profile and the debugging port that only we ask for. A person's own Chrome has neither, and a
+/// group id that has since been reused for something else has neither. Killing a window somebody
+/// was working in would be far worse than failing to start.
+///
+/// The group, not the pid we wrote down: that pid is the process we started, and for Spotify that
+/// is a launcher script that has long since exited, while the program it started lives on in the
+/// same group.
 fn reclaim(profile: &Path) {
     let record = profile.join(PID_FILE);
-    let pid = std::fs::read_to_string(&record)
+    let group = std::fs::read_to_string(&record)
         .ok()
         .and_then(|said| said.trim().parse::<u32>().ok());
-    let Some(pid) = pid else {
+    let Some(group) = group else {
         let _ = std::fs::remove_file(&record);
         return;
     };
 
-    let arguments = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-    let arguments = String::from_utf8_lossy(&arguments).replace('\0', " ");
-    let ours = arguments.contains("--remote-debugging-port=0")
-        && arguments.contains(&profile.display().to_string());
-    if ours {
-        kill_group(pid);
+    let marker = profile.display().to_string();
+    let ours = || {
+        in_group(group).into_iter().any(|pid| {
+            let arguments = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            let arguments = String::from_utf8_lossy(&arguments).replace('\0', " ");
+            arguments.contains("--remote-debugging-port=0") && arguments.contains(&marker)
+        })
+    };
+    if ours() {
+        kill_group(group);
         // Chrome gives up the profile as it goes, and the launch about to happen needs that done.
         let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline && Path::new(&format!("/proc/{pid}")).exists() {
+        while Instant::now() < deadline && !in_group(group).is_empty() {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
     let _ = std::fs::remove_file(&record);
+}
+
+/// The processes in the group `group` leads, read from `/proc`.
+fn in_group(group: u32) -> Vec<u32> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|pid| {
+            // The fifth field of `stat` is the group. The second is the name in parentheses and may
+            // hold spaces, so the fields are counted from after its closing one.
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|stat| {
+                    let after = &stat[stat.rfind(')')? + 1..];
+                    after.split_whitespace().nth(2)?.parse::<u32>().ok()
+                })
+                == Some(group)
+        })
+        .collect()
 }
 
 /// Kill every process in the group `pid` leads.
@@ -239,8 +325,7 @@ fn kill_group(pid: u32) {
 /// `reclaim` exists: we only kill what we can prove is ours, and a browser with no debugging port is
 /// indistinguishable from the one the person opened themselves. A window left open holds the profile,
 /// and the launch that meets it says so in words.
-pub fn plain(settings: &Settings, open: &str) -> Result<Child, String> {
-    let profile = &settings.profile;
+pub fn plain(binary: &Path, profile: &Path, open: &str) -> Result<Child, String> {
     std::fs::create_dir_all(profile).map_err(|e| {
         format!(
             "cannot make the browser profile at {}: {e}",
@@ -249,7 +334,7 @@ pub fn plain(settings: &Settings, open: &str) -> Result<Child, String> {
     })?;
     reclaim(profile);
 
-    Command::new(&settings.binary)
+    Command::new(binary)
         .arg(format!("--user-data-dir={}", profile.display()))
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
@@ -258,7 +343,7 @@ pub fn plain(settings: &Settings, open: &str) -> Result<Child, String> {
         .stdout(Stdio::null())
         .process_group(0)
         .spawn()
-        .map_err(|e| format!("cannot start {}: {e}", settings.binary.display()))
+        .map_err(|e| format!("cannot start {}: {e}", binary.display()))
 }
 
 /// Kill every process in the group `pid` leads. Public so the sign-in window can be closed the same

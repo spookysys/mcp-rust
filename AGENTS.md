@@ -75,9 +75,9 @@ Cockpit page connects to a socket directly, with no `mcpcat`, and by convention 
 - `mcps/gdrive/` - files on Google Drive and cells in a Google spreadsheet. Nothing is mirrored either.
   Drive v3 and Sheets v4 are JSON over HTTPS with a bearer token, so there is no client library and
   nothing generated: `api.rs` is nine requests.
-- `mcps/browser/` - one Chrome window this machine owns, driven over the DevTools Protocol. It is the
-  one backend here that runs another program, so it also owns that program's life: see *A browser is a
-  process* below.
+- `mcps/browser/` - one Chrome window this machine owns, and beside it the desktop apps a person has
+  named, all driven over the DevTools Protocol. It is the one backend here that runs other programs,
+  so it also owns their lives: see *A browser is a process* below.
 - `mcps/<name>/` - `src/`, `deploy/` (the `.service` + `env.example`), `tests/`. Its views live in
   `ui/<name>/`.
 - `ui/` - one Bun source tree, built into one Cockpit package per MCP. A backend under `mcps/` has
@@ -575,9 +575,9 @@ a backend makes you decide. `mcps/browser` does not ask: it speaks to Chrome on 
 encoder would be a megabyte for twenty lines.
 
 `mcps/browser` also reaches two programs outside this workspace, and both are worth naming here. It
-runs **Chrome** and speaks its DevTools Protocol, which is the whole point of it. An Electron app
-speaks it too, so `set_browser` can point the daemon at one and its windows become the tabs; Firefox
-and LibreWolf do not, so this backend cannot drive them. And it stops a
+runs **Chrome** and speaks its DevTools Protocol, which is the whole point of it. An Electron or CEF
+app speaks it too, so `set_app` names one, an agent starts it beside the browser, and its windows
+become tabs; Firefox and LibreWolf do not, so this backend cannot drive them. And it stops a
 browser through **`kill`**, because sending a signal to a process group needs `libc` and this workspace
 does not build it. That is the same trade `mcp::secret` makes when it reaches the keyring through
 `secret-tool`.
