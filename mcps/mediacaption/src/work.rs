@@ -170,7 +170,7 @@ fn wait_free(key: &str, stop: &dyn Fn() -> bool) {
 
 fn item_claimed(kind: &str, sha256: &str) -> bool {
     let key = item_key(kind, sha256);
-    mcp::lock(&HELD, "the claims").iter().any(|k| *k == key)
+    mcp::lock(&HELD, "the claims").contains(&key)
 }
 
 // ---- the registry of live batch calls --------------------------------------------------------------
@@ -200,7 +200,9 @@ impl Drop for BatchCall {
 }
 
 fn reservation_live(id: &str) -> bool {
-    mcp::lock(&CALLS, "the batch calls").iter().any(|c| *c == id)
+    mcp::lock(&CALLS, "the batch calls")
+        .iter()
+        .any(|c| *c == id)
 }
 
 // ---- naming an item --------------------------------------------------------------------------------
@@ -248,8 +250,11 @@ pub fn named(value: &Value, takes_path: bool) -> Result<Named, String> {
     Ok(Named { kind, path, sha256 })
 }
 
+/// One item of a list call, and whether it can be worked on: `Err` names what is wrong with it.
+pub type Checked = (Named, Result<(), String>);
+
 /// The items of a list call, or a refusal naming what is wrong with the list as a whole.
-pub fn items_of(ctx: &Ctx, takes_path: bool) -> Result<Vec<(Named, Result<(), String>)>, String> {
+pub fn items_of(ctx: &Ctx, takes_path: bool) -> Result<Vec<Checked>, String> {
     let list = ctx
         .args
         .get("items")
@@ -355,34 +360,32 @@ pub fn reply(row: Option<&mut db::Row>, kind: &str, sha256: &str, path: Option<&
             if let Some(asked) = &row.asked {
                 out["since"] = wire_time(asked);
             }
-            if parts {
-                if let Some(expires) = &row.expires {
-                    out["expires"] = wire_time(expires);
-                }
+            if parts && let Some(expires) = &row.expires {
+                out["expires"] = wire_time(expires);
             }
             // The last poll of its batch may have failed; the item carries that, so a person sees
             // a bad key instead of an item stuck for no reason.
-            if let Some(batch) = &row.batch {
-                if let Ok(Some(brow)) = db::batch_row(batch) {
-                    if let Some(problem) = brow.problem {
-                        out["problem"] = json!(problem);
-                    }
-                }
+            if let Some(batch) = &row.batch
+                && let Ok(Some(brow)) = db::batch_row(batch)
+                && let Some(problem) = brow.problem
+            {
+                out["problem"] = json!(problem);
             }
         }
         "failed" => {
             out["state"] = json!("failed");
             out["needs_original"] = json!(!parts);
-            for (key, value) in [("class", &row.class), ("step", &row.step), ("error", &row.error)]
-            {
+            for (key, value) in [
+                ("class", &row.class),
+                ("step", &row.step),
+                ("error", &row.error),
+            ] {
                 if let Some(value) = value {
                     out[key] = json!(value);
                 }
             }
-            if parts {
-                if let Some(expires) = &row.expires {
-                    out["expires"] = wire_time(expires);
-                }
+            if parts && let Some(expires) = &row.expires {
+                out["expires"] = wire_time(expires);
             }
         }
         // A `prepared` row: reserved by a live call means a submit is coming; a dead reservation
@@ -397,10 +400,8 @@ pub fn reply(row: Option<&mut db::Row>, kind: &str, sha256: &str, path: Option<&
                 out["class"] = json!("transient");
                 out["step"] = json!("submit");
                 out["error"] = json!("the call that prepared it ended before sending");
-                if parts {
-                    if let Some(expires) = &row.expires {
-                        out["expires"] = wire_time(expires);
-                    }
+                if parts && let Some(expires) = &row.expires {
+                    out["expires"] = wire_time(expires);
                 }
             }
         }
@@ -544,7 +545,9 @@ fn parts_from_record(row: &db::Row) -> Result<Vec<prepare::Part>, String> {
         .as_deref()
         .and_then(|text| mcp::serde_json::from_str(text).ok())
         .ok_or("the row records no parts")?;
-    let list = recorded.as_array().ok_or("the parts record is not a list")?;
+    let list = recorded
+        .as_array()
+        .ok_or("the parts record is not a list")?;
     let mut parts = Vec::new();
     for entry in list {
         let name = entry["name"]
@@ -640,7 +643,11 @@ fn ask_within(
 /// Ask the `immediate` model for one item whose parts are on disk, with the item's claim held by
 /// the caller. Records the attempt, stores the outcome, answers the fresh row, and deletes the
 /// parts right after a caption lands.
-fn ask_immediate(kind: &'static prepare::Kind, sha256: &str, path: Option<&str>) -> Result<Value, String> {
+fn ask_immediate(
+    kind: &'static prepare::Kind,
+    sha256: &str,
+    path: Option<&str>,
+) -> Result<Value, String> {
     let (provider, model) = match settings::slot("immediate") {
         Ok(chosen) => chosen,
         Err(e) => {
@@ -670,7 +677,12 @@ fn ask_immediate(kind: &'static prepare::Kind, sha256: &str, path: Option<&str>)
             dialect::Dialect::Gemini => {
                 let (_, scrubbed) = gemini::request(&dir, &parts, &prompt)?;
                 db::asked(
-                    kind.name, sha256, &provider.provider, &provider.dialect, &full, &prompt,
+                    kind.name,
+                    sha256,
+                    &provider.provider,
+                    &provider.dialect,
+                    &full,
+                    &prompt,
                     &scrubbed.to_string(),
                 )
                 .map_err(Failure::transient)?;
@@ -679,7 +691,12 @@ fn ask_immediate(kind: &'static prepare::Kind, sha256: &str, path: Option<&str>)
             dialect::Dialect::OpenAi => {
                 let (_, scrubbed) = openai::request(&dir, &parts, &prompt, &model)?;
                 db::asked(
-                    kind.name, sha256, &provider.provider, &provider.dialect, &full, &prompt,
+                    kind.name,
+                    sha256,
+                    &provider.provider,
+                    &provider.dialect,
+                    &full,
+                    &prompt,
                     &scrubbed.to_string(),
                 )
                 .map_err(Failure::transient)?;
@@ -709,8 +726,17 @@ fn ask_immediate(kind: &'static prepare::Kind, sha256: &str, path: Option<&str>)
             failure.class,
             failure.message
         );
-        let body = failure.body.as_ref().map(|body| scrub_nulls(body.clone()).to_string());
-        db::ask_failed(kind.name, sha256, failure.class, &failure.message, body.as_deref())?;
+        let body = failure
+            .body
+            .as_ref()
+            .map(|body| scrub_nulls(body.clone()).to_string());
+        db::ask_failed(
+            kind.name,
+            sha256,
+            failure.class,
+            &failure.message,
+            body.as_deref(),
+        )?;
     }
     let mut row = db::item(kind.name, sha256)?;
     Ok(reply(row.as_mut(), kind.name, sha256, path))
@@ -944,16 +970,14 @@ pub fn lookup(ctx: &Ctx) -> Result<Out, String> {
             continue;
         }
         let mut row = db::item(named.kind.name, sha256)?;
-        if let Some(row) = &row {
-            if row.state == "batched" {
-                if let Some(id) = &row.batch {
-                    if let Some(brow) = db::batch_row(id)? {
-                        if brow.closed.is_none() && !batches.iter().any(|b| b.id == brow.id) {
-                            batches.push(brow);
-                        }
-                    }
-                }
-            }
+        if let Some(row) = &row
+            && row.state == "batched"
+            && let Some(id) = &row.batch
+            && let Some(brow) = db::batch_row(id)?
+            && brow.closed.is_none()
+            && !batches.iter().any(|b| b.id == brow.id)
+        {
+            batches.push(brow);
         }
         replies.push(match row.as_mut().filter(|r| r.state == "done") {
             Some(row) => {
@@ -1017,7 +1041,11 @@ pub fn inspect(ctx: &Ctx) -> Result<Out, String> {
                 out[key] = json!(value);
             }
         }
-        for (key, value) in [("hits", row.hits), ("asks", row.asks), ("failures", row.failures)] {
+        for (key, value) in [
+            ("hits", row.hits),
+            ("asks", row.asks),
+            ("failures", row.failures),
+        ] {
             out[key] = json!(value);
         }
         for (key, value) in [("asked", &row.asked), ("answered", &row.answered)] {
@@ -1025,12 +1053,12 @@ pub fn inspect(ctx: &Ctx) -> Result<Out, String> {
                 out[key] = wire_time(time);
             }
         }
-        if let Some(batch) = &row.batch {
-            if let Some(brow) = db::batch_row(batch)? {
-                out["submitted"] = wire_time(&brow.submitted);
-                if let Some(closed) = &brow.closed {
-                    out["collected"] = wire_time(closed);
-                }
+        if let Some(batch) = &row.batch
+            && let Some(brow) = db::batch_row(batch)?
+        {
+            out["submitted"] = wire_time(&brow.submitted);
+            if let Some(closed) = &brow.closed {
+                out["collected"] = wire_time(closed);
             }
         }
         replies.push(out);
@@ -1103,18 +1131,19 @@ fn caption_now(ctx: &Ctx) -> Result<Out, String> {
         Some(given) => given
             .as_f64()
             .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
-            .ok_or("`wait` must be a number of seconds, 0 or more; 0 waits for as long as it takes")?,
+            .ok_or(
+                "`wait` must be a number of seconds, 0 or more; 0 waits for as long as it takes",
+            )?,
     };
     let wait = (seconds > 0.0).then(|| Duration::from_secs_f64(seconds));
 
     // A hash is trusted for a hit: the row is looked up before any file is opened.
-    if let Some(sha256) = &named.sha256 {
-        if let Some(mut row) = db::item(kind.name, sha256)? {
-            if row.state == "done" {
-                journal::info!("caption kind={} sha256={sha256} hit", kind.name);
-                return Ok(served(&mut row, named.path.as_deref())?.into());
-            }
-        }
+    if let Some(sha256) = &named.sha256
+        && let Some(mut row) = db::item(kind.name, sha256)?
+        && row.state == "done"
+    {
+        journal::info!("caption kind={} sha256={sha256} hit", kind.name);
+        return Ok(served(&mut row, named.path.as_deref())?.into());
     }
 
     // Resolve the hash, checking a given one against the file, and remembering the file's shape
@@ -1125,12 +1154,12 @@ fn caption_now(ctx: &Ctx) -> Result<Out, String> {
                 .ok()
                 .and_then(|m| Some((m.len(), m.modified().ok()?)));
             let computed = hash_file(path, stop)?;
-            if let Some(given) = &named.sha256 {
-                if *given != computed {
-                    return Err(format!(
-                        "the file at {path} hashes to {computed}, not {given}: the wrong file, or it changed"
-                    ));
-                }
+            if let Some(given) = &named.sha256
+                && *given != computed
+            {
+                return Err(format!(
+                    "the file at {path} hashes to {computed}, not {given}: the wrong file, or it changed"
+                ));
             }
             (computed, watched)
         }
@@ -1159,24 +1188,24 @@ fn caption_now(ctx: &Ctx) -> Result<Out, String> {
                 // last 60 s, poll it in line; a finished batch is collected and its caption
                 // reported, paid for once. A batch another call is polling is about to be stored:
                 // release the claim, wait for that poll, and read the row again.
-                if let Some(brow) = brow {
-                    if brow.polled < ago(POLL_SECONDS) {
-                        match try_claim(&poll_key(&brow.provider)) {
-                            Some(polling) => {
-                                journal::debug!("caption polls batch={} in line", brow.id);
-                                poll_one(&brow.provider);
-                                drop(polling);
-                                let mut fresh = db::item(kind.name, &sha256)?;
-                                if let Some(done) = fresh.as_mut().filter(|r| r.state == "done") {
-                                    return Ok(served(done, path)?.into());
-                                }
-                                row = fresh;
+                if let Some(brow) = brow
+                    && brow.polled < ago(POLL_SECONDS)
+                {
+                    match try_claim(&poll_key(&brow.provider)) {
+                        Some(polling) => {
+                            journal::debug!("caption polls batch={} in line", brow.id);
+                            poll_one(&brow.provider);
+                            drop(polling);
+                            let mut fresh = db::item(kind.name, &sha256)?;
+                            if let Some(done) = fresh.as_mut().filter(|r| r.state == "done") {
+                                return Ok(served(done, path)?.into());
                             }
-                            None => {
-                                drop(held);
-                                wait_free(&poll_key(&brow.provider), &stop);
-                                continue;
-                            }
+                            row = fresh;
+                        }
+                        None => {
+                            drop(held);
+                            wait_free(&poll_key(&brow.provider), &stop);
+                            continue;
                         }
                     }
                 }
@@ -1184,7 +1213,7 @@ fn caption_now(ctx: &Ctx) -> Result<Out, String> {
                 // the parts are gone and a path was given; with neither, the row as it is. The
                 // open batch keeps running, and its answer is skipped later because the row is
                 // done.
-                let held_parts = row.as_mut().map(|r| parts_present(r)).unwrap_or(false);
+                let held_parts = row.as_mut().map(parts_present).unwrap_or(false);
                 if !held_parts {
                     match path {
                         Some(path) => {
@@ -1212,7 +1241,7 @@ fn caption_now(ctx: &Ctx) -> Result<Out, String> {
                     );
                     db::take_reservation(kind.name, &sha256)?;
                 }
-                let held_parts = row.as_mut().map(|r| parts_present(r)).unwrap_or(false);
+                let held_parts = row.as_mut().map(parts_present).unwrap_or(false);
                 if !held_parts {
                     let Some(path) = path else {
                         // By hash alone with nothing behind it: the row as it is says what to do.
@@ -1262,17 +1291,17 @@ pub fn batch(ctx: &Ctx) -> Result<Out, String> {
                     .and_then(|m| Some((m.len(), m.modified().ok()?)));
                 match hash_file(path, stop) {
                     Ok(computed) => {
-                        if let Some(given) = &named.sha256 {
-                            if *given != computed {
-                                replies[i] = Some(refused(
-                                    &named,
-                                    "hash",
-                                    format!(
-                                        "the file at {path} hashes to {computed}, not {given}: the wrong file, or it changed"
-                                    ),
-                                ));
-                                continue;
-                            }
+                        if let Some(given) = &named.sha256
+                            && *given != computed
+                        {
+                            replies[i] = Some(refused(
+                                &named,
+                                "hash",
+                                format!(
+                                    "the file at {path} hashes to {computed}, not {given}: the wrong file, or it changed"
+                                ),
+                            ));
+                            continue;
                         }
                         (computed, watched)
                     }
@@ -1315,12 +1344,17 @@ pub fn batch(ctx: &Ctx) -> Result<Out, String> {
             }
             Some("batched") => {
                 step(&format!("{shown}: already batched"));
-                replies[i] = Some(reply(row.as_mut(), kind.name, &sha256, named.path.as_deref()));
+                replies[i] = Some(reply(
+                    row.as_mut(),
+                    kind.name,
+                    &sha256,
+                    named.path.as_deref(),
+                ));
             }
             _ => {
                 // Prepared (live or dead), failed with parts, or new with a path: reserve it for
                 // this call. Without parts and without a path, the row as it is.
-                let held_parts = row.as_mut().map(|r| parts_present(r)).unwrap_or(false);
+                let held_parts = row.as_mut().map(parts_present).unwrap_or(false);
                 if !held_parts {
                     let Some(path) = named.path.as_deref() else {
                         replies[i] = Some(reply(row.as_mut(), kind.name, &sha256, None));
@@ -1404,8 +1438,15 @@ fn submit_pending(
 
     // Claim and re-read each row, and build the request for what is still ours.
     let mut claims = Vec::new();
-    let mut outgoing: Vec<(usize, &'static prepare::Kind, String, String, Value, Value, usize)> =
-        Vec::new();
+    let mut outgoing: Vec<(
+        usize,
+        &'static prepare::Kind,
+        String,
+        String,
+        Value,
+        Value,
+        usize,
+    )> = Vec::new();
     let all = settings::all()?;
     for (i, kind, sha256) in pending {
         let Some(held) = claim(&item_key(kind.name, &sha256), &stop) else {
@@ -1563,7 +1604,10 @@ pub fn startup_walk() {
         let keep = match db::item(kind, sha256) {
             Ok(Some(row)) => {
                 row.state != "done"
-                    && row.expires.as_deref().is_some_and(|e| e > db::now().as_str())
+                    && row
+                        .expires
+                        .as_deref()
+                        .is_some_and(|e| e > db::now().as_str())
             }
             Ok(None) => false,
             // A table that will not answer is no reason to delete somebody's parts.

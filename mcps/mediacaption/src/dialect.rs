@@ -72,7 +72,7 @@ impl Failure {
 fn class_of(status: u16) -> &'static str {
     match status {
         408 | 429 | 500..=504 | 529 => "transient",
-        401 | 402 | 403 | 404 => "blocked",
+        401..=404 => "blocked",
         _ => "rejected",
     }
 }
@@ -150,15 +150,16 @@ impl Wire {
         let dialect = Dialect::parse(&provider.dialect).map_err(|e| Failure {
             class: "blocked",
             message: e,
-        body: None,
-        })?;
-        let key = mcp::secret::lookup(crate::settings::SERVICE, &provider.provider).map_err(
-            |e| Failure {
-                class: "blocked",
-                message: format!("the keyring could not be asked: {e}"),
             body: None,
-            },
-        )?;
+        })?;
+        let key =
+            mcp::secret::lookup(crate::settings::SERVICE, &provider.provider).map_err(|e| {
+                Failure {
+                    class: "blocked",
+                    message: format!("the keyring could not be asked: {e}"),
+                    body: None,
+                }
+            })?;
         Ok(Wire {
             provider: provider.clone(),
             dialect,
@@ -181,7 +182,7 @@ impl Wire {
         let mut base = Url::parse(&self.provider.url).map_err(|e| Failure {
             class: "blocked",
             message: format!("the provider's URL does not parse: {e}"),
-        body: None,
+            body: None,
         })?;
         let mut whole = base.path.trim_end_matches('/').to_owned();
         whole.push_str(path);
@@ -202,7 +203,7 @@ impl Wire {
         mcp::serde_json::from_str(&answered).map_err(|e| Failure {
             class: "transient",
             message: format!("the provider answered something that is not JSON: {e}"),
-        body: None,
+            body: None,
         })
     }
 
@@ -266,7 +267,7 @@ impl Wire {
                         Failure {
                             class: class_of(response.status),
                             message: format!("HTTP {}: {their_words}", response.status),
-                        body: None,
+                            body: None,
                         },
                         retryable,
                     )
@@ -305,7 +306,7 @@ pub fn base64_of(dir: &std::path::Path, part: &Part) -> Result<String, Failure> 
     let bytes = std::fs::read(dir.join(&part.name)).map_err(|e| Failure {
         class: "transient",
         message: format!("cannot read the prepared part {}: {e}", part.name),
-    body: None,
+        body: None,
     })?;
     Ok(net::b64::encode(&bytes))
 }

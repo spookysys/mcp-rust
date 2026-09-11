@@ -69,17 +69,18 @@ fn answer_of(response: Value) -> Result<Answer, Failure> {
     // The two typed refusals this dialect has: the filter stopped the answer, or the model
     // declined in the field made for it. Neither needs the model to have been told anything.
     if choice["finish_reason"] == "content_filter" {
-        return Err(
-            Failure::rejected("refused by the provider's content filter").about(response),
-        );
+        return Err(Failure::rejected("refused by the provider's content filter").about(response));
     }
-    if let Some(refused) = choice["message"]["refusal"].as_str() {
-        if !refused.trim().is_empty() {
-            let why = format!("refused in the model's `refusal` field: {refused}");
-            return Err(Failure::rejected(why).about(response));
-        }
+    if let Some(refused) = choice["message"]["refusal"].as_str()
+        && !refused.trim().is_empty()
+    {
+        let why = format!("refused in the model's `refusal` field: {refused}");
+        return Err(Failure::rejected(why).about(response));
     }
-    let caption = choice["message"]["content"].as_str().unwrap_or("").to_owned();
+    let caption = choice["message"]["content"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
     if caption.trim().is_empty() {
         return Err(Failure::rejected("the model answered nothing"));
     }
@@ -196,7 +197,9 @@ pub fn list(wire: &Wire, ours: &[String]) -> Result<Vec<(String, News)>, Failure
         let page = wire.send("GET", &path, &[], None, crate::dialect::WIRE_TIMEOUT)?;
         let entries = page["data"].as_array().cloned().unwrap_or_default();
         for batch in &entries {
-            let Some(id) = batch["id"].as_str() else { continue };
+            let Some(id) = batch["id"].as_str() else {
+                continue;
+            };
             if !ours.iter().any(|ours| ours == id) {
                 continue;
             }
@@ -268,9 +271,13 @@ pub fn results(wire: &Wire, id: &str) -> Result<Collected, Failure> {
                     .as_str()
                     .unwrap_or("no message");
                 Err(Failure {
-                    class: if matches!(status, 429 | 500..=599) { "transient" } else { "rejected" },
+                    class: if matches!(status, 429 | 500..=599) {
+                        "transient"
+                    } else {
+                        "rejected"
+                    },
                     message: format!("HTTP {status}: {said}"),
-                body: None,
+                    body: None,
                 })
             };
             items.push(ItemResult { key, outcome });

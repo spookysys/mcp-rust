@@ -47,11 +47,11 @@ fn answer_of(response: Value) -> Result<Answer, Failure> {
     }
     // Or the answer was stopped part-way. `STOP` and `MAX_TOKENS` are the ordinary endings; every
     // other word here is a refusal of some kind, and naming it beats guessing at a shorter list.
-    if let Some(why) = response["candidates"][0]["finishReason"].as_str() {
-        if !matches!(why, "STOP" | "MAX_TOKENS" | "FINISH_REASON_UNSPECIFIED") {
-            let said = format!("refused by the provider, which stopped the answer: {why}");
-            return Err(Failure::rejected(said).about(response));
-        }
+    if let Some(why) = response["candidates"][0]["finishReason"].as_str()
+        && !matches!(why, "STOP" | "MAX_TOKENS" | "FINISH_REASON_UNSPECIFIED")
+    {
+        let said = format!("refused by the provider, which stopped the answer: {why}");
+        return Err(Failure::rejected(said).about(response));
     }
     let caption: String = response["candidates"][0]["content"]["parts"]
         .as_array()
@@ -132,8 +132,14 @@ pub fn list(wire: &Wire, ours: &[String]) -> Result<Vec<(String, News)>, Failure
             format!("/batches?pageSize=100&pageToken={token}")
         };
         let page = wire.send("GET", &path, &[], None, crate::dialect::WIRE_TIMEOUT)?;
-        for op in page["operations"].as_array().map(Vec::as_slice).unwrap_or_default() {
-            let Some(name) = op["name"].as_str() else { continue };
+        for op in page["operations"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+        {
+            let Some(name) = op["name"].as_str() else {
+                continue;
+            };
             if !ours.iter().any(|id| id == name) {
                 continue;
             }
@@ -199,9 +205,13 @@ pub fn results(wire: &Wire, id: &str) -> Result<Collected, Failure> {
             let code = error["code"].as_i64().unwrap_or(0);
             let said = error["message"].as_str().unwrap_or("no message").to_owned();
             Err(Failure {
-                class: if matches!(code, 8 | 13 | 14) { "transient" } else { "rejected" },
+                class: if matches!(code, 8 | 13 | 14) {
+                    "transient"
+                } else {
+                    "rejected"
+                },
                 message: said,
-            body: None,
+                body: None,
             })
         } else if entry.get("response").is_some_and(|r| !r.is_null()) {
             answer_of(entry["response"].clone())

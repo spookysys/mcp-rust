@@ -149,7 +149,7 @@ fn serve(sock: TcpStream, state: Arc<Mutex<State>>) {
     if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
         return;
     }
-    let mut request = line.trim().split_whitespace();
+    let mut request = line.split_whitespace();
     let method = request.next().unwrap_or("").to_owned();
     let path = request.next().unwrap_or("").to_owned();
 
@@ -159,10 +159,10 @@ fn serve(sock: TcpStream, state: Arc<Mutex<State>>) {
         if reader.read_line(&mut header).is_err() || header.trim().is_empty() {
             break;
         }
-        if let Some((name, value)) = header.split_once(':') {
-            if name.eq_ignore_ascii_case("content-length") {
-                length = value.trim().parse().unwrap_or(0);
-            }
+        if let Some((name, value)) = header.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            length = value.trim().parse().unwrap_or(0);
         }
     }
     let mut body = vec![0u8; length];
@@ -186,7 +186,9 @@ fn serve(sock: TcpStream, state: Arc<Mutex<State>>) {
             Some(rule) => (rule.status, rule.body.clone(), rule.hold),
             None => (
                 404,
-                format!("{{\"error\":{{\"message\":\"the fake has no rule for {method} {path}\"}}}}"),
+                format!(
+                    "{{\"error\":{{\"message\":\"the fake has no rule for {method} {path}\"}}}}"
+                ),
                 Duration::ZERO,
             ),
         }

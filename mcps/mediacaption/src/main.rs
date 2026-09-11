@@ -125,7 +125,7 @@ const MAIN_TOOLS: &[Tool] = &[
         "The state of each named item, with the caption when there is one. Answers from the table \
          at once and never needs a file, so call it as often as you like; a batch that is due for a \
          poll is polled behind the answer, and the next `lookup` sees the result.",
-        || held_items_arg(),
+        held_items_arg,
         work::lookup,
     )
     .titled("What the daemon has")
@@ -134,7 +134,7 @@ const MAIN_TOOLS: &[Tool] = &[
         "inspect",
         "Everything recorded about each named item: the prompt and settings as sent, the parts the \
          model saw, the exact request and answer, the model version, and the times.",
-        || held_items_arg(),
+        held_items_arg,
         work::inspect,
     )
     .titled("The record behind an item")

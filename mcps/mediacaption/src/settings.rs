@@ -240,28 +240,41 @@ impl Settings {
 /// that fails when it is asked - and the cure is the same either way, `update_provider` with the
 /// name that replaced it. `batch_models` is empty where the provider has no batch API, which is how
 /// the `batch` slot knows not to offer it.
-const SEEDED: &[(&str, &str, &str, &[&str], &[&str])] = &[
-    (
-        "OpenRouter",
-        "openai",
-        "https://openrouter.ai/api/v1",
-        &["openrouter/free", "deepseek/deepseek-v4-flash-vision-exp", "xiaomi/mimo-v2.5"],
-        &[],
-    ),
-    (
-        "OpenAI",
-        "openai",
-        "https://api.openai.com/v1",
-        &["gpt-5.6-luna"],
-        &["gpt-5.6-luna"],
-    ),
-    (
-        "Gemini",
-        "gemini",
-        "https://generativelanguage.googleapis.com/v1beta",
-        &["gemini-3.7-flash"],
-        &["gemini-3.7-flash"],
-    ),
+/// One provider as shipped: its dialect, its base URL, and the models offered in each slot.
+struct Seed {
+    provider: &'static str,
+    dialect: &'static str,
+    url: &'static str,
+    immediate: &'static [&'static str],
+    batch: &'static [&'static str],
+}
+
+const SEEDED: &[Seed] = &[
+    Seed {
+        provider: "OpenRouter",
+        dialect: "openai",
+        url: "https://openrouter.ai/api/v1",
+        immediate: &[
+            "openrouter/free",
+            "deepseek/deepseek-v4-flash-vision-exp",
+            "xiaomi/mimo-v2.5",
+        ],
+        batch: &[],
+    },
+    Seed {
+        provider: "OpenAI",
+        dialect: "openai",
+        url: "https://api.openai.com/v1",
+        immediate: &["gpt-5.6-luna"],
+        batch: &["gpt-5.6-luna"],
+    },
+    Seed {
+        provider: "Gemini",
+        dialect: "gemini",
+        url: "https://generativelanguage.googleapis.com/v1beta",
+        immediate: &["gemini-3.7-flash"],
+        batch: &["gemini-3.7-flash"],
+    },
 ];
 
 /// Where the two slots point on a fresh install: `caption` at a provider with no batch API but a
@@ -272,15 +285,13 @@ const SEEDED_BATCH: (&str, &str) = ("Gemini", "gemini-3.7-flash");
 fn seeded() -> Vec<Provider> {
     SEEDED
         .iter()
-        .map(
-            |(provider, dialect, url, immediate, batch)| Provider {
-                provider: (*provider).to_owned(),
-                dialect: (*dialect).to_owned(),
-                url: (*url).to_owned(),
-                immediate_models: immediate.iter().map(|m| (*m).to_owned()).collect(),
-                batch_models: batch.iter().map(|m| (*m).to_owned()).collect(),
-            },
-        )
+        .map(|seed| Provider {
+            provider: seed.provider.to_owned(),
+            dialect: seed.dialect.to_owned(),
+            url: seed.url.to_owned(),
+            immediate_models: seed.immediate.iter().map(|m| (*m).to_owned()).collect(),
+            batch_models: seed.batch.iter().map(|m| (*m).to_owned()).collect(),
+        })
         .collect()
 }
 
@@ -331,7 +342,11 @@ pub struct Effective {
 
 /// Overlay `kind`'s defaults with the overrides in `settings`. An override that is out of range or
 /// unknown is skipped and named in `problems`, so a hand-edited file cannot stop the daemon.
-pub fn effective(kind: &'static Kind, settings: &Settings, problems: &mut Vec<String>) -> Effective {
+pub fn effective(
+    kind: &'static Kind,
+    settings: &Settings,
+    problems: &mut Vec<String>,
+) -> Effective {
     let mut values: Vec<(&'static str, i64)> = kind.fields.to_vec();
     let mut prompt = kind.prompt.to_owned();
     let mut changed = Vec::new();
@@ -360,7 +375,10 @@ pub fn effective(kind: &'static Kind, settings: &Settings, problems: &mut Vec<St
         };
         match value.as_i64() {
             Some(value) => wanted.push((field, value)),
-            None => problems.push(format!("the `{}` `{key}` override is not a number", kind.name)),
+            None => problems.push(format!(
+                "the `{}` `{key}` override is not a number",
+                kind.name
+            )),
         }
     }
 
@@ -485,7 +503,10 @@ pub fn describe() -> Value {
     // A slot is one of exactly two, always listed even before a person has pointed it anywhere -
     // like a kind, and unlike a provider, its picker offers nothing to add.
     let mut slots = Vec::new();
-    for (name, chosen) in [("immediate", &settings.immediate), ("batch", &settings.batch)] {
+    for (name, chosen) in [
+        ("immediate", &settings.immediate),
+        ("batch", &settings.batch),
+    ] {
         let mut out = json!({ "slot": name });
         if let Some(chosen) = chosen {
             match find_provider(&settings, &chosen.provider) {
@@ -506,10 +527,12 @@ pub fn describe() -> Value {
         slots.push(out);
     }
 
-    if let Some(word) = &settings.journal {
-        if journal::Level::parse(word).is_none() {
-            problems.push(format!("`{word}` is not a journal level (info, debug, trace)"));
-        }
+    if let Some(word) = &settings.journal
+        && journal::Level::parse(word).is_none()
+    {
+        problems.push(format!(
+            "`{word}` is not a journal level (info, debug, trace)"
+        ));
     }
 
     let mut out = json!({
