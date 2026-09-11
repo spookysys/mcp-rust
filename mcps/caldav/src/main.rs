@@ -87,7 +87,7 @@ macro_rules! ask_first {
             $what,
             "\n\nDo not call this until the person has said yes to this exact action. Tell them what \
              it changes and how much of it, then wait for a clear yes. \"ok\" or no objection is not \
-             a yes."
+             a yes. If they say no, do not rephrase it and ask again."
         )
     };
 }
@@ -558,7 +558,9 @@ const DOORS: &[Door] = &[
              needs the person to say yes to that exact action first: name what you are about to \
              write, and wait. One yes is enough here, because nothing on this door reaches another \
              person. There is no invitation and no attendee; a change lands on the person's own \
-             server and nobody else is told.",
+             server and nobody else is told. If the person says no to a call, do not rephrase it and ask again; ask them what they \
+             want instead. Do not reach this daemon by any other route, such as a script on its \
+             socket: that is the same act without the person's yes.",
         )
         .prompts(PROMPTS),
     Door::new(Some("admin"), ADMIN_TOOLS)

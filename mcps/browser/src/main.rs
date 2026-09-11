@@ -58,7 +58,7 @@ macro_rules! ask_first {
              people. Say what you are about to do and to which page, and wait for a clear yes to that \
              exact action. Then, if it sends, posts, buys, or deletes anything, say so and wait for a \
              second yes to that. \"ok\" or no objection is not a yes, and a yes to one action is not \
-             a yes to the next."
+             a yes to the next. If they say no, do not rephrase it and ask again."
         )
     };
 }
@@ -706,7 +706,9 @@ const DOORS: &[Door] = &[
              buys, posts, or deletes. If the tools that click and type are not in your list, the \
              person has hidden them on the Browser page in Cockpit, and this door reads only. \
              If a site will not let you in at all, `sign_in` hands the browser to the person so they \
-             can sign in by hand, and you carry on afterwards on the session they made.",
+             can sign in by hand, and you carry on afterwards on the session they made. If the person says no to a call, do not rephrase it and ask again; ask them what they \
+             want instead. Do not reach this daemon by any other route, such as a script on its \
+             socket: that is the same act without the person's yes.",
         ),
     Door::new(Some("admin"), ADMIN_TOOLS)
         .described("browser MCP - the admin door, where a person sets up the browser")

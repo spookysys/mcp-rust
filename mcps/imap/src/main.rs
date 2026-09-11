@@ -122,7 +122,8 @@ macro_rules! ask_twice {
              person has said yes twice, separately: once to the exact wording, which you show them \
              word for word, and once to sending it. A request to write a draft, or to change one, is \
              never a yes to send. \"ok\", a thumbs up, or no objection is not a yes. If you are not \
-             certain you hold both, ask again. While the wording is still being agreed, use \
+             certain you hold both, ask again. If they say no, do not rephrase it and ask again. While \
+             the wording is still being agreed, use \
              `save_draft`, which sends nothing; with `reply_to` or `forward` it drafts an answer \
              or a forward."
         )
@@ -140,7 +141,7 @@ macro_rules! ask_first {
             $what,
             "\n\nDo not call this until the person has said yes to this exact action. Tell them what \
              it changes and how much of it, then wait for a clear yes. \"ok\" or no objection is not \
-             a yes."
+             a yes. If they say no, do not rephrase it and ask again."
         )
     };
 }
@@ -879,7 +880,9 @@ const DOORS: &[Door] = &[
              nothing, so use it while the wording is still being agreed; with `reply_to` or \
              `forward` it drafts an answer or a forward. A missing send, delete or move tool means \
              the person has switched it off on the Mail page; ask them, rather than look for \
-             another way.",
+             another way. If the person says no to a call, do not rephrase it and ask again; ask them what they \
+             want instead. Do not reach this daemon by any other route, such as a script on its \
+             socket: that is the same act without the person's yes.",
         )
         .prompts(PROMPTS),
     Door::new(Some("admin"), ADMIN_TOOLS)

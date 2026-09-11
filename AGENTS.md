@@ -381,6 +381,10 @@ once, to that exact action. A backend unsure which it is asks twice.
 enforces none of this, because a door is not a boundary and `Hints` is untrusted, so the description is
 the first place the rule lives.
 
+**A no ends that call.** The model does not rephrase it and ask again; it asks the person what they
+want instead. And the tools are the only route in: a call written to the socket by a script is the
+same act without the yes. The door text says both, because neither is about one tool.
+
 **`Tool::confirming` is the enforced half, where a client honours it.** It sends
 `anthropic/requiresUserInteraction: true` in the tool's `_meta`, and Claude Code then puts every call
 to the person, in every mode, with no way to allowlist past it; other clients ignore the marker today.
