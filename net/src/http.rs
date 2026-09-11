@@ -16,9 +16,10 @@
 
 use std::borrow::Cow;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::time::Duration;
 
 use crate::b64;
-use crate::tls::Stream;
+use crate::tls::{Stream, TIMEOUT};
 
 /// An address split into the parts a request needs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,6 +145,7 @@ pub fn encode(text: &str) -> String {
 }
 
 /// What the server said.
+#[derive(Debug)]
 pub struct Response {
     pub status: u16,
     /// Header names lowercased, so a lookup never has to guess the server's capitalisation.
@@ -174,6 +176,31 @@ impl Response {
     }
 }
 
+/// Why a request failed, and whether any of it had left this machine.
+///
+/// `sent` is false only when the failure came before the first byte of the request was written:
+/// resolving, connecting, or the TLS handshake. From the first write on it is true, even when the
+/// error makes it likely nothing arrived, because a caller that pays per request must not send one
+/// twice on a guess. `Display` is the message alone, so an error shown to a person reads as before.
+#[derive(Debug)]
+pub struct Failure {
+    pub sent: bool,
+    pub message: String,
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// For a caller whose errors are strings, `?` keeps working.
+impl From<Failure> for String {
+    fn from(failure: Failure) -> String {
+        failure.message
+    }
+}
+
 /// A connection to one host, reused across requests.
 ///
 /// CalDAV asks several questions in a row - discovery is three round trips before the first calendar -
@@ -188,6 +215,8 @@ pub struct Client {
     /// that answers 401 to an unauthenticated request would otherwise cost a challenge round trip each
     /// time. Empty for a host that wants no credentials.
     auth: String,
+    /// The read and write deadline for the sockets this client opens.
+    read: Duration,
     open: Option<Stream>,
 }
 
@@ -216,8 +245,22 @@ impl Client {
             port: url.port,
             tls: url.scheme == "https",
             auth: auth.to_owned(),
+            read: TIMEOUT,
             open: None,
         }
+    }
+
+    /// A client that writes no `Authorization` line, for a server whose key travels in a header of
+    /// its own, or in none, as a local model server wants.
+    pub fn bare(url: &Url) -> Client {
+        Client::with_auth(url, "")
+    }
+
+    /// The same client, with `read` as the deadline for the sockets it opens from now on. The
+    /// default is [`TIMEOUT`]; a model thinking about an hour of audio answers later than that.
+    pub fn patient(mut self, read: Duration) -> Client {
+        self.read = read;
+        self
     }
 
     /// Replace the `Authorization` header on a client that is already open.
@@ -237,6 +280,7 @@ impl Client {
             port: url.port,
             tls: url.scheme == "https",
             auth: self.auth.clone(),
+            read: self.read,
             open: None,
         }
     }
@@ -259,7 +303,7 @@ impl Client {
         url: &Url,
         headers: &[(&str, &str)],
         body: Option<&str>,
-    ) -> Result<Response, String> {
+    ) -> Result<Response, Failure> {
         if !self.serves(url) {
             let mine = format!(
                 "{}://{}:{}",
@@ -267,7 +311,7 @@ impl Client {
                 self.host,
                 self.port
             );
-            return Err(if self.auth.is_empty() {
+            let message = if self.auth.is_empty() {
                 format!(
                     "this client is for {mine} and cannot reach {}",
                     url.origin()
@@ -277,6 +321,10 @@ impl Client {
                     "refusing to send credentials to {}: this account is on {mine}",
                     url.origin()
                 )
+            };
+            return Err(Failure {
+                sent: false,
+                message,
             });
         }
 
@@ -286,7 +334,13 @@ impl Client {
             Err(e) if reused => {
                 self.open = None;
                 self.exchange(method, url, headers, body)
-                    .map_err(|again| format!("{again} (a kept connection had also failed: {e})"))
+                    .map_err(|again| Failure {
+                        sent: again.sent,
+                        message: format!(
+                            "{} (a kept connection had also failed: {})",
+                            again.message, e.message
+                        ),
+                    })
             }
             Err(e) => {
                 self.open = None;
@@ -301,11 +355,19 @@ impl Client {
         url: &Url,
         headers: &[(&str, &str)],
         body: Option<&str>,
-    ) -> Result<Response, String> {
+    ) -> Result<Response, Failure> {
+        // Nothing has left this machine until the first write, so a failure here is one a caller may
+        // retry without sending twice.
+        let early = |message: String| Failure {
+            sent: false,
+            message,
+        };
         let mut stream = match self.open.take() {
             Some(stream) => stream,
-            None if self.tls => Stream::connect_tls(&self.host, self.port)?,
-            None => Stream::connect(&self.host, self.port)?,
+            None if self.tls => {
+                Stream::connect_tls_for(&self.host, self.port, self.read).map_err(early)?
+            }
+            None => Stream::connect_for(&self.host, self.port, self.read).map_err(early)?,
         };
 
         let mut request = format!("{method} {} HTTP/1.1\r\n", url.path);
@@ -336,11 +398,17 @@ impl Client {
             .write_all(request.as_bytes())
             .and_then(|()| stream.write_all(body.unwrap_or("").as_bytes()))
             .and_then(|()| stream.flush())
-            .map_err(|e| format!("cannot send {method} to {}: {e}", url.text()))?;
+            .map_err(|e| Failure {
+                sent: true,
+                message: format!("cannot send {method} to {}: {e}", url.text()),
+            })?;
 
         let mut reader = BufReader::new(stream);
         let response = read_response(&mut reader)
-            .map_err(|e| format!("cannot read the answer to {method} {}: {e}", url.text()))?;
+            .map_err(|e| Failure {
+                sent: true,
+                message: format!("cannot read the answer to {method} {}: {e}", url.text()),
+            })?;
 
         // Keep the connection only if both sides still want it. HTTP/1.1 keeps by default, so the test
         // is for the header that opts out.
@@ -530,6 +598,52 @@ mod tests {
         assert_eq!(encode("/etc/passwd"), "%2Fetc%2Fpasswd");
         // Multi-byte characters are escaped one byte at a time, which is what UTF-8 in a URL is.
         assert_eq!(encode("\u{e5}"), "%C3%A5");
+    }
+
+    /// The request a bare client writes: no `Authorization`, the caller's own header instead, and
+    /// the workspace's user agent. Checked on the wire against a real listener, because a header is
+    /// bytes, not a field to inspect.
+    #[test]
+    fn a_bare_client_sends_no_authorization_line() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let served = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = std::io::Read::read(&mut sock, &mut buf).expect("read");
+                got.extend_from_slice(&buf[..n]);
+            }
+            std::io::Write::write_all(
+                &mut sock,
+                b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n",
+            )
+            .expect("answer");
+            String::from_utf8_lossy(&got).into_owned()
+        });
+
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/x")).expect("a url");
+        let mut client = Client::bare(&url);
+        let response = client
+            .request("GET", &url, &[("X-Key", "k")], None)
+            .expect("a response");
+        assert_eq!(response.status, 204);
+        let request = served.join().expect("the request");
+        assert!(!request.contains("Authorization:"), "{request}");
+        assert!(request.contains("User-Agent: mcp-rust\r\n"), "{request}");
+        assert!(request.contains("X-Key: k\r\n"), "{request}");
+    }
+
+    /// A failure before the first byte says so, which is what allows a retry on a request that
+    /// costs money.
+    #[test]
+    fn a_failure_before_the_first_byte_says_it_was_not_sent() {
+        let url = Url::parse("http://127.0.0.1:1/x").expect("a url");
+        let failure = Client::bare(&url)
+            .request("GET", &url, &[], None)
+            .expect_err("port 1 answers nobody");
+        assert!(!failure.sent, "{failure}");
     }
 
     #[test]

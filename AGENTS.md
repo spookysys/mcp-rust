@@ -78,6 +78,9 @@ Cockpit page connects to a socket directly, with no `mcpcat`, and by convention 
 - `mcps/browser/` - one Chrome window this machine owns, and beside it the desktop apps a person has
   named, all driven over the DevTools Protocol. It is the one backend here that runs other programs,
   so it also owns their lives: see *A browser is a process* below.
+- `mcps/mediacaption/` - captions for media files: prepared with ffmpeg, asked of a multimodal model
+  at a provider, kept in SQLite by content hash, so a client can delete the file once the daemon
+  holds the caption or the promise of one. Its `README.md` is the specification.
 - `mcps/<name>/` - `src/`, `deploy/` (the `.service` + `env.example`), `tests/`. Its views live in
   `ui/<name>/`.
 - `ui/` - one Bun source tree, built into one Cockpit package per MCP. A backend under `mcps/` has
@@ -537,7 +540,7 @@ trip and fails if it regresses past a millisecond.
 | `mcpcat`, per open connection | **0.5 MB** PSS (2.2 MB RSS) |
 | the same connection through `socat -t60` | 1.3 MB PSS (4.0 MB RSS), 8 libraries |
 | the same connection through `ncat -U` | 2.9 MB PSS (7.9 MB RSS), 12 libraries |
-| binaries | 0.36 MB `mcpcat`, 0.66 MB a backend that reaches nobody, 1.07 MB one that speaks only to this machine, 2.2 to 2.4 MB one with TLS |
+| binaries | 0.36 MB `mcpcat`, 0.66 MB a backend that reaches nobody, 1.07 MB one that speaks only to this machine, 2.2 to 2.4 MB one with TLS, 4.7 MB with TLS and SQLite compiled in (`mediacaptiond`, measured 2026-08-24) |
 | for comparison, an MCP server on Node or Python | 30 to 150 MB |
 
 PSS is the column to read: RSS counts shared library pages, and `ncat` links twelve of them. Those three
@@ -581,6 +584,14 @@ become tabs; Firefox and LibreWolf do not, so this backend cannot drive them. An
 browser through **`kill`**, because sending a signal to a process group needs `libc` and this workspace
 does not build it. That is the same trade `mcp::secret` makes when it reaches the keyring through
 `secret-tool`.
+
+`mcps/mediacaption` adds **`rusqlite`**, with `bundled`. The caption table is the product there: it
+is queried by state and by batch, several calls write it at once under WAL, and it is the only copy
+once a client deletes its file, so it is a database, not a JSON file rewritten on every caption.
+`bundled` compiles SQLite in, which wants the C compiler the workspace already needs for `ring`,
+keeps the daemon independent of whichever SQLite the distribution ships, and brings no `syn`. `net`
+also names **`ring`** directly, for `hash::sha256`: `rustls` already builds it, so that line adds no
+crate.
 
 Adding any dependency needs a paragraph here saying why, and a lib may never depend on a backend.
 `ui/` is the only directory with `node_modules`, and nothing in Rust may depend on it or need it to

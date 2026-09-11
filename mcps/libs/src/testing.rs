@@ -50,11 +50,16 @@ impl Daemon {
         ));
         fs::create_dir_all(&dir).expect("a temp runtime dir");
 
+        // The daemon's stderr goes to a file rather than the test's own: a test can then read the
+        // journal lines the daemon wrote, and a quiet run stays quiet. Drop prints the file when
+        // the test failed, so a backtrace still reaches the person.
+        let log = fs::File::create(dir.join("stderr")).expect("a stderr file");
         let child = Command::new(bin)
             .env("XDG_RUNTIME_DIR", &dir)
             .env_remove("LISTEN_FDS")
             .env_remove("LISTEN_PID")
             .stdin(Stdio::null())
+            .stderr(Stdio::from(log))
             .spawn()
             .unwrap_or_else(|e| panic!("cannot start {bin}: {e}"));
 
@@ -63,6 +68,12 @@ impl Daemon {
             name: name.to_owned(),
             dir,
         }
+    }
+
+    /// Everything the daemon has written to stderr so far: its journal lines, and a backtrace if
+    /// it panicked.
+    pub fn stderr(&self) -> String {
+        fs::read_to_string(self.dir.join("stderr")).unwrap_or_default()
     }
 
     /// Open a connection on a named door, waiting until the daemon accepts there.
@@ -76,19 +87,27 @@ impl Daemon {
     }
 
     fn dial(&self, sock: &std::path::Path) -> Conn {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match UnixStream::connect(sock) {
-                Ok(stream) => return Conn::on(stream),
-                Err(e) => assert!(
-                    Instant::now() < deadline,
-                    "{} never accepted on {}: {e}",
-                    self.name,
-                    sock.display()
-                ),
-            }
-            thread::sleep(Duration::from_millis(10));
+        dial(sock)
+    }
+}
+
+/// Open a connection on a socket, waiting up to 5 s for something to accept there.
+///
+/// [`Daemon::door`] and [`Daemon::connect`] call this for a socket they just spawned; a program
+/// that instead dials the daemon already running under this user's session - the one systemd
+/// starts on the first real connection - calls it directly, with no [`Daemon`] involved at all.
+pub fn dial(sock: &std::path::Path) -> Conn {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match UnixStream::connect(sock) {
+            Ok(stream) => return Conn::on(stream),
+            Err(e) => assert!(
+                Instant::now() < deadline,
+                "nothing accepted on {}: {e}",
+                sock.display()
+            ),
         }
+        thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -96,6 +115,9 @@ impl Drop for Daemon {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if thread::panicking() {
+            eprint!("{}", self.stderr());
+        }
         let _ = fs::remove_dir_all(&self.dir);
     }
 }
@@ -123,6 +145,12 @@ pub struct Conn {
 
 impl Conn {
     fn on(stream: UnixStream) -> Conn {
+        // A deadlock in a backend must fail the test that met it, by name, rather than hang the
+        // whole suite under the `Alone` mutex. A minute is far beyond any honest reply here. Set
+        // before the clone, so both halves of the socket carry it.
+        stream
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .expect("a read timeout");
         let reader = BufReader::new(stream.try_clone().expect("clone"));
         Conn {
             stream,
@@ -463,7 +491,10 @@ impl Conn {
     /// sent a result every strict client refused, which is what `well_formed` guards against now.
     pub fn recv(&mut self) -> Value {
         let mut line = String::new();
-        let read = self.reader.read_line(&mut line).expect("read");
+        let read = self
+            .reader
+            .read_line(&mut line)
+            .unwrap_or_else(|e| panic!("no reply within 60 s (a deadlock in the daemon?): {e}"));
         assert!(read > 0, "the daemon closed the connection");
         let msg: Value =
             serde_json::from_str(&line).unwrap_or_else(|e| panic!("not JSON: {line:?}: {e}"));

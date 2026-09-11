@@ -71,7 +71,7 @@ impl Google {
         } else {
             &mut self.sheets
         };
-        client.request("GET", &url, &[], None)
+        Ok(client.request("GET", &url, &[], None)?)
     }
 
     // ---- Drive ------------------------------------------------------------------------------------

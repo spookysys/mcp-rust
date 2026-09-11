@@ -40,6 +40,12 @@ export interface Options {
     open?: string[];
     /** A view of the backend's own, placed after the status card. */
     view?: (page: Page) => Node | Promise<Node>;
+    /**
+     * A paragraph under one heading, by that heading's name, saying what its tools are for. A tool's
+     * own description says what that tool does; this is the sentence a person needs before any of
+     * them makes sense, and no tool can carry it because it is about the group.
+     */
+    notes?: Record<string, string>;
 }
 
 /** Connect to one of a backend's doors and build the page. */
@@ -78,11 +84,13 @@ export async function page(backend: string, title: string, options: Options = {}
         const rest = tools.filter((tool) => !own.has(tool.name));
         const headings = [...new Set(rest.map((tool) => tool._meta?.group ?? "Tools"))];
         for (const heading of headings) {
+            const note = options.notes?.[heading];
             main.append(
                 el(
                     "section",
                     { class: "card" },
                     el("h2", {}, heading),
+                    note ? el("p", { class: "note" }, note) : null,
                     ...rest
                         .filter((tool) => (tool._meta?.group ?? "Tools") === heading)
                         .map((tool) =>
