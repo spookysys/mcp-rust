@@ -40,6 +40,14 @@ function what_it_means(status: Record<string, unknown>): HTMLElement {
         ),
         el(
             "p",
+            {},
+            "A desktop app built on Chromium, such as an Electron app, can be driven the same way. " +
+                "Name it below with its data directory, and an agent can start it beside the " +
+                "browser, read its windows, and act in them as you. Close the app on your desktop " +
+                "first: like Chrome, it allows one instance per data directory.",
+        ),
+        el(
+            "p",
             { class: acting ? "answer" : "answer failed" },
             acting
                 ? scripting

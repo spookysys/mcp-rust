@@ -6,9 +6,15 @@
 //! It is also the thing to keep in mind about everything on the page door. This browser acts as the
 //! person, with their sessions and their cookies, so a click here is a click they made.
 //!
+//! Beside the browser, any number of desktop apps built on Chromium: an Electron app such as JLCONE,
+//! or a CEF app such as Spotify. A person names one on the admin door, an agent starts it by name, and
+//! each of its windows is then a tab like any other. The browser is the one program every agent
+//! shares and opens tabs in; an app is started for what it is and driven as it comes.
+//!
 //! Two doors. The bare `mcp-browser.sock` serves the page: reading it, and, unless a person has
-//! switched that off, acting on it. `mcp-browser-admin.sock` serves the browser itself: which build,
-//! which profile, whether it shows a window, and which of the acting tools are offered, and how.
+//! switched that off, acting on it. `mcp-browser-admin.sock` serves the programs themselves: which
+//! browser, which profile, whether it shows a window, which apps, and which of the acting tools are
+//! offered, and how.
 //!
 //! ```text
 //! agent  --> mcpcat browser   --> mcp-browser.sock       --> the page

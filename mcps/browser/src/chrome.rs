@@ -56,6 +56,8 @@ const PID_FILE: &str = "mcp-browser.pid";
 /// A running Chrome, and how to reach its DevTools endpoint.
 pub struct Chrome {
     child: Child,
+    /// The program's file name, for a message about it.
+    binary: PathBuf,
     /// Kept so the record of this browser can be removed when it stops.
     profile: PathBuf,
     pub port: u16,
@@ -122,6 +124,7 @@ impl Chrome {
 
         let mut chrome = Chrome {
             child,
+            binary: launch.binary.to_path_buf(),
             profile: profile.to_path_buf(),
             port: 0,
             path: String::new(),
@@ -131,6 +134,14 @@ impl Chrome {
         chrome.port = port;
         chrome.path = path;
         Ok(chrome)
+    }
+
+    /// The program's file name, which is how a message names it.
+    fn name(&self) -> String {
+        self.binary
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.binary.display().to_string())
     }
 
     /// Wait for the program to say which port it took.
@@ -147,31 +158,37 @@ impl Chrome {
             if let Ok(Some(status)) = self.child.try_wait()
                 && !status.success()
             {
-                // Chrome allows one process per profile and stops rather than corrupt one. It is the
-                // likeliest reason a launch fails here, and its own exit code says nothing, so the
-                // lock file is what turns "it stopped" into something a person can act on.
-                let held = self.profile.join("SingletonLock").exists();
-                return Err(if held {
-                    "another Chrome is already using this profile, and Chrome allows only one. \
-                     Close that window, or give this daemon a profile of its own with `set_browser` \
-                     on the admin door."
-                        .to_owned()
-                } else {
-                    format!(
-                        "the browser stopped before it was ready, with {status}. The journal has \
-                         what it printed."
-                    )
-                });
+                return Err(format!(
+                    "{} stopped before it was ready, with {status}. The journal has what it \
+                     printed.",
+                    self.name()
+                ));
             }
             match announced.recv_timeout(Duration::from_millis(20)) {
                 Ok(found) => return Ok(found),
-                // Every holder of the pipe has closed it without the line, so nothing will say.
+                // Every holder of the pipe has closed it without the line, so nothing will say. The
+                // usual reason is a second instance: Chrome and every app here allow one per data
+                // directory, and the second hands over to the first and exits with status 0. Chrome
+                // leaves a lock file that says so; an app is recognised by a process of the same
+                // name that is not ours.
                 Err(RecvTimeoutError::Disconnected) => {
-                    return Err(
-                        "the program stopped before it opened its DevTools port. The \
-                                journal has what it printed."
-                            .to_owned(),
-                    );
+                    let name = self.name();
+                    return Err(if self.profile.join("SingletonLock").exists() {
+                        "another Chrome is already using this profile, and Chrome allows only one. \
+                         Close that window, or give this daemon a profile of its own with \
+                         `set_browser` on the admin door."
+                            .to_owned()
+                    } else if open_elsewhere(&name, self.child.id()) {
+                        format!(
+                            "{name} is already open on the desktop, and it allows one instance. \
+                             Close it there first, then start it here again."
+                        )
+                    } else {
+                        format!(
+                            "{name} stopped before it opened its DevTools port. The journal has \
+                             what it printed."
+                        )
+                    });
                 }
                 Err(RecvTimeoutError::Timeout) => {}
             }
@@ -274,6 +291,32 @@ fn reclaim(profile: &Path) {
         }
     }
     let _ = std::fs::remove_file(&record);
+}
+
+/// Whether a program called `name` is running outside the group `ours` leads.
+///
+/// By file name, because Spotify's launcher is a script and the program it starts has another path.
+/// A process that is not a Chromium may share the name; the message this feeds says "already open",
+/// which then still tells the person where to look.
+fn open_elsewhere(name: &str, ours: u32) -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    let mine = in_group(ours);
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|pid| !mine.contains(pid))
+        .any(|pid| {
+            let arguments = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            let first = arguments
+                .split(|byte| *byte == 0)
+                .next()
+                .unwrap_or_default();
+            Path::new(String::from_utf8_lossy(first).as_ref())
+                .file_name()
+                .is_some_and(|program| program == name)
+        })
 }
 
 /// The processes in the group `group` leads, read from `/proc`.
