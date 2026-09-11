@@ -405,13 +405,25 @@ fn install(chosen: &[String], ui: bool, modern: bool) -> Result<(), String> {
             })
         })
         .collect();
+    // OpenCode matches a permission key as a wildcard and the last matching line wins, so one line per
+    // backend puts every tool on ask, a tool a person trusts gets an "allow" line below it, and a tool
+    // that arrives with a later build asks until someone allows it. An agent's own "permission" block
+    // overrides these, so a plan agent can deny what the build agent may ask for.
+    println!(
+        "\nFor OpenCode, put these under \"permission\" in opencode.jsonc. Every tool then asks; allow \
+         one you trust with a line below its backend's, and an agent's own \"permission\" block can \
+         say otherwise:\n"
+    );
+    for (name, _) in serving {
+        println!("  \"{name}_*\": \"ask\",");
+    }
     if !risky.is_empty() {
         println!(
-            "\nClaude Code asks before each of these calls on its own; the daemon marks them. For \
-             OpenCode, ask per call with these lines in opencode.jsonc under \"permission\":\n"
+            "\nLeave these on ask. The daemon marks them, and Claude Code asks before each call on its \
+             own:\n"
         );
         for (name, tool) in &risky {
-            println!("  \"{name}_{tool}\": \"ask\",");
+            println!("  {name}_{tool}");
         }
     }
     Ok(())

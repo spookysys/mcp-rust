@@ -124,8 +124,8 @@ and guards enforced in code:
   you what it will do and wait for your yes; agents usually obey that, and nothing makes them.
   **Enabled, enforced consent** marks each tool `anthropic/requiresUserInteraction`, so the client
   puts every call to you whatever the agent decides: Claude Code obeys the mark in every mode, with
-  no way to allowlist past it, and other clients ignore it today. For those, `cargo xtask install`
-  prints matching "ask" rules to paste into their settings.
+  no way to allowlist past it, and other clients ignore it today. For OpenCode, `cargo xtask install`
+  prints one rule per backend that puts every tool on ask, and names the marked tools to leave there.
 - A bulk sweep only shows what it would delete until you call it again with the preview off, and
   `delete` moves messages to the trash where the server has one.
 
@@ -203,7 +203,7 @@ Everything after the first install is also `cargo xtask`: which backends are ins
 protocol they speak, and how to look at a running daemon.
 
 ```sh
-cargo xtask install               # every backend under mcps/: caldav and imap
+cargo xtask install               # every backend under mcps/
 cargo xtask install caldav        # one of them
 cargo xtask install --not imap    # all but one
 cargo xtask install demo hello    # the two examples, only ever by name
