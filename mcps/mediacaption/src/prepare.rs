@@ -26,41 +26,61 @@ pub const KINDS: &[Kind] = &[
         name: "image",
         takes: "anything ffmpeg decodes as a picture; of an animation, the first frame",
         fields: &[("long_edge", 512), ("quality", 80)],
-        prompt: "Describe this image for a search index. Write three short paragraphs. 1: what is \
-                 in the picture: the subject, the setting, the people by role rather than name, the \
-                 objects, and the time of day if you can tell. 2: the mood and the style: the \
-                 light, the colours, and whether it is a photo, a drawing, a screenshot, or a \
-                 diagram. 3: every piece of text in the image, word for word, in reading order, and \
-                 its language. End with one line of five to ten keywords.",
+        prompt: "Describe this image for a search index. Write three short paragraphs. 1: what \
+                 is in the picture: the subject, the setting, the people by role rather than \
+                 name, the objects, and the time of day if you can tell. 2: the mood and the \
+                 style: the light, the colours, and whether it is a photo, a drawing, a \
+                 screenshot, or a diagram. 3: every piece of text in the image, word for word, \
+                 in reading order, and its language. End with one line of five to ten keywords. \
+                 You are writing a record, not talking to anyone: never address a reader and \
+                 never ask for another file. If you will not describe this file at all, answer \
+                 with exactly `CANNOT_DESCRIBE: ` and your reason, and nothing else. If the \
+                 picture is blank, one flat colour, a test pattern, too dark to make out, or \
+                 otherwise not something the above fits, say so in one sentence and describe \
+                 exactly what you did receive.",
     },
     Kind {
         name: "document",
         takes: "a PDF, or a picture of a page",
         fields: &[("long_edge", 1024), ("quality", 85)],
-        prompt: "Summarise this document for a search index. Say what it is (a letter, an invoice, \
-                 a contract, an article, a form), who it is from and to, and what it is about. List \
-                 every date, amount, reference number, and name in it. Then give a one-paragraph \
-                 summary in the document's own language. End with one line of five to ten keywords.",
+        prompt: "Summarise this document for a search index. Say what it is (a letter, an \
+                 invoice, a contract, an article, a form), who it is from and to, and what it is \
+                 about. List every date, amount, reference number, and name in it. Then give a \
+                 one-paragraph summary in the document's own language. End with one line of five \
+                 to ten keywords. You are writing a record, not talking to anyone: never address \
+                 a reader and never ask for another file. If you will not describe this file at \
+                 all, answer with exactly `CANNOT_DESCRIBE: ` and your reason, and nothing else. \
+                 If the page is blank, unreadable, or carries no document at all, say so in one \
+                 sentence and describe exactly what you did receive.",
     },
     Kind {
         name: "speech",
         takes: "anything with an audio stream",
         fields: &[("channels", 1), ("sample_rate", 16000), ("bitrate", 32)],
         prompt: "Transcribe the speech word for word, in its own language. Start a new line when \
-                 the speaker changes, and label the speakers Speaker 1, Speaker 2, and so on when \
-                 you can tell them apart. Write [inaudible] for what you cannot make out, and leave \
-                 filler sounds out. After the transcript, add one line with the language, the \
-                 number of speakers, and the setting (a call, a lecture, a conversation) as far as \
-                 you can tell.",
+                 the speaker changes, and label the speakers Speaker 1, Speaker 2, and so on \
+                 when you can tell them apart. Write [inaudible] for what you cannot make out, \
+                 and leave filler sounds out. After the transcript, add one line with the \
+                 language, the number of speakers, and the setting (a call, a lecture, a \
+                 conversation) as far as you can tell. You are writing a record, not talking to \
+                 anyone: never address a reader and never ask for another file. If you will not \
+                 describe this file at all, answer with exactly `CANNOT_DESCRIBE: ` and your \
+                 reason, and nothing else. If there is no speech - silence, a tone, noise, or \
+                 music alone - say so in one sentence and describe what you did hear.",
     },
     Kind {
         name: "music",
         takes: "anything with an audio stream",
         fields: &[("channels", 1), ("sample_rate", 24000), ("bitrate", 64)],
         prompt: "Describe this music so a person can find it again: the genre and subgenre, the \
-                 tempo, the mood, the instruments, whether there are vocals and in which language, \
-                 and the lyrics you can make out. Name the artist or the song only if you are sure, \
-                 and say unknown otherwise. End with one line of five to ten keywords.",
+                 tempo, the mood, the instruments, whether there are vocals and in which \
+                 language, and the lyrics you can make out. Name the artist or the song only if \
+                 you are sure, and say unknown otherwise. End with one line of five to ten \
+                 keywords. You are writing a record, not talking to anyone: never address a \
+                 reader and never ask for another file. If you will not describe this file at \
+                 all, answer with exactly `CANNOT_DESCRIBE: ` and your reason, and nothing else. \
+                 If this is not music - silence, a single tone, a test signal, noise, or speech \
+                 alone - say so in one sentence and describe what you did hear.",
     },
     Kind {
         name: "video",
@@ -74,11 +94,16 @@ pub const KINDS: &[Kind] = &[
             ("sample_rate", 16000),
             ("bitrate", 32),
         ],
-        prompt: "You get frames taken at equal intervals, in order, and the audio track. Describe \
-                 the video for a search index: what happens, in order; who appears, by role rather \
-                 than name; where it is; what is said, as a transcript if it is short and as a \
-                 summary if it is long; and any text on screen, word for word. End with one line of \
-                 five to ten keywords.",
+        prompt: "You get frames taken at equal intervals, in order, and the audio track. \
+                 Describe the video for a search index: what happens, in order; who appears, by \
+                 role rather than name; where it is; what is said, as a transcript if it is \
+                 short and as a summary if it is long; and any text on screen, word for word. \
+                 End with one line of five to ten keywords. You are writing a record, not \
+                 talking to anyone: never address a reader and never ask for another file. If \
+                 you will not describe this file at all, answer with exactly `CANNOT_DESCRIBE: ` \
+                 and your reason, and nothing else. If the frames are blank, a test pattern, or \
+                 otherwise carry no scene, and if the audio is silence or a tone, say so in one \
+                 sentence and describe exactly what you did receive.",
     },
 ];
 

@@ -544,13 +544,24 @@ pub fn done_item(
 }
 
 /// The interactive ask failed: record it, with the moment the failure came back.
-pub fn ask_failed(kind: &str, sha256: &str, class: &str, error: &str) -> Result<(), String> {
+pub fn ask_failed(
+    kind: &str,
+    sha256: &str,
+    class: &str,
+    error: &str,
+    response: Option<&str>,
+) -> Result<(), String> {
     with(|conn| {
+        // The provider's answer is kept where there was one, for the same reason a caption keeps
+        // its own: `inspect` is where a person looks to see what really came back, and a refusal
+        // is exactly the answer worth reading. `COALESCE` leaves an earlier one alone when this
+        // failure carries none.
         conn.execute(
             "UPDATE item SET state = 'failed', step = 'ask', class = ?3, error = ?4,
+                             response = COALESCE(?6, response),
                              answered = ?5, failures = failures + 1, updated = ?5
              WHERE kind = ?1 AND sha256 = ?2",
-            (kind, sha256, class, error, now()),
+            (kind, sha256, class, error, now(), response),
         )?;
         Ok(())
     })

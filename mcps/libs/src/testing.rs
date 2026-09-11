@@ -165,6 +165,23 @@ impl Conn {
         }
     }
 
+    /// Wait longer than the minute a connection allows by default.
+    ///
+    /// That minute is for a suite whose provider is a fake in the same process: anything slower is
+    /// a deadlock, and failing by name beats hanging. A program that drives the daemon against a
+    /// real provider needs the other rule - wait at least as long as the daemon itself will, or the
+    /// client gives up on work that is still going and calls a slow answer a hang. A real video
+    /// caption measured 62 seconds against the minute this replaces.
+    pub fn patient(self, how_long: Duration) -> Conn {
+        // Both halves: `recv` reads through the clone, and the two are set separately here rather
+        // than relying on one following the other.
+        for half in [&self.stream, self.reader.get_ref()] {
+            half.set_read_timeout(Some(how_long))
+                .expect("a read timeout");
+        }
+        self
+    }
+
     /// The `instructions` this door sent when the connection opened.
     ///
     /// Each door may send its own, so this is the door's text, or the backend's when the door has

@@ -37,8 +37,22 @@ pub fn request(
     ))
 }
 
-/// Read one GenerateContentResponse into an answer. An empty answer is not a caption.
+/// Read one GenerateContentResponse into an answer. An empty answer is not a caption, and neither
+/// is a refusal, whether this dialect's own fields carry it or the model declared it in the text.
 fn answer_of(response: Value) -> Result<Answer, Failure> {
+    // The prompt was refused before anything was generated: the reason is on the feedback.
+    if let Some(why) = response["promptFeedback"]["blockReason"].as_str() {
+        let said = format!("refused by the provider before it answered: {why}");
+        return Err(Failure::rejected(said).about(response));
+    }
+    // Or the answer was stopped part-way. `STOP` and `MAX_TOKENS` are the ordinary endings; every
+    // other word here is a refusal of some kind, and naming it beats guessing at a shorter list.
+    if let Some(why) = response["candidates"][0]["finishReason"].as_str() {
+        if !matches!(why, "STOP" | "MAX_TOKENS" | "FINISH_REASON_UNSPECIFIED") {
+            let said = format!("refused by the provider, which stopped the answer: {why}");
+            return Err(Failure::rejected(said).about(response));
+        }
+    }
     let caption: String = response["candidates"][0]["content"]["parts"]
         .as_array()
         .map(Vec::as_slice)
@@ -48,6 +62,10 @@ fn answer_of(response: Value) -> Result<Answer, Failure> {
         .collect();
     if caption.trim().is_empty() {
         return Err(Failure::rejected("the model answered nothing"));
+    }
+    if let Some(why) = crate::dialect::declared_refusal(&caption) {
+        let said = format!("refused by the model, which said so with `CANNOT_DESCRIBE:`: {why}");
+        return Err(Failure::rejected(said).about(response));
     }
     Ok(Answer {
         caption,
@@ -183,6 +201,7 @@ pub fn results(wire: &Wire, id: &str) -> Result<Collected, Failure> {
             Err(Failure {
                 class: if matches!(code, 8 | 13 | 14) { "transient" } else { "rejected" },
                 message: said,
+            body: None,
             })
         } else if entry.get("response").is_some_and(|r| !r.is_null()) {
             answer_of(entry["response"].clone())

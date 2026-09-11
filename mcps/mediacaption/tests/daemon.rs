@@ -979,6 +979,179 @@ fn caption_checks_the_batch_before_paying_twice() {
     assert_eq!(fake.count("/batches?"), listings, "a fresh poll is not repeated");
 }
 
+/// A model slower than the caller's patience: `caption` answers `working` with the hash rather
+/// than holding the connection until the client gives up, the work goes on, and `lookup` collects
+/// the caption when it lands. The model is asked once for the whole story.
+#[test]
+fn a_slow_model_answers_working_and_the_caption_lands_anyway() {
+    let daemon = daemon();
+    let fake = Fake::start();
+    // Slower than the `wait` below, faster than this test's patience.
+    fake.on_slow(
+        "POST",
+        "/chat/completions",
+        200,
+        &openai_answer("Worth the wait.", "stop"),
+        std::time::Duration::from_secs(3),
+    );
+    let _admin = wire_up(&daemon, &fake, "openai", &["immediate"]);
+    let mut agent = daemon.connect();
+    agent.open();
+    let mdir = scratch().join("media-wait");
+    let red = media(&mdir, "red.png", &["-f", "lavfi", "-i", "color=c=red:s=64x64", "-frames:v", "1"]);
+    let sha = sha_of(&red);
+
+    let began = std::time::Instant::now();
+    let answered = agent.tool(
+        "caption",
+        json!({ "kind": "image", "path": red.to_str().expect("UTF-8"), "wait": 1 }),
+    );
+    let item = &answered["result"]["structuredContent"];
+    assert_eq!(item["state"], "working", "{answered}");
+    assert_eq!(item["sha256"], json!(sha), "the hash to come back with: {item}");
+    // The parts are on disk, so the caller may delete the file whatever happens next.
+    assert_eq!(item["needs_original"], false, "{item}");
+    assert!(began.elapsed() < std::time::Duration::from_secs(3), "it waited for the model anyway");
+
+    // The ask was not cancelled: the caption lands, and `lookup` has it.
+    let mut waited = std::time::Duration::ZERO;
+    let caption = loop {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        waited += std::time::Duration::from_millis(200);
+        let looked = agent.tool("lookup", json!({ "items": [{ "kind": "image", "sha256": sha }] }));
+        let item = &looked["result"]["structuredContent"]["items"][0];
+        if item["state"] == "done" {
+            break item["caption"].as_str().expect("a caption").to_owned();
+        }
+        assert!(waited < std::time::Duration::from_secs(20), "the caption never landed: {item}");
+    };
+    assert_eq!(caption, "Worth the wait.");
+    assert_eq!(fake.count("/chat/completions"), 1, "the model was asked once");
+}
+
+/// `wait: 0` is the old behaviour, for a caller that can wait as long as the daemon will.
+#[test]
+fn wait_zero_holds_until_the_caption_is_there() {
+    let daemon = daemon();
+    let fake = Fake::start();
+    fake.on_slow(
+        "POST",
+        "/chat/completions",
+        200,
+        &openai_answer("However long it takes.", "stop"),
+        std::time::Duration::from_secs(2),
+    );
+    let _admin = wire_up(&daemon, &fake, "openai", &["immediate"]);
+    let mut agent = daemon.connect();
+    agent.open();
+    let mdir = scratch().join("media-wait0");
+    let red = media(&mdir, "red.png", &["-f", "lavfi", "-i", "color=c=red:s=64x64", "-frames:v", "1"]);
+
+    let answered = agent.tool(
+        "caption",
+        json!({ "kind": "image", "path": red.to_str().expect("UTF-8"), "wait": 0 }),
+    );
+    let item = &answered["result"]["structuredContent"];
+    assert_eq!(item["state"], "done", "{answered}");
+    assert_eq!(item["caption"], "However long it takes.", "{item}");
+}
+
+/// A refusal is not a caption, however it arrives: a typed signal from the provider, or the token
+/// the prompt tells a model to answer with when it will not describe a file at all.
+///
+/// The untyped case is the one that matters. A model that declines on policy answers 200 with
+/// `finish_reason: stop` and ordinary prose - "I can't fulfill this request, as this image depicts
+/// explicit adult content" was a real one here - and stored as a caption that sentence becomes the
+/// file's permanent record, served as a hit ever after. Nothing in the response says otherwise, so
+/// the prompt gives the refusal a place to declare itself and this checks that one token.
+#[test]
+fn a_refusal_is_a_failed_row_and_never_a_caption() {
+    let refusals: &[(&str, Value, &str)] = &[
+        (
+            "the token the prompt asks for",
+            openai_answer("CANNOT_DESCRIBE: this picture is explicit", "stop"),
+            "explicit",
+        ),
+        (
+            "the content filter",
+            openai_answer("", "content_filter"),
+            "content filter",
+        ),
+    ];
+    for (what, answer, expected) in refusals {
+        let daemon = daemon();
+        let fake = Fake::start();
+        fake.on("POST", "/chat/completions", 200, answer);
+        let _admin = wire_up(&daemon, &fake, "openai", &["immediate"]);
+        let mut agent = daemon.connect();
+        agent.open();
+        let mdir = scratch().join("media-refusal");
+        let red = media(&mdir, "red.png", &["-f", "lavfi", "-i", "color=c=red:s=64x64", "-frames:v", "1"]);
+
+        let answered = agent.tool(
+            "caption",
+            json!({ "kind": "image", "path": red.to_str().expect("UTF-8") }),
+        );
+        let item = &answered["result"]["structuredContent"];
+        assert_eq!(item["state"], "failed", "{what}: {item}");
+        assert_eq!(item["class"], "rejected", "{what}: {item}");
+        assert_eq!(item["step"], "ask", "{what}: {item}");
+        assert!(
+            item["error"].as_str().unwrap_or("").contains(expected),
+            "{what}: the reason is not carried: {item}"
+        );
+        // No caption anywhere: not in the reply, and not stored to be served as a hit later.
+        assert!(item.get("caption").is_none(), "{what}: {item}");
+        let looked = agent.tool("lookup", json!({ "items": [{ "kind": "image", "sha256": sha_of(&red) }] }));
+        let same = &looked["result"]["structuredContent"]["items"][0];
+        assert_eq!(same["state"], "failed", "{what}: {same}");
+        assert!(same.get("caption").is_none(), "{what}: a refusal was kept as a caption: {same}");
+        // The parts stay, so a retry against another model is one call by hash.
+        assert_eq!(same["needs_original"], false, "{what}: {same}");
+    }
+}
+
+/// The same, for the gemini dialect's own typed refusals: the prompt blocked before anything was
+/// generated, and the answer stopped part-way for a reason that is not an ordinary ending.
+#[test]
+fn the_gemini_dialect_catches_its_own_refusals() {
+    let refusals: &[(&str, Value, &str)] = &[
+        (
+            "a blocked prompt",
+            json!({ "promptFeedback": { "blockReason": "PROHIBITED_CONTENT" } }),
+            "PROHIBITED_CONTENT",
+        ),
+        (
+            "a stopped answer",
+            json!({ "candidates": [{ "finishReason": "SAFETY", "content": { "parts": [] } }] }),
+            "SAFETY",
+        ),
+    ];
+    for (what, answer, expected) in refusals {
+        let daemon = daemon();
+        let fake = Fake::start();
+        fake.on("POST", ":generateContent", 200, answer);
+        let _admin = wire_up(&daemon, &fake, "gemini", &["immediate"]);
+        let mut agent = daemon.connect();
+        agent.open();
+        let mdir = scratch().join("media-refusal-gemini");
+        let red = media(&mdir, "red.png", &["-f", "lavfi", "-i", "color=c=red:s=64x64", "-frames:v", "1"]);
+
+        let answered = agent.tool(
+            "caption",
+            json!({ "kind": "image", "path": red.to_str().expect("UTF-8") }),
+        );
+        let item = &answered["result"]["structuredContent"];
+        assert_eq!(item["state"], "failed", "{what}: {item}");
+        assert_eq!(item["class"], "rejected", "{what}: {item}");
+        assert!(
+            item["error"].as_str().unwrap_or("").contains(expected),
+            "{what}: the reason is not carried: {item}"
+        );
+        assert!(item.get("caption").is_none(), "{what}: {item}");
+    }
+}
+
 /// Test 8, first half: the retry rule. A connection the provider refuses is tried again, and a
 /// held answer is not, because the provider may already have the request.
 #[test]

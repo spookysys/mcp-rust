@@ -143,13 +143,24 @@ const MAIN_TOOLS: &[Tool] = &[
         "caption",
         leaves_machine!(
             "One item, now: from the table if it is there, else prepared and asked of the \
-             `immediate` model, blocking until the caption is here. Give `path`, `sha256`, or \
-             both; the reply carries the hash to use from then on."
+             `immediate` model. Give `path`, `sha256`, or both; the reply carries the hash to use \
+             from then on.\n\n\
+             A model can take longer than a client will wait. So this answers within `wait` \
+             seconds whatever happens: with the caption if it is there, and otherwise with \
+             `state: working` and the hash. The work goes on either way - call `lookup` with that \
+             hash to collect the caption, and nothing is asked or paid for twice."
         ),
         || {
             json!({
                 "type": "object",
-                "properties": { "kind": kind_arg(), "path": path_arg(), "sha256": sha_arg() },
+                "properties": {
+                    "kind": kind_arg(), "path": path_arg(), "sha256": sha_arg(),
+                    "wait": { "type": "number", "minimum": 0,
+                              "description": "Seconds to wait for the model before answering \
+                                              `working`. 50 by default, which sits inside the \
+                                              minute most clients allow a call. 0 waits for as \
+                                              long as the ask itself may, which is ten minutes." },
+                },
                 "required": ["kind"],
             })
         },

@@ -516,28 +516,50 @@ The default prompts ship in code, next to the settings, and `reset_kind` brings 
 They are written for a search index, because that is what the captions are for: small text that
 stands in for a large file.
 
+Each ends with the same two rules, which are about the shape of the answer rather than the media.
+**The caption is a record, not a conversation**: a model told only what to describe will, given
+something it cannot describe, address the person and ask them to send another file - "Please upload
+your image so I can assist you!" is a real caption a real model wrote here, for a picture it had
+been given. **And a file the prompt does not fit still gets described**: told what to do with a
+blank page, a flat colour, a test pattern, silence or a single tone, the model writes down what it
+actually received instead of insisting nothing arrived. Both failures are cheap to meet and
+expensive to keep, because a caption is stored and served from then on.
+
 - **image**: "Describe this image for a search index. Write three short paragraphs. 1: what is in
   the picture: the subject, the setting, the people by role rather than name, the objects, and the
   time of day if you can tell. 2: the mood and the style: the light, the colours, and whether it is a
   photo, a drawing, a screenshot, or a diagram. 3: every piece of text in the image, word for word,
-  in reading order, and its language. End with one line of five to ten keywords."
+  in reading order, and its language. End with one line of five to ten keywords. You are writing a
+  record, not talking to anyone: never address a reader and never ask for another file. If the
+  picture is blank, one flat colour, a test pattern, too dark to make out, or otherwise not
+  something the above fits, say so in one sentence and describe exactly what you did receive."
 - **document**: "Summarise this document for a search index. Say what it is (a letter, an invoice, a
   contract, an article, a form), who it is from and to, and what it is about. List every date,
   amount, reference number, and name in it. Then give a one-paragraph summary in the document's own
-  language. End with one line of five to ten keywords."
+  language. End with one line of five to ten keywords. You are writing a record, not talking to
+  anyone: never address a reader and never ask for another file. If the page is blank, unreadable,
+  or carries no document at all, say so in one sentence and describe exactly what you did
+  receive."
 - **speech**: "Transcribe the speech word for word, in its own language. Start a new line when the
   speaker changes, and label the speakers Speaker 1, Speaker 2, and so on when you can tell them
   apart. Write [inaudible] for what you cannot make out, and leave filler sounds out. After the
   transcript, add one line with the language, the number of speakers, and the setting (a call, a
-  lecture, a conversation) as far as you can tell."
+  lecture, a conversation) as far as you can tell. You are writing a record, not talking to anyone:
+  never address a reader and never ask for another file. If there is no speech - silence, a tone,
+  noise, or music alone - say so in one sentence and describe what you did hear."
 - **music**: "Describe this music so a person can find it again: the genre and subgenre, the tempo,
   the mood, the instruments, whether there are vocals and in which language, and the lyrics you can
   make out. Name the artist or the song only if you are sure, and say unknown otherwise. End with one
-  line of five to ten keywords."
+  line of five to ten keywords. You are writing a record, not talking to anyone: never address a
+  reader and never ask for another file. If this is not music - silence, a single tone, a test
+  signal, noise, or speech alone - say so in one sentence and describe what you did hear."
 - **video**: "You get frames taken at equal intervals, in order, and the audio track. Describe the
   video for a search index: what happens, in order; who appears, by role rather than name; where it
   is; what is said, as a transcript if it is short and as a summary if it is long; and any text on
-  screen, word for word. End with one line of five to ten keywords."
+  screen, word for word. End with one line of five to ten keywords. You are writing a record, not
+  talking to anyone: never address a reader and never ask for another file. If the frames are
+  blank, a test pattern, or otherwise carry no scene, and if the audio is silence or a tone, say so
+  in one sentence and describe exactly what you did receive."
 
 ## 6. Providers and dialects
 
@@ -549,6 +571,30 @@ drop `/v1beta`). Defaults the page offers:
 |---|---|---|
 | `gemini` | `https://generativelanguage.googleapis.com/v1beta` | `x-goog-api-key: <key>` |
 | `openai` | `https://api.openai.com/v1` | `Authorization: Bearer <key>` |
+
+### A refusal is not a caption
+
+A model that will not describe a file has to be told apart from one that did, because a caption is
+stored and served from then on: kept as a caption, a refusal becomes that file's permanent record,
+is answered as a hit ever after, and counts as a successful ask. It is a `rejected` failure
+instead, with the parts kept, so the same file can be tried against another model by hash alone.
+
+Three things are looked for, and the first two need nothing of the model:
+
+- the `openai` dialect's own signals - `finish_reason: content_filter`, or a `refusal` on the
+  message;
+- the `gemini` dialect's - a `promptFeedback.blockReason`, or a `finishReason` that is not `STOP`
+  or `MAX_TOKENS`;
+- the token `CANNOT_DESCRIBE:`, which every prompt tells the model to answer with, and its reason,
+  when it will not describe a file at all.
+
+The third exists because the first two are often absent. A refusal on policy usually arrives as
+`finish_reason: stop` and ordinary prose - "I can't fulfill this request, as this image depicts
+explicit adult content that violates safety and content policies" is one this daemon really
+received, in a 200 with nothing else in it to go on. **Matching prose is not the answer**: refusals
+are worded a thousand ways, a caption that merely reads like one would be thrown away, and text put
+in a file on purpose could make a model produce one. A token the prompt asks for is a thing the
+daemon defined, and it is all that is matched.
 
 A provider without a key sends no key header. That is what a local server (llama.cpp, Ollama) wants,
 and it is what the tests use. A provider that needed one answers 401, which is `blocked`. The status
@@ -623,7 +669,7 @@ decides what to do next; the daemon keeps the parts for 72 hours so that a secon
 |---|---|---|
 | `transient` | try again soon | connection refused, TLS error, a failure while sending or waiting, HTTP 408, 429, 500-504, 529; a batch the provider expired; an item the provider did not answer |
 | `blocked` | a person must act | 401, 402, 403, 404 (no such model); keyring locked; no model chosen for the slot; ffmpeg or tesseract missing |
-| `rejected` | this item, with this model, will not work | 400, 413; the model refused or answered nothing; an answer cut short; ffmpeg cannot decode the file; a part over the size cap; a wrong hash |
+| `rejected` | this item, with this model, will not work | 400, 413; a refusal (see below); the model answered nothing; an answer cut short; ffmpeg cannot decode the file; a part over the size cap; a wrong hash |
 
 A failed row records the `step` (`hash`, `prepare`, `ask`, `submit`, `collect`), the class, and the
 provider's message. Whatever the class, the parts stay until their 72 hours run out, because a
@@ -1060,6 +1106,14 @@ for the tests and for nothing else.
     lines, and the status card shows the level; back at `info` they stop; the level survives a
     restart of the daemon. At `trace`, the whole journal of a `caption` run contains neither the
     caption text, nor the prompt, nor any base64 of the parts.
+15. A refusal is a failure and never a caption: the `CANNOT_DESCRIBE:` token and an `openai`
+    `content_filter` each become `rejected` at step `ask` carrying the reason, with no caption in
+    the reply and none stored for `lookup` to serve as a hit later, and the parts kept; the
+    `gemini` dialect does the same for a `promptFeedback.blockReason` and for a `finishReason` of
+    `SAFETY`.
+16. A model slower than the caller: with `wait: 1` against a fake that holds its answer for three
+    seconds, `caption` answers `working` with the hash inside the second, the ask is not cancelled,
+    and `lookup` has the caption when it lands, with the model asked once. `wait: 0` waits for it.
 
 Then: `cargo xtask install mediacaption`, open the Cockpit page, paste a key into one of the three
 seeded providers - the slots already name one - and

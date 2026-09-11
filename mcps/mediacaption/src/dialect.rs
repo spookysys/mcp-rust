@@ -37,6 +37,11 @@ pub struct Failure {
     /// `transient`, `blocked`, or `rejected`.
     pub class: &'static str,
     pub message: String,
+    /// The provider's own answer, where there was one worth keeping. A refusal is the case that
+    /// wants it: the message says what was made of the answer, and this is the answer itself, so
+    /// `inspect` can show what a model actually sent when it declined. Kept on the failed row for
+    /// the same reason a successful one keeps its response.
+    pub body: Option<Value>,
 }
 
 impl Failure {
@@ -44,6 +49,7 @@ impl Failure {
         Failure {
             class: "transient",
             message: message.into(),
+            body: None,
         }
     }
 
@@ -51,7 +57,14 @@ impl Failure {
         Failure {
             class: "rejected",
             message: message.into(),
+            body: None,
         }
+    }
+
+    /// The provider's answer, kept with the failure.
+    pub fn about(mut self, body: Value) -> Failure {
+        self.body = Some(body);
+        self
     }
 }
 
@@ -71,6 +84,32 @@ pub struct Answer {
     pub caption: String,
     pub model_version: Option<String>,
     pub response: Value,
+}
+
+/// What a model is told to answer when it will not describe a file, and what this looks for.
+///
+/// A model that declines on policy usually says so in prose, with `finish_reason: stop` and no
+/// field anywhere to say what happened - a real refusal here read "I can't fulfill this request, as
+/// this image depicts explicit adult content", carrying nothing a machine could act on. Stored as a
+/// caption, that sentence becomes the file's permanent record, is served as a hit ever after, and
+/// counts as a successful ask.
+///
+/// Matching such prose is not the answer: refusals are phrased a thousand ways, and content that
+/// merely looks like one would be thrown away. So the prompt gives the refusal a place to declare
+/// itself, and this matches only that token. A provider with a typed signal - `content_filter`, a
+/// `refusal` field, Gemini's `SAFETY` - is caught by the dialect instead, and needs no cooperation
+/// from the model at all.
+pub const CANNOT: &str = "CANNOT_DESCRIBE:";
+
+/// The refusal in an answer's text, if the model declared one. The reason is whatever follows the
+/// token, or the whole line when it said nothing more.
+pub fn declared_refusal(caption: &str) -> Option<String> {
+    let rest = caption.trim_start().strip_prefix(CANNOT)?.trim();
+    Some(if rest.is_empty() {
+        "the model would not describe this file and gave no reason".to_owned()
+    } else {
+        rest.to_owned()
+    })
 }
 
 /// What one listing says about one of our batches.
@@ -111,11 +150,13 @@ impl Wire {
         let dialect = Dialect::parse(&provider.dialect).map_err(|e| Failure {
             class: "blocked",
             message: e,
+        body: None,
         })?;
         let key = mcp::secret::lookup(crate::settings::SERVICE, &provider.provider).map_err(
             |e| Failure {
                 class: "blocked",
                 message: format!("the keyring could not be asked: {e}"),
+            body: None,
             },
         )?;
         Ok(Wire {
@@ -140,6 +181,7 @@ impl Wire {
         let mut base = Url::parse(&self.provider.url).map_err(|e| Failure {
             class: "blocked",
             message: format!("the provider's URL does not parse: {e}"),
+        body: None,
         })?;
         let mut whole = base.path.trim_end_matches('/').to_owned();
         whole.push_str(path);
@@ -160,6 +202,7 @@ impl Wire {
         mcp::serde_json::from_str(&answered).map_err(|e| Failure {
             class: "transient",
             message: format!("the provider answered something that is not JSON: {e}"),
+        body: None,
         })
     }
 
@@ -222,6 +265,7 @@ impl Wire {
                         Failure {
                             class: class_of(response.status),
                             message: format!("HTTP {}: {their_words}", response.status),
+                        body: None,
                         },
                         retryable,
                     )
@@ -260,6 +304,7 @@ pub fn base64_of(dir: &std::path::Path, part: &Part) -> Result<String, Failure> 
     let bytes = std::fs::read(dir.join(&part.name)).map_err(|e| Failure {
         class: "transient",
         message: format!("cannot read the prepared part {}: {e}", part.name),
+    body: None,
     })?;
     Ok(net::b64::encode(&bytes))
 }

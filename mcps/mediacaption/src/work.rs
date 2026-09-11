@@ -578,6 +578,65 @@ fn parts_from_record(row: &db::Row) -> Result<Vec<prepare::Part>, String> {
 
 // ---- asking the interactive model ------------------------------------------------------------------
 
+/// Ask, but give up waiting after `wait` and answer `working` instead - the work goes on.
+///
+/// A `caption` call used to block until the model answered, however long that took. The daemon
+/// allows ten minutes; a client allows about one, and when its patience ran out it learned nothing
+/// at all: no state, no hash, no way to ask again. The work still finished and the caption still
+/// landed, so the worst case was a call that succeeded and a caller that believed it had failed.
+/// A real video caption measured 62 seconds, which is exactly that case.
+///
+/// So the ask moves to a thread that owns the item's claim, and this waits on it for `wait`. Past
+/// that the reply says `working` and carries the hash to come back with, `lookup` collects the
+/// caption when it lands, and nothing is asked twice: the claim stays held until the ask ends, so
+/// a second call waits on it rather than paying again. `None` waits as long as the ask itself may.
+fn ask_within(
+    kind: &'static prepare::Kind,
+    sha256: &str,
+    path: Option<&str>,
+    held: Claim,
+    wait: Option<Duration>,
+) -> Result<Value, String> {
+    let Some(limit) = wait else {
+        let answered = ask_immediate(kind, sha256, path);
+        drop(held);
+        return answered;
+    };
+    let (tell, hear) = std::sync::mpsc::channel();
+    let (mine, path_of_mine) = (sha256.to_owned(), path.map(str::to_owned));
+    std::thread::spawn(move || {
+        // The claim goes with the work, not with the caller: it is released when the ask ends.
+        let _held = held;
+        let answered = ask_immediate(kind, &mine, path_of_mine.as_deref());
+        // Nobody may be listening any more, which is the whole point of this.
+        let _ = tell.send(answered);
+    });
+    match hear.recv_timeout(limit) {
+        Ok(answered) => answered,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            journal::info!(
+                "caption kind={} sha256={sha256} still going after {:.3}s; answering working",
+                kind.name,
+                limit.as_secs_f64()
+            );
+            // The parts are on disk, so the file is not needed again whatever happens next.
+            let mut out = json!({
+                "kind": kind.name, "sha256": sha256,
+                "state": "working", "needs_original": false,
+            });
+            if let Some(path) = path {
+                out["path"] = json!(path);
+            }
+            Ok(out)
+        }
+        // The thread ended without sending, which is a panic inside the ask. The lib turns this
+        // call into a failed one, and the row keeps whatever the ask managed to record.
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err("the ask ended without an answer; see the journal for the backtrace".to_owned())
+        }
+    }
+}
+
 /// Ask the `immediate` model for one item whose parts are on disk, with the item's claim held by
 /// the caller. Records the attempt, stores the outcome, answers the fresh row, and deletes the
 /// parts right after a caption lands.
@@ -650,7 +709,8 @@ fn ask_immediate(kind: &'static prepare::Kind, sha256: &str, path: Option<&str>)
             failure.class,
             failure.message
         );
-        db::ask_failed(kind.name, sha256, failure.class, &failure.message)?;
+        let body = failure.body.as_ref().map(|body| scrub_nulls(body.clone()).to_string());
+        db::ask_failed(kind.name, sha256, failure.class, &failure.message, body.as_deref())?;
     }
     let mut row = db::item(kind.name, sha256)?;
     Ok(reply(row.as_mut(), kind.name, sha256, path))
@@ -1015,9 +1075,15 @@ pub fn discard(ctx: &Ctx) -> Result<Out, String> {
     Ok(counted(replies).into())
 }
 
+/// How long `caption` waits for the model before it answers `working` instead. Fifty seconds sits
+/// inside the minute most clients allow a tool call, so the caller hears something rather than
+/// losing the connection on work that is going fine.
+const WAIT_DEFAULT: f64 = 50.0;
+
 /// One item, now: from the table if it is there, else prepared and asked of the `immediate`
-/// model, blocking until the caption is here. The card is pushed once at the end, whatever
-/// happened: a hit moves its totals, and everything else moves its counts.
+/// model. It waits `wait` seconds for the model and then answers `working` with the hash, unless
+/// `wait` is 0, which waits for as long as the ask itself may. The card is pushed once at the end,
+/// whatever happened: a hit moves its totals, and everything else moves its counts.
 pub fn caption(ctx: &Ctx) -> Result<Out, String> {
     let out = caption_now(ctx);
     mcp::changed(mcp::STATUS);
@@ -1029,6 +1095,17 @@ fn caption_now(ctx: &Ctx) -> Result<Out, String> {
     let named = named(ctx.args, true)?;
     let kind = named.kind;
     let stop = || ctx.cancelled();
+    // 0 means "no deadline of my own", for a caller that can wait as long as the daemon will.
+    // Fractions are allowed, because a test that wants the `working` path without a slow model
+    // asks for a hundredth of a second, and nothing is gained by making it round up to one.
+    let seconds = match ctx.args.get("wait") {
+        None => WAIT_DEFAULT,
+        Some(given) => given
+            .as_f64()
+            .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+            .ok_or("`wait` must be a number of seconds, 0 or more; 0 waits for as long as it takes")?,
+    };
+    let wait = (seconds > 0.0).then(|| Duration::from_secs_f64(seconds));
 
     // A hash is trusted for a hit: the row is looked up before any file is opened.
     if let Some(sha256) = &named.sha256 {
@@ -1123,7 +1200,7 @@ fn caption_now(ctx: &Ctx) -> Result<Out, String> {
                         }
                     }
                 }
-                return Ok(ask_immediate(kind, &sha256, path)?.into());
+                return Ok(ask_within(kind, &sha256, path, held, wait)?.into());
             }
             other => {
                 // `none`, `failed`, or `prepared`: the ask path. A live reservation is taken away;
@@ -1146,7 +1223,7 @@ fn caption_now(ctx: &Ctx) -> Result<Out, String> {
                         return Ok(reply(fresh.as_mut(), kind.name, &sha256, Some(path)).into());
                     }
                 }
-                return Ok(ask_immediate(kind, &sha256, path)?.into());
+                return Ok(ask_within(kind, &sha256, path, held, wait)?.into());
             }
         }
     }

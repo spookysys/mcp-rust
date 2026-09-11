@@ -60,15 +60,33 @@ pub fn request(
 }
 
 /// Read one chat completion into an answer. `length` means the answer was cut short, and a cut
-/// answer is not a caption.
+/// answer is not a caption; a refusal is not one either, however it arrives.
 fn answer_of(response: Value) -> Result<Answer, Failure> {
     let choice = &response["choices"][0];
     if choice["finish_reason"] == "length" {
         return Err(Failure::rejected("the answer was cut at 16000 tokens"));
     }
+    // The two typed refusals this dialect has: the filter stopped the answer, or the model
+    // declined in the field made for it. Neither needs the model to have been told anything.
+    if choice["finish_reason"] == "content_filter" {
+        return Err(
+            Failure::rejected("refused by the provider's content filter").about(response),
+        );
+    }
+    if let Some(refused) = choice["message"]["refusal"].as_str() {
+        if !refused.trim().is_empty() {
+            let why = format!("refused in the model's `refusal` field: {refused}");
+            return Err(Failure::rejected(why).about(response));
+        }
+    }
     let caption = choice["message"]["content"].as_str().unwrap_or("").to_owned();
     if caption.trim().is_empty() {
         return Err(Failure::rejected("the model answered nothing"));
+    }
+    // And the untyped one, which only the prompt can arrange.
+    if let Some(why) = crate::dialect::declared_refusal(&caption) {
+        let said = format!("refused by the model, which said so with `CANNOT_DESCRIBE:`: {why}");
+        return Err(Failure::rejected(said).about(response));
     }
     Ok(Answer {
         caption,
@@ -252,6 +270,7 @@ pub fn results(wire: &Wire, id: &str) -> Result<Collected, Failure> {
                 Err(Failure {
                     class: if matches!(status, 429 | 500..=599) { "transient" } else { "rejected" },
                     message: format!("HTTP {status}: {said}"),
+                body: None,
                 })
             };
             items.push(ItemResult { key, outcome });
