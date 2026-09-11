@@ -11,8 +11,11 @@
 //! snapshot in [`crate::snapshot`] and the waiting before a click in [`crate::act`].
 //!
 //! A page is reached through a session. Chrome calls the browser one thing and each tab another, and a
-//! command meant for a tab carries that tab's `sessionId`. [`Cdp::page`] adds it and [`Cdp::browser`]
-//! does not, which is the whole of the difference.
+//! command meant for a tab carries that tab's `sessionId`. [`Tab::page`] adds it and [`Cdp::browser`]
+//! does not, which is the whole of the difference. Several tabs can be attached at once, each with its
+//! own session, and an event Chrome sends about a tab carries that session too, so the reader files it
+//! under the tab it belongs to. That is what lets two agents work in two tabs at the same time without
+//! one reading the other's console.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -22,6 +25,7 @@ use std::time::{Duration, Instant};
 
 use mcp::{Value, json};
 
+use crate::snapshot::Refs;
 use crate::ws;
 
 /// How long to wait for a reply before giving up on it.
@@ -76,9 +80,12 @@ pub struct Dialog {
     pub message: String,
 }
 
-/// What Chrome said without being asked.
+/// What Chrome said about one tab without being asked.
 #[derive(Default)]
 pub struct Events {
+    /// True once Chrome has detached from the tab, which is what closing it does. A command to a
+    /// closed tab would fail with Chrome's words for it; this lets the tab say so in ours.
+    gone: AtomicBool,
     console: Mutex<Vec<Line>>,
     /// Requests in the order they started, each under the id Chrome uses to report on it later.
     requests: Mutex<Vec<(String, Request)>>,
@@ -287,19 +294,35 @@ fn said(args: Option<&Value>) -> String {
         .join(" ")
 }
 
-/// A connection to one Chrome, and the tab it is driving.
+/// A connection to one Chrome.
 pub struct Cdp {
     writer: Mutex<ws::Writer>,
     next_id: AtomicI64,
     waiting: Arc<Mutex<HashMap<i64, SyncSender<Value>>>>,
-    /// The session [`Cdp::page`] commands carry, and the tab it belongs to. Empty until the first
-    /// attach. Both are kept because they answer different questions: Chrome wants the session on a
-    /// command, and a caller listing the tabs wants to know which tab that is.
-    session: Mutex<(String, String)>,
-    pub events: Arc<Events>,
+    /// The records of each attached tab, under the session id Chrome puts on that tab's events.
+    attached: Arc<Mutex<HashMap<String, Arc<Events>>>>,
     /// False once the reader has seen the connection end, so a later command fails at once rather
     /// than waiting a minute for a reply that cannot come.
     alive: Arc<AtomicBool>,
+}
+
+/// One tab this daemon is attached to.
+///
+/// Everything a tool needs to work in one tab while another tool works in another: the session its
+/// commands carry, the records Chrome sent about it, and the handles the last snapshot of it handed
+/// out. Nothing here is shared between tabs, so a snapshot in one never invalidates a handle in the
+/// other.
+pub struct Tab {
+    cdp: Arc<Cdp>,
+    session: String,
+    /// Chrome's id for the tab.
+    pub target: String,
+    /// What the caller that opened the tab called it, so it can name the tab by that instead of by
+    /// Chrome's id. Chrome has no such thing: a tab's title is the page's, and changes with the page.
+    pub name: Option<String>,
+    pub events: Arc<Events>,
+    /// The handles the last snapshot handed out. Cleared whenever the page changes under them.
+    pub refs: Mutex<Refs>,
 }
 
 impl Cdp {
@@ -307,10 +330,10 @@ impl Cdp {
     pub fn connect(host: &str, port: u16, path: &str) -> Result<Cdp, String> {
         let (writer, mut reader) = ws::connect(host, port, path)?;
         let waiting: Arc<Mutex<HashMap<i64, SyncSender<Value>>>> = Arc::default();
-        let events: Arc<Events> = Arc::default();
+        let attached: Arc<Mutex<HashMap<String, Arc<Events>>>> = Arc::default();
         let alive = Arc::new(AtomicBool::new(true));
 
-        let (mine, theirs) = (waiting.clone(), events.clone());
+        let (mine, tabs) = (waiting.clone(), attached.clone());
         let ended = alive.clone();
         std::thread::spawn(move || {
             while let Ok(Some(text)) = reader.next() {
@@ -321,8 +344,25 @@ impl Cdp {
                     if let Some(waiter) = hold(&mine, "the waiting commands").remove(&id) {
                         let _ = waiter.try_send(message);
                     }
-                } else if let Some(method) = message.get("method").and_then(Value::as_str) {
-                    theirs.record(method, message.get("params").unwrap_or(&Value::Null));
+                    continue;
+                }
+                let Some(method) = message.get("method").and_then(Value::as_str) else {
+                    continue;
+                };
+                let params = message.get("params").unwrap_or(&Value::Null);
+                // An event about a tab carries that tab's session; one about the browser carries
+                // none. The one browser event read here is Chrome letting go of a tab, which is how a
+                // tab the person closed stops answering in Chrome's words and starts answering in ours.
+                if let Some(session) = message.get("sessionId").and_then(Value::as_str) {
+                    let tab = hold(&tabs, "the attached tabs").get(session).cloned();
+                    if let Some(tab) = tab {
+                        tab.record(method, params);
+                    }
+                } else if method == "Target.detachedFromTarget"
+                    && let Some(session) = params.get("sessionId").and_then(Value::as_str)
+                    && let Some(tab) = hold(&tabs, "the attached tabs").remove(session)
+                {
+                    tab.gone.store(true, Ordering::Relaxed);
                 }
             }
             // The connection has ended, so no reply will ever arrive. Waking everyone waiting turns a
@@ -337,8 +377,7 @@ impl Cdp {
             writer: Mutex::new(writer),
             next_id: AtomicI64::new(0),
             waiting,
-            session: Mutex::new((String::new(), String::new())),
-            events,
+            attached,
             alive,
         })
     }
@@ -348,46 +387,18 @@ impl Cdp {
         self.send(method, params, None)
     }
 
-    /// Send a command to the tab this connection is driving.
-    ///
-    /// A page showing an `alert` or a `confirm` has its renderer stopped, so it answers nothing until
-    /// somebody presses a button. Every command sent to one would wait out the full minute and then
-    /// fail with a timeout, which says nothing about what is wrong. So a dialog that is already open
-    /// is refused here, at once, with the message that tells a caller what to do about it.
-    pub fn page(&self, method: &str, params: Value) -> Result<Value, String> {
-        let session = hold(&self.session, "the attached tab").0.clone();
-        if session.is_empty() {
-            return Err("no tab is attached yet".to_owned());
-        }
-        if method != UNBLOCK
-            && let Some(waiting) = self.events.dialog()
-        {
-            return Err(format!(
-                "the page is waiting on a {} that says \"{}\", and answers nothing until it is dealt \
-                 with. Call `handle_dialog` first.",
-                waiting.kind, waiting.message
-            ));
-        }
-        self.send(method, params, Some(&session))
-    }
-
     /// True while the connection to Chrome is still open. A tool checks it to tell "the browser died"
     /// from "that command failed".
     pub fn alive(&self) -> bool {
         self.alive.load(Ordering::Relaxed)
     }
 
-    /// Which tab commands go to now, by Chrome's id for it.
-    pub fn driving(&self) -> String {
-        hold(&self.session, "the attached tab").1.clone()
-    }
-
-    /// Drive `target` from now on, and switch on the events this backend reads.
+    /// Attach to `target`, and switch on the events this backend reads.
     ///
     /// Every one of the five has to be asked for. Chrome sends no console line, no request, and no
     /// dialog until something enables that group, so a page opened without this looks silent whatever
     /// it does.
-    pub fn attach(&self, target: &str) -> Result<(), String> {
+    pub fn attach(self: &Arc<Cdp>, target: &str) -> Result<Tab, String> {
         let reply = self.browser(
             "Target.attachToTarget",
             json!({ "targetId": target, "flatten": true }),
@@ -397,12 +408,20 @@ impl Cdp {
             .and_then(Value::as_str)
             .ok_or("Chrome attached to the tab without giving a session")?
             .to_owned();
-        *hold(&self.session, "the attached tab") = (session, target.to_owned());
+        let events: Arc<Events> = Arc::default();
         // A page target and its main frame carry the same id, so this is how the records tell the
         // page itself from a frame inside it.
-        self.events.frames_from(target);
+        events.frames_from(target);
+        hold(&self.attached, "the attached tabs").insert(session.clone(), events.clone());
 
-        self.events.page_changed();
+        let tab = Tab {
+            cdp: self.clone(),
+            session,
+            target: target.to_owned(),
+            name: None,
+            events,
+            refs: Mutex::new(Refs::new()),
+        };
         for switch in [
             "Page.enable",
             "Runtime.enable",
@@ -410,19 +429,19 @@ impl Cdp {
             "Log.enable",
             "DOM.enable",
         ] {
-            self.page(switch, json!({}))?;
+            tab.page(switch, json!({}))?;
         }
-        Ok(())
+        Ok(tab)
     }
 
-    fn send(&self, method: &str, params: Value, session: Option<&str>) -> Result<Value, String> {
+    fn send(&self, method: &str, params: Value, session: Option<&Tab>) -> Result<Value, String> {
         if !self.alive() {
             return Err("the browser is not running any more".to_owned());
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let mut message = json!({ "id": id, "method": method, "params": params });
-        if let Some(session) = session {
-            message["sessionId"] = json!(session);
+        if let Some(tab) = session {
+            message["sessionId"] = json!(tab.session);
         }
 
         // The waiter is registered before the command goes out. Registering after would lose the
@@ -446,7 +465,7 @@ impl Cdp {
                 }
                 Err(RecvTimeoutError::Timeout) => {}
             }
-            if method != UNBLOCK && self.events.dialog().is_some() {
+            if method != UNBLOCK && session.is_some_and(|tab| tab.events.dialog().is_some()) {
                 // The command went out and the page put a dialog up in front of it. There is nothing
                 // to report about the command itself, and the dialog is reported by whoever asked.
                 hold(&self.waiting, "the waiting commands").remove(&id);
@@ -464,6 +483,56 @@ impl Cdp {
             return Err(format!("{method}: {said}"));
         }
         Ok(reply.get("result").cloned().unwrap_or(Value::Null))
+    }
+}
+
+impl Tab {
+    /// Send a command to the browser itself, such as listing the tabs.
+    pub fn browser(&self, method: &str, params: Value) -> Result<Value, String> {
+        self.cdp.browser(method, params)
+    }
+
+    /// Send a command to this tab.
+    ///
+    /// A page showing an `alert` or a `confirm` has its renderer stopped, so it answers nothing until
+    /// somebody presses a button. Every command sent to one would wait out the full minute and then
+    /// fail with a timeout, which says nothing about what is wrong. So a dialog that is already open
+    /// is refused here, at once, with the message that tells a caller what to do about it.
+    pub fn page(&self, method: &str, params: Value) -> Result<Value, String> {
+        if self.gone() {
+            return Err(format!(
+                "the tab `{}` has been closed. List the tabs and work in one that is open.",
+                self.target
+            ));
+        }
+        if method != UNBLOCK
+            && let Some(waiting) = self.events.dialog()
+        {
+            return Err(format!(
+                "the page is waiting on a {} that says \"{}\", and answers nothing until it is dealt \
+                 with. Call `handle_dialog` first.",
+                waiting.kind, waiting.message
+            ));
+        }
+        self.cdp.send(method, params, Some(self))
+    }
+
+    /// True once Chrome has let go of this tab, which is what closing it does.
+    pub fn gone(&self) -> bool {
+        self.events.gone.load(Ordering::Relaxed)
+    }
+
+    /// The handles the last snapshot of this tab handed out.
+    pub fn refs(&self) -> MutexGuard<'_, Refs> {
+        hold(&self.refs, "the handles")
+    }
+}
+
+impl Drop for Tab {
+    fn drop(&mut self) {
+        // Nobody holds this tab any more, so its records can go. The tab itself stays open in the
+        // browser; a person may be looking at it.
+        hold(&self.cdp.attached, "the attached tabs").remove(&self.session);
     }
 }
 

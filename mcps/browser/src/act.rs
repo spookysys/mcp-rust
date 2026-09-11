@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use mcp::{Value, json};
 
-use crate::cdp::Cdp;
+use crate::cdp::Tab;
 use crate::snapshot::{Refs, Target};
 
 /// How long to wait for an element to become ready before giving up.
@@ -68,8 +68,8 @@ pub fn resolve(refs: &Refs, handle: &str) -> Result<Target, String> {
 }
 
 /// Get hold of the element in the page, so a function can run on it.
-fn object(cdp: &Cdp, target: &Target) -> Result<String, String> {
-    let resolved = cdp
+fn object(tab: &Tab, target: &Target) -> Result<String, String> {
+    let resolved = tab
         .page(
             "DOM.resolveNode",
             json!({ "backendNodeId": target.backend_id }),
@@ -93,10 +93,10 @@ fn object(cdp: &Cdp, target: &Target) -> Result<String, String> {
 }
 
 /// Wait until the element can be clicked, and answer with where to click it.
-fn ready(cdp: &Cdp, target: &Target, object_id: &str) -> Result<(f64, f64), String> {
+fn ready(tab: &Tab, target: &Target, object_id: &str) -> Result<(f64, f64), String> {
     // Asked for once, before the waiting starts: an element below the fold is the ordinary case, not
     // something that will fix itself if we watch it.
-    let _ = cdp.page(
+    let _ = tab.page(
         "DOM.scrollIntoViewIfNeeded",
         json!({ "backendNodeId": target.backend_id }),
     );
@@ -104,7 +104,7 @@ fn ready(cdp: &Cdp, target: &Target, object_id: &str) -> Result<(f64, f64), Stri
     let deadline = Instant::now() + PATIENCE;
     let mut last = "it never became ready".to_owned();
     loop {
-        let said = cdp.page(
+        let said = tab.page(
             "Runtime.callFunctionOn",
             json!({
                 "objectId": object_id,
@@ -142,10 +142,10 @@ fn ready(cdp: &Cdp, target: &Target, object_id: &str) -> Result<(f64, f64), Stri
 }
 
 /// Move the pointer over an element, and answer with where it ended up.
-pub fn hover(cdp: &Cdp, target: &Target) -> Result<(f64, f64), String> {
-    let object_id = object(cdp, target)?;
-    let (x, y) = ready(cdp, target, &object_id)?;
-    cdp.page(
+pub fn hover(tab: &Tab, target: &Target) -> Result<(f64, f64), String> {
+    let object_id = object(tab, target)?;
+    let (x, y) = ready(tab, target, &object_id)?;
+    tab.page(
         "Input.dispatchMouseEvent",
         json!({ "type": "mouseMoved", "x": x, "y": y, "button": "none" }),
     )?;
@@ -156,16 +156,16 @@ pub fn hover(cdp: &Cdp, target: &Target) -> Result<(f64, f64), String> {
 ///
 /// The pointer moves there first. A page with a menu that opens on hover needs that move to have
 /// happened, and a click that teleports is a click such a page never sees.
-pub fn click(cdp: &Cdp, target: &Target, button: &str, times: i64) -> Result<(), String> {
-    let (x, y) = hover(cdp, target)?;
+pub fn click(tab: &Tab, target: &Target, button: &str, times: i64) -> Result<(), String> {
+    let (x, y) = hover(tab, target)?;
     let at = |kind: &str| {
         json!({
             "type": kind, "x": x, "y": y, "button": button,
             "clickCount": times, "buttons": if kind == "mousePressed" { 1 } else { 0 },
         })
     };
-    cdp.page("Input.dispatchMouseEvent", at("mousePressed"))?;
-    cdp.page("Input.dispatchMouseEvent", at("mouseReleased"))?;
+    tab.page("Input.dispatchMouseEvent", at("mousePressed"))?;
+    tab.page("Input.dispatchMouseEvent", at("mouseReleased"))?;
     Ok(())
 }
 
@@ -174,13 +174,13 @@ pub fn click(cdp: &Cdp, target: &Target, button: &str, times: i64) -> Result<(),
 /// The field is emptied first unless the caller says otherwise, because "type the address" almost
 /// always means the address should be what is in the box afterwards, not what is in it plus what was
 /// there before.
-pub fn fill(cdp: &Cdp, target: &Target, text: &str, keep: bool) -> Result<(), String> {
-    let object_id = object(cdp, target)?;
-    ready(cdp, target, &object_id)?;
-    cdp.page("DOM.focus", json!({ "backendNodeId": target.backend_id }))?;
+pub fn fill(tab: &Tab, target: &Target, text: &str, keep: bool) -> Result<(), String> {
+    let object_id = object(tab, target)?;
+    ready(tab, target, &object_id)?;
+    tab.page("DOM.focus", json!({ "backendNodeId": target.backend_id }))?;
     if !keep {
         // Select everything in the field, so the text about to arrive replaces it.
-        cdp.page(
+        tab.page(
             "Runtime.callFunctionOn",
             json!({
                 "objectId": object_id,
@@ -191,7 +191,7 @@ pub fn fill(cdp: &Cdp, target: &Target, text: &str, keep: bool) -> Result<(), St
     // insertText rather than a key event for each character: it is one round trip instead of one per
     // letter, and it raises the `input` event that a page watching the field listens for. A page that
     // needs real key events has `press_key`.
-    cdp.page("Input.insertText", json!({ "text": text }))?;
+    tab.page("Input.insertText", json!({ "text": text }))?;
     Ok(())
 }
 
@@ -201,9 +201,9 @@ pub fn fill(cdp: &Cdp, target: &Target, text: &str, keep: bool) -> Result<(), St
 /// system and there is nothing on the page to click. The `change` event is raised by hand for the same
 /// reason: setting `value` from script does not raise one, and every page listening for the choice is
 /// listening for that.
-pub fn choose(cdp: &Cdp, target: &Target, wanted: &[String]) -> Result<Vec<String>, String> {
-    let object_id = object(cdp, target)?;
-    let said = cdp.page(
+pub fn choose(tab: &Tab, target: &Target, wanted: &[String]) -> Result<Vec<String>, String> {
+    let object_id = object(tab, target)?;
+    let said = tab.page(
         "Runtime.callFunctionOn",
         json!({
             "objectId": object_id,
@@ -257,7 +257,7 @@ function (wanted) {
 ///
 /// A key is sent as `rawKeyDown` then `keyUp`, which is what a page's keyboard handlers listen for.
 /// `Enter` in a form and `Escape` on a dialog both need this rather than `insertText`.
-pub fn press(cdp: &Cdp, key: &str, modifiers: i64) -> Result<(), String> {
+pub fn press(tab: &Tab, key: &str, modifiers: i64) -> Result<(), String> {
     let (code, text) = spelling(key);
     for kind in ["rawKeyDown", "keyUp"] {
         let mut event = json!({
@@ -273,7 +273,7 @@ pub fn press(cdp: &Cdp, key: &str, modifiers: i64) -> Result<(), String> {
             event["type"] = json!("keyDown");
             event["text"] = json!(text);
         }
-        cdp.page("Input.dispatchKeyEvent", event)?;
+        tab.page("Input.dispatchKeyEvent", event)?;
     }
     Ok(())
 }

@@ -1,8 +1,9 @@
 //! The browser this daemon runs, and the settings that decide how.
 //!
-//! One browser, started on the first tool call and kept for the life of the daemon. A tool takes the
-//! session out of the slot, releases the lock, does its work, and puts it back, so the lock is never
-//! held across a round trip to Chrome and the admin tools never wait behind a slow page.
+//! One browser, started on the first tool call and kept for the life of the daemon. A tool asks for
+//! one tab of it by name or by Chrome's id, gets a shared handle, and the lock on the session is let go
+//! before the tool does its work. So two agents in two tabs run at the same time, and a `wait_for` in
+//! one never holds up a click in the other.
 //!
 //! Whether the window is visible is worked out rather than assumed. A daemon started from a graphical
 //! session should show its window, because that is how a person logs into a site by hand and how they
@@ -10,15 +11,15 @@
 //! a visible Chrome there fails with a message about X. So the default follows the environment, and a
 //! person who wants the other one says so on the admin door.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Child;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use mcp::{Value, json, store, xdg};
 
-use crate::cdp::Cdp;
+use crate::cdp::{Cdp, Tab};
 use crate::chrome::{self, Chrome};
-use crate::snapshot::Refs;
 
 /// The settings file, under `$XDG_CONFIG_HOME/mcp-browser/`.
 const FILE: &str = "browser.json";
@@ -63,13 +64,47 @@ static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 /// closes the other. Which of the two is open decides what the page door can do.
 static SIGNING_IN: Mutex<Option<Child>> = Mutex::new(None);
 
-/// A browser that is running, and the connection driving it.
-pub struct Session {
+/// A browser that is running, the connection to it, and the tabs this daemon is attached to.
+struct Session {
     /// Killed when this is dropped, which is what stops a window outliving the daemon.
     _chrome: Chrome,
-    pub cdp: Cdp,
-    /// The handles the last snapshot handed out. Cleared whenever the page changes under them.
-    pub refs: Refs,
+    cdp: Arc<Cdp>,
+    /// By Chrome's id. A tab the person opened by hand is not here until a tool names it.
+    tabs: HashMap<String, Arc<Tab>>,
+}
+
+impl Session {
+    /// The tab called `wanted`, by the name its opener gave it or by Chrome's id, attaching to it if
+    /// this is the first time a tool names it.
+    fn tab(&mut self, wanted: &str) -> Result<Arc<Tab>, String> {
+        // A tab the person closed is still here until something asks for it.
+        self.tabs.retain(|_, tab| !tab.gone());
+        if let Some(tab) = self
+            .tabs
+            .values()
+            .find(|tab| tab.target == wanted || tab.name.as_deref() == Some(wanted))
+        {
+            return Ok(tab.clone());
+        }
+        let tab = self.cdp.attach(wanted).map_err(|e| {
+            if e.contains("No target with given id") {
+                format!(
+                    "there is no tab `{wanted}`. Call `tabs` for the ones that are open; one that \
+                     was open may have been closed since, and a name belongs to the tab that \
+                     `tabs` opened with it."
+                )
+            } else {
+                e
+            }
+        })?;
+        Ok(self.keep(tab))
+    }
+
+    fn keep(&mut self, tab: Tab) -> Arc<Tab> {
+        let tab = Arc::new(tab);
+        self.tabs.insert(tab.target.clone(), tab.clone());
+        tab
+    }
 }
 
 /// How the browser is started right now.
@@ -128,7 +163,8 @@ pub fn save(changed: impl FnOnce(&mut Settings)) -> Result<Settings, String> {
     if !same_browser {
         stop();
     } else if (before.width, before.height) != (settings.width, settings.height) {
-        let _ = with_browser(|session| resize(&session.cdp, settings.width, settings.height));
+        // One window holds every tab, so any tab will do to size it by.
+        let _ = any_tab().and_then(|tab| resize(&tab, settings.width, settings.height));
     }
     Ok(settings)
 }
@@ -190,12 +226,12 @@ pub fn sign_in(open: &str) -> Result<Settings, String> {
     Ok(settings)
 }
 
-/// Run `work` against the browser, starting one if none is running.
+/// The running browser, starting one if none is running.
 ///
 /// A browser that has died since the last call is replaced rather than reported: Chrome closed by the
 /// person, or gone with a crash, is a normal thing to find, and a tool that answered "the browser is
 /// gone" would leave the caller with nothing to do but ask again.
-pub fn with_browser<T>(work: impl FnOnce(&mut Session) -> Result<T, String>) -> Result<T, String> {
+fn session() -> Result<std::sync::MutexGuard<'static, Option<Session>>, String> {
     // A sign-in window holds the profile, so the automated browser cannot start while one is open.
     // Saying so beats letting Chrome refuse, which reads as a fault in this daemon.
     if signing_in() {
@@ -214,32 +250,153 @@ pub fn with_browser<T>(work: impl FnOnce(&mut Session) -> Result<T, String>) -> 
     if slot.is_none() {
         *slot = Some(start()?);
     }
+    Ok(slot)
+}
+
+/// Any open tab, for a command that is about the window rather than a page.
+fn any_tab() -> Result<Arc<Tab>, String> {
+    let mut slot = session()?;
     let session = slot.as_mut().ok_or("the browser did not start")?;
-    work(session)
+    let first = pages(&session.cdp)?
+        .first()
+        .and_then(|page| page["targetId"].as_str())
+        .ok_or("the browser has no tab")?
+        .to_owned();
+    session.tab(&first)
+}
+
+/// The tab a tool was asked to work in.
+///
+/// Named, it is that tab, by the name its opener gave it or by Chrome's id. Unnamed, it is the one tab
+/// the browser has, and with several open the answer is a refusal that lists them: guessing would put
+/// one agent's click into another agent's page.
+pub fn tab(wanted: Option<&str>) -> Result<Arc<Tab>, String> {
+    let mut slot = session()?;
+    let session = slot.as_mut().ok_or("the browser did not start")?;
+    if let Some(wanted) = wanted {
+        return session.tab(wanted);
+    }
+    let open = pages(&session.cdp)?;
+    match open.as_slice() {
+        [] => Err("the browser has no tab. Open one with `tabs`.".to_owned()),
+        [only] => session.tab(only["targetId"].as_str().unwrap_or_default()),
+        several => {
+            let listed: Vec<String> = several
+                .iter()
+                .map(|page| {
+                    let id = page["targetId"].as_str().unwrap_or_default();
+                    match session.tabs.get(id).and_then(|tab| tab.name.as_deref()) {
+                        Some(name) => format!("`{name}` ({id})"),
+                        None => format!("`{id}`"),
+                    }
+                })
+                .collect();
+            Err(format!(
+                "several tabs are open, so say which with `tab`: {}. Open one of your own with \
+                 `tabs` and give it a name.",
+                listed.join(", ")
+            ))
+        }
+    }
+}
+
+/// Open a tab, and attach to it under `name`.
+pub fn open_tab(url: &str, name: Option<&str>) -> Result<Arc<Tab>, String> {
+    let mut slot = session()?;
+    let session = slot.as_mut().ok_or("the browser did not start")?;
+    session.tabs.retain(|_, tab| !tab.gone());
+    if let Some(name) = name
+        && let Some(taken) = session
+            .tabs
+            .values()
+            .find(|tab| tab.name.as_deref() == Some(name))
+    {
+        return Err(format!(
+            "a tab called `{name}` is already open, at {}. Work in that one, or pick another name.",
+            taken.target
+        ));
+    }
+    let made = session
+        .cdp
+        .browser("Target.createTarget", json!({ "url": url }))?;
+    let target = made
+        .get("targetId")
+        .and_then(Value::as_str)
+        .ok_or("Chrome opened a tab without saying which")?;
+    let mut tab = session.cdp.attach(target)?;
+    tab.name = name.map(str::to_owned);
+    Ok(session.keep(tab))
+}
+
+/// Close a tab, by name or by Chrome's id.
+pub fn close_tab(wanted: &str) -> Result<String, String> {
+    let mut slot = session()?;
+    let session = slot.as_mut().ok_or("the browser did not start")?;
+    let tab = session.tab(wanted)?;
+    session
+        .cdp
+        .browser("Target.closeTarget", json!({ "targetId": tab.target }))?;
+    session.tabs.remove(&tab.target);
+    Ok(tab.target.clone())
+}
+
+/// The tabs that hold a page, in the order Chrome lists them, each with the name a tool gave it.
+pub fn tabs() -> Result<Vec<Value>, String> {
+    let mut slot = session()?;
+    let session = slot.as_mut().ok_or("the browser did not start")?;
+    session.tabs.retain(|_, tab| !tab.gone());
+    Ok(pages(&session.cdp)?
+        .iter()
+        .map(|page| {
+            let id = page["targetId"].as_str().unwrap_or_default();
+            let mut listed = json!({
+                "tab": id,
+                "title": page["title"].as_str().unwrap_or_default(),
+                "url": page["url"].as_str().unwrap_or_default(),
+            });
+            if let Some(name) = session.tabs.get(id).and_then(|tab| tab.name.as_deref()) {
+                listed["name"] = json!(name);
+            }
+            listed
+        })
+        .collect())
+}
+
+/// The tabs that hold a page, as Chrome describes them.
+fn pages(cdp: &Cdp) -> Result<Vec<Value>, String> {
+    let targets = cdp.browser("Target.getTargets", json!({}))?;
+    Ok(targets
+        .get("targetInfos")
+        .and_then(Value::as_array)
+        .map(|targets| {
+            targets
+                .iter()
+                .filter(|target| target["type"] == "page")
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default())
 }
 
 /// Start Chrome, connect to it, and attach to its first tab.
 fn start() -> Result<Session, String> {
     let settings = settings()?;
     let chrome = Chrome::launch(&settings)?;
-    let cdp = Cdp::connect("127.0.0.1", chrome.port, &chrome.path)?;
+    let cdp = Arc::new(Cdp::connect("127.0.0.1", chrome.port, &chrome.path)?);
 
-    let targets = cdp.browser("Target.getTargets", json!({}))?;
-    let page = targets
-        .get("targetInfos")
-        .and_then(Value::as_array)
-        .and_then(|targets| targets.iter().find(|target| target["type"] == "page"))
-        .and_then(|target| target["targetId"].as_str())
+    let first = pages(&cdp)?
+        .first()
+        .and_then(|page| page["targetId"].as_str())
         .ok_or("the browser started with no tab in it")?
         .to_owned();
-    cdp.attach(&page)?;
-    resize(&cdp, settings.width, settings.height)?;
-
-    Ok(Session {
+    let mut session = Session {
         _chrome: chrome,
-        cdp,
-        refs: Refs::new(),
-    })
+        cdp: cdp.clone(),
+        tabs: HashMap::new(),
+    };
+    let tab = session.keep(cdp.attach(&first)?);
+    resize(&tab, settings.width, settings.height)?;
+    Ok(session)
 }
 
 /// Size the window so that the page inside it measures `width` by `height`.
@@ -249,22 +406,22 @@ fn start() -> Result<Session, String> {
 /// asked what it got, and the difference is added. Two commands instead of one, and the person's
 /// window stays a real window: no device emulation, so a window they drag or maximize afterwards is
 /// laid out at the size they gave it, in every tab.
-pub fn resize(cdp: &Cdp, width: u32, height: u32) -> Result<(), String> {
-    let window = cdp.browser(
+pub fn resize(tab: &Tab, width: u32, height: u32) -> Result<(), String> {
+    let window = tab.browser(
         "Browser.getWindowForTarget",
-        json!({ "targetId": cdp.driving() }),
+        json!({ "targetId": tab.target }),
     )?;
     let id = window["windowId"]
         .as_u64()
         .ok_or("Chrome named no window for the tab")?;
     let bounds = |w: u32, h: u32| {
-        cdp.browser(
+        tab.browser(
             "Browser.setWindowBounds",
             json!({ "windowId": id, "bounds": { "width": w, "height": h, "windowState": "normal" } }),
         )
     };
     bounds(width, height)?;
-    let measured = cdp.page(
+    let measured = tab.page(
         "Runtime.evaluate",
         json!({ "expression": "[innerWidth, innerHeight]", "returnByValue": true }),
     )?;
@@ -277,7 +434,10 @@ pub fn resize(cdp: &Cdp, width: u32, height: u32) -> Result<(), String> {
     if let (Some(w), Some(h)) = (got(0), got(1))
         && (w, h) != (width, height)
     {
-        bounds(width + width.saturating_sub(w), height + height.saturating_sub(h))?;
+        bounds(
+            width + width.saturating_sub(w),
+            height + height.saturating_sub(h),
+        )?;
     }
     Ok(())
 }

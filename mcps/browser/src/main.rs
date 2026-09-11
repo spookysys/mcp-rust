@@ -71,6 +71,16 @@ fn switch_arg(order: u32, description: &str) -> Value {
     })
 }
 
+/// The `tab` argument every tool on the page door takes.
+fn tab_arg() -> Value {
+    json!({
+        "type": "string",
+        "description": "Which tab: the name you gave it when `tabs` opened it, or the id `tabs` \
+                        lists. Leave it out only while the browser has one tab; with several open, \
+                        a call that names none is refused rather than guessed.",
+    })
+}
+
 /// The `ref` argument every tool that acts on one element takes.
 fn ref_arg() -> Value {
     json!({
@@ -92,6 +102,7 @@ const READS: &[Tool] = &[
             json!({
                 "type": "object",
                 "properties": {
+                    "tab": tab_arg(),
                     "depth": { "type": "integer", "description": "Stop this many levels down. Leave it out for the whole page; use it on a page too long to read." },
                 },
             })
@@ -108,6 +119,7 @@ const READS: &[Tool] = &[
             json!({
                 "type": "object",
                 "properties": {
+                    "tab": tab_arg(),
                     "text": { "type": "string", "description": "What to look for. Case is ignored." },
                 },
                 "required": ["text"],
@@ -125,6 +137,7 @@ const READS: &[Tool] = &[
             json!({
                 "type": "object",
                 "properties": {
+                    "tab": tab_arg(),
                     "level": {
                         "type": "string",
                         "description": "`problems` for errors and warnings only, `all` for everything, or one level such as `log`. Default all.",
@@ -144,6 +157,7 @@ const READS: &[Tool] = &[
             json!({
                 "type": "object",
                 "properties": {
+                    "tab": tab_arg(),
                     "url": { "type": "string", "description": "Only requests whose address contains this." },
                     "problems_only": { "type": "boolean", "description": "Only the ones that failed or answered 400 and up." },
                 },
@@ -162,6 +176,7 @@ const READS: &[Tool] = &[
             json!({
                 "type": "object",
                 "properties": {
+                    "tab": tab_arg(),
                     "full_page": { "type": "boolean", "description": "The whole scrollable page rather than what is on screen. Default false." },
                     "directory": { "type": "string", "description": "Where to put it. Default the cache directory for this daemon." },
                 },
@@ -179,6 +194,7 @@ const READS: &[Tool] = &[
             json!({
                 "type": "object",
                 "properties": {
+                    "tab": tab_arg(),
                     "text": { "type": "string", "description": "Wait until this appears on the page." },
                     "text_gone": { "type": "string", "description": "Wait until this is no longer on the page." },
                     "seconds": { "type": "number", "description": "How long to wait at most. Default 10, most 120." },
@@ -236,7 +252,7 @@ const ACTS: &[Tool] = &[
         || {
             json!({
                 "type": "object",
-                "properties": { "url": { "type": "string", "description": "Where to go." } },
+                "properties": { "tab": tab_arg(), "url": { "type": "string", "description": "Where to go." } },
                 "required": ["url"],
             })
         },
@@ -247,7 +263,7 @@ const ACTS: &[Tool] = &[
     Tool::new(
         "navigate_back",
         ask_first!("Go back to the previous page in this tab."),
-        || json!({ "type": "object", "additionalProperties": false }),
+        || json!({ "type": "object", "properties": { "tab": tab_arg() } }),
         tools::navigate_back,
     )
     .titled("Go back")
@@ -263,6 +279,7 @@ const ACTS: &[Tool] = &[
             json!({
                 "type": "object",
                 "properties": {
+                    "tab": tab_arg(),
                     "ref": ref_arg(),
                     "button": { "type": "string", "enum": ["left", "right", "middle"], "description": "Default left." },
                     "double": { "type": "boolean", "description": "Double click. Default false." },
@@ -283,7 +300,7 @@ const ACTS: &[Tool] = &[
         || {
             json!({
                 "type": "object",
-                "properties": { "ref": ref_arg() },
+                "properties": { "tab": tab_arg(), "ref": ref_arg() },
                 "required": ["ref"],
             })
         },
@@ -301,6 +318,7 @@ const ACTS: &[Tool] = &[
             json!({
                 "type": "object",
                 "properties": {
+                    "tab": tab_arg(),
                     "ref": ref_arg(),
                     "text": { "type": "string", "description": "What to put in it." },
                     "append": { "type": "boolean", "description": "Add to what is there instead of replacing it. Default false." },
@@ -323,6 +341,7 @@ const ACTS: &[Tool] = &[
             json!({
                 "type": "object",
                 "properties": {
+                    "tab": tab_arg(),
                     "fields": {
                         "type": "array",
                         "description": "The fields to fill, in order.",
@@ -353,6 +372,7 @@ const ACTS: &[Tool] = &[
             json!({
                 "type": "object",
                 "properties": {
+                    "tab": tab_arg(),
                     "ref": ref_arg(),
                     "values": {
                         "type": "array",
@@ -378,6 +398,7 @@ const ACTS: &[Tool] = &[
             json!({
                 "type": "object",
                 "properties": {
+                    "tab": tab_arg(),
                     "key": { "type": "string", "description": "Such as Enter, Tab, Escape, ArrowDown, or a single character." },
                     "hold": {
                         "type": "array",
@@ -402,6 +423,7 @@ const ACTS: &[Tool] = &[
             json!({
                 "type": "object",
                 "properties": {
+                    "tab": tab_arg(),
                     "accept": { "type": "boolean", "description": "true presses OK, false presses Cancel." },
                     "text": { "type": "string", "description": "What to type, for a prompt." },
                 },
@@ -415,17 +437,19 @@ const ACTS: &[Tool] = &[
     Tool::new(
         "tabs",
         ask_first!(
-            "List the tabs, or open, switch to, or close one. Closing a tab loses whatever was typed \
-             into it. Switching changes which tab every other tool acts on, and the handles from the \
-             old tab stop working."
+            "List the tabs, or open or close one. Open a tab of your own before you do anything \
+             else, give it a name, and pass that name as `tab` to every other tool: other agents \
+             share this browser, each in a tab of their own, and a call that names no tab is refused \
+             once there are several. Closing a tab loses whatever was typed into it."
         ),
         || {
             json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["list", "open", "select", "close"], "description": "Default list." },
-                    "tab": { "type": "string", "description": "Which tab, by the `tab` id this tool listed. Needed by select and close. Not a position: Chrome does not keep the tabs in the order it lists them." },
-                    "url": { "type": "string", "description": "Where a new tab should open. Default a blank page." },
+                    "action": { "type": "string", "enum": ["list", "open", "close"], "description": "Default list." },
+                    "name": { "type": "string", "description": "For open: what to call the new tab, so you can name it in `tab` afterwards. Any text; one open tab per name." },
+                    "url": { "type": "string", "description": "For open: where the tab should open. Default a blank page." },
+                    "tab": { "type": "string", "description": "For close: which tab, by its name or by the id this tool listed. Not a position: Chrome does not keep the tabs in the order it lists them." },
                 },
             })
         },
@@ -443,6 +467,7 @@ const ACTS: &[Tool] = &[
             json!({
                 "type": "object",
                 "properties": {
+                    "tab": tab_arg(),
                     "width": { "type": "integer", "description": "In CSS pixels." },
                     "height": { "type": "integer", "description": "In CSS pixels." },
                 },
@@ -465,6 +490,7 @@ const ACTS: &[Tool] = &[
             json!({
                 "type": "object",
                 "properties": {
+                    "tab": tab_arg(),
                     "script": {
                         "type": "string",
                         "description": "An expression, such as `document.title`. With `ref`, a function instead, such as `function () { return this.value }`, called on that element.",
@@ -571,11 +597,14 @@ const DOORS: &[Door] = &[
     Door::asking(None, page_tools)
         .described("browser MCP - a Chrome window, for an agent")
         .instructing(
-            "A Chrome window this machine owns. Call `snapshot` first: it is the page written out as \
-             a list, and every tool that clicks or types needs a handle from it, such as `e7`. Read \
-             the snapshot rather than a screenshot; a picture has no handles and cannot be clicked. \
-             Handles last as long as the page does, and every tool that changes the page answers with \
-             a fresh snapshot, so the handles in the last answer are the ones to use next. Times come \
+            "A Chrome window this machine owns, shared with other agents. Open a tab of your own \
+             first, with `tabs`, give it a name, and pass that name as `tab` to every other tool; \
+             stay in that tab, and leave the others alone, because somebody else is working in them. \
+             Then `snapshot`: it is the page written out as a list, and every tool that clicks or \
+             types needs a handle from it, such as `e7`. Read the snapshot rather than a screenshot; \
+             a picture has no handles and cannot be clicked. Handles last as long as the page does, \
+             and every tool that changes the page answers with a fresh snapshot, so the handles in \
+             the last answer are the ones to use next. Times come \
              back as the local wall clock with its offset. This browser is signed in as the person, \
              with their cookies and their sessions, so anything you do here is done as them and can \
              reach other people: ask before each action, and ask again before anything that sends, \

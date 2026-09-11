@@ -19,7 +19,7 @@ use std::collections::HashMap;
 
 use mcp::{Value, json};
 
-use crate::cdp::Cdp;
+use crate::cdp::Tab;
 
 /// What one handle points at.
 #[derive(Clone)]
@@ -65,11 +65,11 @@ fn structural(role: &str) -> bool {
 }
 
 /// Read the page and write it out.
-pub fn take(cdp: &Cdp, depth: Option<usize>) -> Result<Snapshot, String> {
-    let nodes = whole_tree(cdp)?;
+pub fn take(tab: &Tab, depth: Option<usize>) -> Result<Snapshot, String> {
+    let nodes = whole_tree(tab)?;
     let (text, refs) = render(&nodes, depth)?;
 
-    let about = cdp.page(
+    let about = tab.page(
         "Runtime.evaluate",
         json!({ "expression": "({ url: location.href, title: document.title })", "returnByValue": true }),
     )?;
@@ -157,7 +157,7 @@ fn element_names(nodes: &[Value]) -> std::collections::HashSet<String> {
 /// Node ids are numbered per frame, so each frame's are renamed with that frame's number before they
 /// are merged. Two frames would otherwise both claim a node called "3", and the walk would follow the
 /// wrong one.
-fn whole_tree(cdp: &Cdp) -> Result<Vec<Value>, String> {
+fn whole_tree(tab: &Tab) -> Result<Vec<Value>, String> {
     // What is left to fetch: a frame, and the renamed id of the iframe node it belongs under. The
     // page itself is the first, and belongs under nothing.
     let mut todo: Vec<(Option<String>, Option<String>)> = vec![(None, None)];
@@ -173,7 +173,7 @@ fn whole_tree(cdp: &Cdp) -> Result<Vec<Value>, String> {
         if let Some(id) = &frame {
             params["frameId"] = json!(id);
         }
-        let tree = match cdp.page("Accessibility.getFullAXTree", params) {
+        let tree = match tab.page("Accessibility.getFullAXTree", params) {
             Ok(tree) => tree,
             // A frame that has gone since we saw it, or one Chrome will not read, costs that frame
             // and not the page. The iframe line stays, with nothing under it.
@@ -205,7 +205,7 @@ fn whole_tree(cdp: &Cdp) -> Result<Vec<Value>, String> {
             // is in the accessibility tree, so the DOM is asked.
             if text(&node, "/role/value").eq_ignore_ascii_case("iframe")
                 && let Some(backend) = node.get("backendDOMNodeId").and_then(Value::as_i64)
-                && let Ok(described) = cdp.page(
+                && let Ok(described) = tab.page(
                     "DOM.describeNode",
                     json!({ "backendNodeId": backend, "depth": 0 }),
                 )

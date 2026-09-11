@@ -517,7 +517,10 @@ fn the_tools_that_need_a_real_site_work_against_one() {
     let measured = answer(&mut page, "evaluate", json!({ "script": "innerWidth" }));
     assert_eq!(measured["result"], 800, "{measured}");
 
-    // Tabs: open one, see two, switch back to the first, close the second, see one again.
+    // Tabs: a second one, named, is its own page with its own handles, and the first goes on
+    // answering by its id. That is what lets two agents share one browser. A call that names no tab
+    // while two are open is refused, because guessing would put one agent's click into the other's
+    // page.
     let before: Vec<String> = answer(&mut page, "tabs", json!({}))["tabs"]
         .as_array()
         .expect("the tabs")
@@ -530,50 +533,83 @@ fn the_tools_that_need_a_real_site_work_against_one() {
     let opened = answer(
         &mut page,
         "tabs",
-        json!({ "action": "open", "url": format!("{at}/second") }),
+        json!({ "action": "open", "url": format!("{at}/second"), "name": "mine" }),
     );
     assert_eq!(opened["tabs"].as_array().map(Vec::len), Some(2), "{opened}");
-    let second = opened["tabs"]
-        .as_array()
-        .expect("the tabs")
-        .iter()
-        .find(|tab| tab["tab"] != first.as_str())
-        .expect("the new tab")["tab"]
+    let second = opened["opened"]
         .as_str()
-        .expect("an id")
+        .expect("the new tab's id")
         .to_owned();
-
-    // A tab is named by its id, not by where it sits in the list: Chrome does not keep them in the
-    // order it lists them, so a number from one call can name a different tab by the next.
-    answer(
-        &mut page,
-        "tabs",
-        json!({ "action": "select", "tab": first }),
+    assert!(
+        opened["tabs"]
+            .as_array()
+            .expect("the tabs")
+            .iter()
+            .any(|tab| tab["tab"] == second.as_str() && tab["name"] == "mine"),
+        "the listing must show the name the tab was opened under: {opened}"
     );
-    let where_now = answer(&mut page, "snapshot", json!({}));
+
+    let refused = page.tool("snapshot", json!({}));
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    assert!(
+        refused["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("mine"),
+        "the refusal must list the tabs by name: {refused}"
+    );
+    let taken = page.tool("tabs", json!({ "action": "open", "name": "mine" }));
     assert_eq!(
-        where_now["title"], "First",
-        "selecting a tab must change which one the other tools act on: {where_now}"
+        taken["result"]["isError"], true,
+        "one tab per name: {taken}"
+    );
+
+    let by_name = answer(&mut page, "snapshot", json!({ "tab": "mine" }));
+    assert_eq!(by_name["title"], "Second", "{by_name}");
+    assert_eq!(by_name["tab"], second, "{by_name}");
+    let by_id = answer(&mut page, "snapshot", json!({ "tab": first }));
+    assert_eq!(by_id["title"], "First", "{by_id}");
+
+    // A handle belongs to the tab it was read from, so a snapshot of one tab must not lose the
+    // handles of the other: the field named before the second tab's snapshot still types.
+    let name = handle(
+        by_id["page"].as_str().expect("the page"),
+        "- textbox \"Name\"",
+    );
+    answer(&mut page, "snapshot", json!({ "tab": "mine" }));
+    let typed = answer(
+        &mut page,
+        "type",
+        json!({ "tab": first, "ref": name, "text": "Grace" }),
+    );
+    assert!(
+        typed["page"]
+            .as_str()
+            .unwrap_or("")
+            .contains(r#"[value="Grace"]"#),
+        "a snapshot of another tab invalidated this tab's handles: {typed}"
     );
 
     let closed = answer(
         &mut page,
         "tabs",
-        json!({ "action": "close", "tab": second }),
+        json!({ "action": "close", "tab": "mine" }),
     );
+    assert_eq!(closed["closed"], second, "{closed}");
     assert_eq!(closed["tabs"].as_array().map(Vec::len), Some(1), "{closed}");
     assert_eq!(
         closed["tabs"][0]["tab"], first,
         "the tab that was closed is the one that was named: {closed}"
     );
-
-    // Closing a tab that was not the one being driven must leave the caller where they were. Moving
-    // them would make every handle they hold point into a page they are no longer on.
-    let still = answer(&mut page, "snapshot", json!({}));
+    let gone = page.tool("snapshot", json!({ "tab": "mine" }));
     assert_eq!(
-        still["title"], "First",
-        "closing a background tab moved the caller: {still}"
+        gone["result"]["isError"], true,
+        "a closed tab must say so: {gone}"
     );
+
+    // With one tab left, a call that names none goes there.
+    let still = answer(&mut page, "snapshot", json!({}));
+    assert_eq!(still["title"], "First", "{still}");
 
     admin.text("stop_browser", json!({}));
 }
