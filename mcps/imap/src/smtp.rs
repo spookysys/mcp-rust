@@ -8,8 +8,16 @@
 //! The password never crosses an unencrypted connection. Port 465 is TLS from the first byte; port 587
 //! starts in the clear and must upgrade, and if the server will not, the send fails rather than
 //! signing in over plain TCP.
+//!
+//! One conversation at a time with each submission server. A provider allows a few connections from
+//! one address at once and answers the next with `421 too many connections`; an agent that sends ten
+//! messages in one turn opens ten at once, which is how that answer was met. A conversation lasts a
+//! second or two, so waiting for the one before costs nothing anyone notices, and the count never
+//! reaches the limit.
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
+use std::sync::{Arc, Mutex};
 
 use net::Stamp;
 use net::{Stream, b64};
@@ -333,6 +341,17 @@ fn read_random(into: &mut [u8]) -> Result<(), String> {
         .map_err(|e| format!("cannot read random bytes: {e}"))
 }
 
+/// One lock per submission server, so that sends to the same one take turns. See the module doc.
+static TURNS: Mutex<BTreeMap<String, Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+
+/// The lock for one submission server, made on first use.
+fn turn(host: &str) -> Arc<Mutex<()>> {
+    mcp::lock(&TURNS, "the submission turns")
+        .entry(host.to_owned())
+        .or_default()
+        .clone()
+}
+
 /// Hand a composed message to a submission server.
 pub fn send(
     host: &str,
@@ -346,6 +365,11 @@ pub fn send(
     if recipients.is_empty() {
         return Err("the message names nobody to send it to".to_owned());
     }
+
+    let slot = turn(host);
+    let _turn = slot
+        .lock()
+        .unwrap_or_else(|_| mcp::poisoned("a submission turn"));
 
     // Port 465 is TLS from the first byte. Everything else starts in the clear and must upgrade.
     let stream = if port == 465 {
@@ -732,6 +756,12 @@ mod tests {
         assert_eq!(dot_stuff(b"a\r\n.\r\nb"), b"a\r\n..\r\nb");
         assert_eq!(dot_stuff(b".hidden"), b"..hidden");
         assert_eq!(dot_stuff(b"no dots here"), b"no dots here");
+    }
+
+    #[test]
+    fn sends_to_one_server_share_a_turn_and_servers_do_not() {
+        assert!(Arc::ptr_eq(&turn("smtp.example.org"), &turn("smtp.example.org")));
+        assert!(!Arc::ptr_eq(&turn("smtp.example.org"), &turn("smtp.example.net")));
     }
 
     #[test]
