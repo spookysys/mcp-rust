@@ -137,11 +137,20 @@ impl Chrome {
     }
 
     /// The program's file name, which is how a message names it.
-    fn name(&self) -> String {
+    pub fn name(&self) -> String {
         self.binary
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| self.binary.display().to_string())
+    }
+
+    /// Whether another instance of this program is running outside the group we started.
+    ///
+    /// The usual reason a start fails: Chrome and every app here allow one instance per data
+    /// directory, and the second hands over to the first and exits. Some do so before they open
+    /// their port and some a moment after, so the start path asks this whichever way it failed.
+    pub fn open_elsewhere(&self) -> bool {
+        open_elsewhere(&self.name(), self.child.id())
     }
 
     /// Wait for the program to say which port it took.
@@ -178,7 +187,7 @@ impl Chrome {
                          Close that window, or give this daemon a profile of its own with \
                          `set_browser` on the admin door."
                             .to_owned()
-                    } else if open_elsewhere(&name, self.child.id()) {
+                    } else if self.open_elsewhere() {
                         format!(
                             "{name} is already open on the desktop, and it allows one instance. \
                              Close it there first, then start it here again."
