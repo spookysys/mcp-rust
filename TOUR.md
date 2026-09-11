@@ -426,6 +426,8 @@ closes the gap.
 | `mcps/libs/src/xdg.rs`, `store.rs`, `secret.rs` | the directories, the settings files, and the keyring |
 | `mcps/imap/` | mail: `imap.rs` and `smtp.rs` speak the protocols, `mail.rs` and `mime.rs` read messages, `tools.rs` and `admin.rs` are the two doors |
 | `mcps/caldav/` | calendar: `dav.rs` speaks CalDAV, `ical.rs` reads and writes iCalendar, `tools.rs` is both doors |
+| `mcps/gdrive/` | Google Drive and Sheets: `api.rs` is the nine requests, `tools.rs` is both doors |
+| `mcps/browser/` | Chrome and the apps built on it: `chrome.rs` starts and stops a program, `cdp.rs` and `ws.rs` speak the DevTools Protocol, `snapshot.rs` writes a page out, `act.rs` clicks and types, `config.rs` holds the programs and their tabs |
 | `net/src/` | `tls.rs`, `http.rs`, `date.rs`, `tz.rs`: the network and the clock, with no MCP in them |
 | `mcps/examples/demo/` | the backend with an example of every feature |
 | `mcps/examples/hello/` | the tools-only backend, over a bare door and an admin door |

@@ -551,40 +551,63 @@ fn start(name: &str) -> Result<Running, String> {
     let settings = settings()?;
     let launch = settings.launch(name)?;
     let chrome = Chrome::launch(&launch)?;
-    let cdp = Arc::new(Cdp::connect("127.0.0.1", chrome.port, &chrome.path)?);
+    match ready(name, &chrome, launch.size) {
+        Ok((cdp, first)) => Ok(Running {
+            _chrome: chrome,
+            cdp,
+            tabs: HashMap::from([(first.target.clone(), first)]),
+        }),
+        // A second instance of a program that allows one can open its port and still hand over to
+        // the first and exit a moment later, so the failure shows up at any step here.
+        Err(_) if chrome.open_elsewhere() => Err(format!(
+            "{} is already open on the desktop, and it allows one instance. Close it there \
+             first, then start it here again.",
+            chrome.name()
+        )),
+        Err(e) => Err(e),
+    }
+}
 
-    // Chrome has its first tab up by the time it names its port. An Electron app names the port
-    // first and opens its window a moment later, so the first tab is waited for rather than demanded.
+/// Connect to a program that has just started, and attach to its first window.
+fn ready(
+    name: &str,
+    chrome: &Chrome,
+    size: Option<(u32, u32)>,
+) -> Result<(Arc<Cdp>, Arc<Tab>), String> {
+    let cdp = Arc::new(Cdp::connect("127.0.0.1", chrome.port, &chrome.path)?);
+    let first = first_window(&cdp, name)?;
+    let mut tab = cdp.attach(&first)?;
+    tab.app = name.to_owned();
+    let tab = Arc::new(tab);
+    // Only the browser is sized. An app keeps the window size it chose, and an Electron app has no
+    // `Browser.getWindowForTarget` at all: JLCONE showed that asking for the window is the one
+    // command a start on it cannot survive.
+    if let Some((width, height)) = size
+        && sizable(&tab)?
+    {
+        resize(&tab, width, height)?;
+    }
+    Ok((cdp, tab))
+}
+
+/// The first window of a program that has just started.
+///
+/// Chrome has its first tab up by the time it names its port. An Electron app names the port first
+/// and opens its window a moment later, so the first tab is waited for rather than demanded.
+fn first_window(cdp: &Cdp, name: &str) -> Result<String, String> {
     let deadline = std::time::Instant::now() + FIRST_WINDOW;
-    let first = loop {
-        if let Some(id) = pages(&cdp)?
+    loop {
+        if let Some(id) = pages(cdp)?
             .first()
             .and_then(|page| page["targetId"].as_str())
         {
-            break id.to_owned();
+            return Ok(id.to_owned());
         }
         if std::time::Instant::now() >= deadline {
             return Err(format!("{name} started but opened no window"));
         }
         std::thread::sleep(Duration::from_millis(100));
-    };
-    let mut running = Running {
-        _chrome: chrome,
-        cdp: cdp.clone(),
-        tabs: HashMap::new(),
-    };
-    let tab = running
-        .attach(name, &first)?
-        .ok_or_else(|| format!("{name}'s first window closed as it opened"))?;
-    // Only the browser is sized. An app keeps the window size it chose, and an Electron app has no
-    // `Browser.getWindowForTarget` at all: JLCONE showed that asking for the window is the one
-    // command a start on it cannot survive.
-    if let Some((width, height)) = launch.size
-        && sizable(&tab)?
-    {
-        resize(&tab, width, height)?;
     }
-    Ok(running)
 }
 
 /// Whether the running program lets its window be sized over the protocol.
