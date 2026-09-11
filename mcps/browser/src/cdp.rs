@@ -90,6 +90,9 @@ pub struct Events {
     /// Requests in the order they started, each under the id Chrome uses to report on it later.
     requests: Mutex<Vec<(String, Request)>>,
     dialog: Mutex<Option<Dialog>>,
+    /// The file input behind the chooser the page last opened, by Chrome's id for the element. Only
+    /// set while `upload` intercepts the chooser; see [`crate::act::upload`].
+    chooser: Mutex<Option<i64>>,
     /// Chrome's id for the page load these records belong to, so one load is cleared for once and
     /// not twice. See [`Events::starting`].
     loader: Mutex<String>,
@@ -119,6 +122,16 @@ impl Events {
         *hold(&self.dialog, "the open dialog") = None;
     }
 
+    /// The file input whose chooser the page opened, if one did since the last `chooser_taken`.
+    pub fn chooser(&self) -> Option<i64> {
+        *hold(&self.chooser, "the file chooser")
+    }
+
+    /// Forget the chooser, so the next one seen is one that opened after this call.
+    pub fn chooser_taken(&self) {
+        *hold(&self.chooser, "the file chooser") = None;
+    }
+
     /// Forget what the last page did.
     ///
     /// A console line from the page before is not something a person asking about this one wants, and
@@ -128,6 +141,7 @@ impl Events {
         hold(&self.console, "the console records").clear();
         hold(&self.requests, "the network records").clear();
         *hold(&self.dialog, "the open dialog") = None;
+        *hold(&self.chooser, "the file chooser") = None;
     }
 
     /// Remember which frame is the page itself, rather than something the page embeds.
@@ -257,6 +271,10 @@ impl Events {
                     kind: text("/type"),
                     message: text("/message"),
                 });
+            }
+            "Page.fileChooserOpened" => {
+                *hold(&self.chooser, "the file chooser") =
+                    params.pointer("/backendNodeId").and_then(Value::as_i64);
             }
             _ => {}
         }

@@ -169,6 +169,53 @@ pub fn click(tab: &Tab, target: &Target, button: &str, times: i64) -> Result<(),
     Ok(())
 }
 
+/// Give files to the file chooser that clicking an element opens.
+///
+/// A file input is rarely on the page for long: a chat app makes one when its "attach" button is
+/// pressed and removes it after. So the caller names the thing to click, not the input. Chrome is
+/// told to hold the chooser instead of opening the window of the operating system, the click goes
+/// out, and the input behind the chooser is the one that gets the files. Chrome raises the `input`
+/// and `change` events itself, as it does for a person's choice.
+pub fn upload(tab: &Tab, target: &Target, paths: &[String]) -> Result<(), String> {
+    tab.events.chooser_taken();
+    tab.page(
+        "Page.setInterceptFileChooserDialog",
+        json!({ "enabled": true }),
+    )?;
+    let caught = click(tab, target, "left", 1).and_then(|_| {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            if let Some(input) = tab.events.chooser() {
+                return Ok(input);
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "{} \"{}\" opened no file chooser in {} seconds. Name the thing that opens the \
+                     file window: a button such as \"Attach\" or \"Upload\", or the entry in the menu \
+                     it opens.",
+                    target.role,
+                    target.name,
+                    PATIENCE.as_secs()
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+    // Switched off again whatever happened, or every later click on such a button would hang the
+    // page on a chooser nobody is going to answer.
+    let _ = tab.page(
+        "Page.setInterceptFileChooserDialog",
+        json!({ "enabled": false }),
+    );
+    let input = caught?;
+    tab.events.chooser_taken();
+    tab.page(
+        "DOM.setFileInputFiles",
+        json!({ "backendNodeId": input, "files": paths }),
+    )?;
+    Ok(())
+}
+
 /// Put text into a field.
 ///
 /// The field is emptied first unless the caller says otherwise, because "type the address" almost
