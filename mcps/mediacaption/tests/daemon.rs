@@ -227,7 +227,7 @@ fn the_status_card_answers_on_a_fresh_install() {
         "{card}"
     );
     assert_eq!(
-        gemini["immediate_models"],
+        gemini["synchronous_models"],
         json!(["gemini-3.7-flash"]),
         "{card}"
     );
@@ -244,7 +244,7 @@ fn the_status_card_answers_on_a_fresh_install() {
     assert_eq!(
         card["slots"],
         json!([
-            { "slot": "immediate", "provider": "OpenRouter", "model": "xiaomi/mimo-v2.5" },
+            { "slot": "synchronous", "provider": "OpenRouter", "model": "xiaomi/mimo-v2.5" },
             { "slot": "batch", "provider": "Gemini", "model": "gemini-3.7-flash" },
         ]),
         "{card}"
@@ -369,6 +369,46 @@ fn a_kind_is_edited_within_its_ranges_and_reset() {
     assert_eq!(kind_on_card(&card, "image")["quality"], 90, "{card}");
 }
 
+/// A settings file an older daemon left, spelling the slot `immediate`, is read under the new
+/// spelling: the card shows the slot and the list, and the first change writes the file back with
+/// no `immediate` left in it.
+#[test]
+fn a_file_from_before_the_rename_is_read_and_written_back() {
+    let daemon = daemon_over(|| {
+        std::fs::create_dir_all(config_dir()).expect("the config dir");
+        std::fs::write(
+            config_dir().join("settings.json"),
+            r#"{
+                "providers": [{ "provider": "Two", "dialect": "openai", "url": "http://127.0.0.1:9/v1",
+                                "immediate_models": ["quick"], "batch_models": ["slow"] }],
+                "slots": { "immediate": { "provider": "Two", "model": "quick" } }
+            }"#,
+        )
+        .expect("the old file");
+    });
+    let mut admin = daemon.door("admin");
+    admin.open();
+    let card = admin.resource("mcp://status");
+    assert_eq!(
+        card["slots"][0],
+        json!({ "slot": "synchronous", "provider": "Two", "model": "quick" }),
+        "{card}"
+    );
+    let provider = card["providers"]
+        .as_array()
+        .and_then(|all| all.iter().find(|p| p["provider"] == "Two"))
+        .expect("the provider on the card");
+    assert_eq!(provider["synchronous_models"], json!(["quick"]), "{provider}");
+
+    // The first change a person makes writes the file back in the new spelling.
+    let chosen = admin.tool("set_journal", json!({ "level": "debug" }));
+    assert_eq!(chosen["result"]["isError"], false, "{chosen}");
+    let file = std::fs::read_to_string(config_dir().join("settings.json")).expect("the file");
+    assert!(file.contains("\"synchronous_models\""), "{file}");
+    assert!(file.contains("\"synchronous\""), "{file}");
+    assert!(!file.contains("immediate"), "{file}");
+}
+
 /// Test 5: providers and slots - added, chosen, changed underneath a slot, and removed, with the
 /// open-batch refusal in the middle.
 #[test]
@@ -382,7 +422,7 @@ fn a_provider_is_added_chosen_and_removed() {
         json!({
             "provider": "Fake", "dialect": "openai",
             "url": "http://127.0.0.1:9/v1",
-            "immediate_models": ["m1", "m2"], "batch_models": ["m1", "m2"],
+            "synchronous_models": ["m1", "m2"], "batch_models": ["m1", "m2"],
         }),
     );
     assert_eq!(added["result"]["isError"], false, "{added}");
@@ -390,14 +430,14 @@ fn a_provider_is_added_chosen_and_removed() {
     // A name typed in another case reaches the same provider, and the card shows the slot.
     let chosen = admin.tool(
         "update_slot",
-        json!({ "slot": "immediate", "provider": "fake", "model": "m1" }),
+        json!({ "slot": "synchronous", "provider": "fake", "model": "m1" }),
     );
     assert_eq!(chosen["result"]["isError"], false, "{chosen}");
     let card = admin.resource("mcp://status");
     assert_eq!(
         card["slots"],
         json!([
-            { "slot": "immediate", "provider": "Fake", "model": "m1" },
+            { "slot": "synchronous", "provider": "Fake", "model": "m1" },
             { "slot": "batch", "provider": "Gemini", "model": "gemini-3.7-flash" },
         ]),
         "{card}"
@@ -413,18 +453,18 @@ fn a_provider_is_added_chosen_and_removed() {
     // Dropping the chosen model from the list empties the slot, and the reply says so.
     let narrowed = admin.tool(
         "update_provider",
-        json!({ "provider": "FAKE", "immediate_models": ["m2"], "batch_models": ["m2"] }),
+        json!({ "provider": "FAKE", "synchronous_models": ["m2"], "batch_models": ["m2"] }),
     );
     assert_eq!(narrowed["result"]["isError"], false, "{narrowed}");
     let said = narrowed["result"]["content"][0]["text"]
         .as_str()
         .expect("text");
-    assert!(said.contains("emptied the immediate slot"), "{said}");
+    assert!(said.contains("emptied the synchronous slot"), "{said}");
     let card = admin.resource("mcp://status");
     assert_eq!(
         card["slots"],
         json!([
-            { "slot": "immediate" },
+            { "slot": "synchronous" },
             { "slot": "batch", "provider": "Gemini", "model": "gemini-3.7-flash" },
         ]),
         "{card}"
@@ -465,7 +505,7 @@ fn a_provider_is_added_chosen_and_removed() {
     assert_eq!(left, ["OpenRouter", "OpenAI", "Gemini"], "{card}");
     assert_eq!(
         card["slots"],
-        json!([{ "slot": "immediate" }, { "slot": "batch" }]),
+        json!([{ "slot": "synchronous" }, { "slot": "batch" }]),
         "{card}"
     );
 }
@@ -482,7 +522,7 @@ fn each_slot_takes_a_model_from_its_own_list() {
         "add_provider",
         json!({
             "provider": "Two", "dialect": "openai", "url": "http://127.0.0.1:9/v1",
-            "immediate_models": ["quick"], "batch_models": ["slow"],
+            "synchronous_models": ["quick"], "batch_models": ["slow"],
         }),
     );
     assert_eq!(added["result"]["isError"], false, "{added}");
@@ -495,10 +535,10 @@ fn each_slot_takes_a_model_from_its_own_list() {
     assert!(refused.contains("batch model list"), "{refused}");
     let refused = admin.text(
         "update_slot",
-        json!({ "slot": "immediate", "provider": "Two", "model": "slow" }),
+        json!({ "slot": "synchronous", "provider": "Two", "model": "slow" }),
     );
-    assert!(refused.contains("immediate model list"), "{refused}");
-    for (slot, model) in [("immediate", "quick"), ("batch", "slow")] {
+    assert!(refused.contains("synchronous model list"), "{refused}");
+    for (slot, model) in [("synchronous", "quick"), ("batch", "slow")] {
         let chosen = admin.tool(
             "update_slot",
             json!({ "slot": slot, "provider": "Two", "model": model }),
@@ -519,7 +559,7 @@ fn each_slot_takes_a_model_from_its_own_list() {
     assert_eq!(
         card["slots"],
         json!([
-            { "slot": "immediate", "provider": "Two", "model": "quick" },
+            { "slot": "synchronous", "provider": "Two", "model": "quick" },
             { "slot": "batch" },
         ]),
         "{card}"
@@ -546,7 +586,7 @@ fn two_admin_calls_at_once_do_not_overwrite_each_other() {
         "add_provider",
         json!({
             "provider": "First", "dialect": "openai",
-            "url": "http://127.0.0.1:9/v1", "immediate_models": ["m1"],
+            "url": "http://127.0.0.1:9/v1", "synchronous_models": ["m1"],
         }),
     );
 
@@ -558,7 +598,7 @@ fn two_admin_calls_at_once_do_not_overwrite_each_other() {
             conn.open();
             conn.tool(
                 "update_slot",
-                json!({ "slot": "immediate", "provider": "First", "model": "m1" }),
+                json!({ "slot": "synchronous", "provider": "First", "model": "m1" }),
             );
         });
         scope.spawn(|| {
@@ -568,7 +608,7 @@ fn two_admin_calls_at_once_do_not_overwrite_each_other() {
                 "add_provider",
                 json!({
                     "provider": "Second", "dialect": "openai",
-                    "url": "http://127.0.0.1:9/v2", "immediate_models": ["m2"],
+                    "url": "http://127.0.0.1:9/v2", "synchronous_models": ["m2"],
                 }),
             );
         });
@@ -587,7 +627,7 @@ fn two_admin_calls_at_once_do_not_overwrite_each_other() {
     );
     assert_eq!(
         card["slots"][0],
-        json!({ "slot": "immediate", "provider": "First", "model": "m1" }),
+        json!({ "slot": "synchronous", "provider": "First", "model": "m1" }),
         "the slot was overwritten by the other call: {card}"
     );
 }
@@ -652,7 +692,7 @@ fn wire_up(daemon: &Daemon, fake: &Fake, dialect: &str, slots: &[&str]) -> Conn 
         "add_provider",
         json!({
             "provider": "Fake", "dialect": dialect, "url": fake.url,
-            "immediate_models": ["m1"], "batch_models": ["m1"],
+            "synchronous_models": ["m1"], "batch_models": ["m1"],
         }),
     );
     assert_eq!(added["result"]["isError"], false, "{added}");
@@ -740,7 +780,7 @@ fn caption_asks_the_openai_dialect_once_and_remembers() {
         200,
         &openai_answer("A red square.", "stop"),
     );
-    let _admin = wire_up(&daemon, &fake, "openai", &["immediate"]);
+    let _admin = wire_up(&daemon, &fake, "openai", &["synchronous"]);
     let mut agent = daemon.connect();
     agent.open();
     let mdir = scratch().join("media-t6");
@@ -1217,7 +1257,7 @@ fn a_batch_is_submitted_polled_collected_and_closed() {
 fn caption_checks_the_batch_before_paying_twice() {
     let daemon = daemon();
     let fake = Fake::start();
-    let _admin = wire_up(&daemon, &fake, "gemini", &["immediate", "batch"]);
+    let _admin = wire_up(&daemon, &fake, "gemini", &["synchronous", "batch"]);
     let mut agent = daemon.connect();
     agent.open();
     let mdir = scratch().join("media-t7c");
@@ -1263,7 +1303,7 @@ fn caption_checks_the_batch_before_paying_twice() {
         "paid once, through the batch"
     );
 
-    // A batch still running does not hold the call: the immediate model answers, the batch stays open.
+    // A batch still running does not hold the call: the synchronous model answers, the batch stays open.
     let s7 = media(&mdir, "seven.mp3", &["-f", "lavfi", "-i", "sine=f=450:d=1"]);
     let sha7 = sha_of(&s7);
     fake.on(
@@ -1342,7 +1382,7 @@ fn a_slow_model_answers_working_and_the_caption_lands_anyway() {
         &openai_answer("Worth the wait.", "stop"),
         std::time::Duration::from_secs(3),
     );
-    let _admin = wire_up(&daemon, &fake, "openai", &["immediate"]);
+    let _admin = wire_up(&daemon, &fake, "openai", &["synchronous"]);
     let mut agent = daemon.connect();
     agent.open();
     let mdir = scratch().join("media-wait");
@@ -1410,7 +1450,7 @@ fn wait_zero_holds_until_the_caption_is_there() {
         &openai_answer("However long it takes.", "stop"),
         std::time::Duration::from_secs(2),
     );
-    let _admin = wire_up(&daemon, &fake, "openai", &["immediate"]);
+    let _admin = wire_up(&daemon, &fake, "openai", &["synchronous"]);
     let mut agent = daemon.connect();
     agent.open();
     let mdir = scratch().join("media-wait0");
@@ -1455,7 +1495,7 @@ fn a_refusal_is_a_failed_row_and_never_a_caption() {
         let daemon = daemon();
         let fake = Fake::start();
         fake.on("POST", "/chat/completions", 200, answer);
-        let _admin = wire_up(&daemon, &fake, "openai", &["immediate"]);
+        let _admin = wire_up(&daemon, &fake, "openai", &["synchronous"]);
         let mut agent = daemon.connect();
         agent.open();
         let mdir = scratch().join("media-refusal");
@@ -1514,7 +1554,7 @@ fn the_gemini_dialect_catches_its_own_refusals() {
         let daemon = daemon();
         let fake = Fake::start();
         fake.on("POST", ":generateContent", 200, answer);
-        let _admin = wire_up(&daemon, &fake, "gemini", &["immediate"]);
+        let _admin = wire_up(&daemon, &fake, "gemini", &["synchronous"]);
         let mut agent = daemon.connect();
         agent.open();
         let mdir = scratch().join("media-refusal-gemini");
@@ -1558,7 +1598,7 @@ fn a_refused_connection_is_retried_and_a_timeout_is_not() {
         200,
         &openai_answer("Patience.", "stop"),
     );
-    let _admin = wire_up(&daemon, &fake, "openai", &["immediate"]);
+    let _admin = wire_up(&daemon, &fake, "openai", &["synchronous"]);
     let mut agent = daemon.connect();
     agent.open();
     let mdir = scratch().join("media-t8a");
@@ -1605,7 +1645,7 @@ fn a_held_answer_fails_transient_and_is_not_retried() {
         &openai_answer("Too late.", "stop"),
         std::time::Duration::from_secs(4),
     );
-    let _admin = wire_up(&daemon, &fake, "openai", &["immediate"]);
+    let _admin = wire_up(&daemon, &fake, "openai", &["synchronous"]);
     let mut agent = daemon.connect();
     agent.open();
     let mdir = scratch().join("media-t8b");
@@ -1669,7 +1709,7 @@ fn a_failed_item_keeps_its_parts_and_recovers_by_hash() {
         401,
         &json!({ "error": { "message": "bad key" } }),
     );
-    let _admin = wire_up(&daemon, &fake, "openai", &["immediate", "batch"]);
+    let _admin = wire_up(&daemon, &fake, "openai", &["synchronous", "batch"]);
     let mut agent = daemon.connect();
     agent.open();
     let mdir = scratch().join("media-t8c");
@@ -1903,7 +1943,7 @@ fn discard_and_expiry_let_go_exactly_what_they_name() {
         400,
         &json!({ "error": { "message": "not for me" } }),
     );
-    let _admin = wire_up(&daemon, &fake, "openai", &["immediate", "batch"]);
+    let _admin = wire_up(&daemon, &fake, "openai", &["synchronous", "batch"]);
     let mut agent = daemon.connect();
     agent.open();
     let mdir = scratch().join("media-t8e");
@@ -2046,7 +2086,7 @@ fn three_connections_on_one_item_pay_once() {
         &openai_answer("Same.", "stop"),
         std::time::Duration::from_millis(500),
     );
-    let _admin = wire_up(&daemon, &fake, "openai", &["immediate", "batch"]);
+    let _admin = wire_up(&daemon, &fake, "openai", &["synchronous", "batch"]);
     let mdir = scratch().join("media-t10");
     let red = media(
         &mdir,
@@ -2126,7 +2166,7 @@ fn caption_takes_a_reservation_from_a_running_batch() {
         200,
         &json!({ "id": "batch_s", "status": "validating" }),
     );
-    let _admin = wire_up(&daemon, &fake, "openai", &["immediate", "batch"]);
+    let _admin = wire_up(&daemon, &fake, "openai", &["synchronous", "batch"]);
     let mdir = scratch().join("media-t10b");
     // The batch meets the picture first (the items are claimed in sorted order, image before
     // video) and then spends a while preparing the clip, which is the window the caption uses.
@@ -2222,7 +2262,7 @@ fn forget_waits_for_the_claim_and_then_removes() {
         &openai_answer("Slow.", "stop"),
         std::time::Duration::from_millis(400),
     );
-    let _admin = wire_up(&daemon, &fake, "openai", &["immediate"]);
+    let _admin = wire_up(&daemon, &fake, "openai", &["synchronous"]);
     let mdir = scratch().join("media-t11");
     let red = media(
         &mdir,
@@ -2299,7 +2339,7 @@ fn the_loops_close_after_rejections_and_restarts() {
             400,
             &json!({ "error": { "message": "not for me" } }),
         );
-        let _admin = wire_up(&daemon, &fake, "openai", &["immediate", "batch"]);
+        let _admin = wire_up(&daemon, &fake, "openai", &["synchronous", "batch"]);
         let mut agent = daemon.connect();
         agent.open();
         let mdir = scratch().join("media-t12");
@@ -2485,7 +2525,7 @@ fn inspect_returns_the_record_and_never_the_bytes() {
         200,
         &openai_answer("A red square.", "stop"),
     );
-    let _admin = wire_up(&daemon, &fake, "openai", &["immediate"]);
+    let _admin = wire_up(&daemon, &fake, "openai", &["synchronous"]);
     let mut agent = daemon.connect();
     agent.open();
     let mdir = scratch().join("media-t13");
@@ -2596,7 +2636,7 @@ fn the_journal_gates_its_levels_and_keeps_secrets_out() {
             200,
             &openai_answer("Purple caption text.", "stop"),
         );
-        let mut admin = wire_up(&daemon, &fake, "openai", &["immediate"]);
+        let mut admin = wire_up(&daemon, &fake, "openai", &["synchronous"]);
         let mut agent = daemon.connect();
         agent.open();
         let mdir = scratch().join("media-t14");

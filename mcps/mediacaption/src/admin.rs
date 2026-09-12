@@ -53,7 +53,7 @@ pub fn add_provider(ctx: &Ctx) -> Result<Out, String> {
         name,
         ctx.str("dialect")?,
         ctx.str("url")?,
-        models_of(ctx, "immediate_models")?.unwrap_or_default(),
+        models_of(ctx, "synchronous_models")?.unwrap_or_default(),
         models_of(ctx, "batch_models")?.unwrap_or_default(),
         ctx.opt_str("key"),
     )?;
@@ -68,7 +68,7 @@ pub fn update_provider(ctx: &Ctx) -> Result<Out, String> {
     let emptied = settings::update_provider(
         name,
         ctx.opt_str("url"),
-        models_of(ctx, "immediate_models")?,
+        models_of(ctx, "synchronous_models")?,
         models_of(ctx, "batch_models")?,
         ctx.opt_str("key"),
     )?;
@@ -98,7 +98,7 @@ pub fn test_provider(ctx: &Ctx) -> Result<Out, String> {
         .get("batch")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let slot = if batch { "batch" } else { "immediate" };
+    let slot = if batch { "batch" } else { "synchronous" };
     let offered = settings::models_for(provider, slot);
     if !offered.iter().any(|m| m == model) {
         return Err(format!(

@@ -336,7 +336,7 @@ mod tests {
                 provider: "G".to_owned(),
                 dialect: "gemini".to_owned(),
                 url: "https://generativelanguage.googleapis.com/v1beta".to_owned(),
-                immediate_models: vec![],
+                synchronous_models: vec![],
                 batch_models: vec![],
             },
             dialect: Dialect::Gemini,

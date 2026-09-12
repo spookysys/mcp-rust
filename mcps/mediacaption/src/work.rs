@@ -601,7 +601,7 @@ fn ask_within(
     wait: Option<Duration>,
 ) -> Result<Value, String> {
     let Some(limit) = wait else {
-        let answered = ask_immediate(kind, sha256, path);
+        let answered = ask_synchronous(kind, sha256, path);
         drop(held);
         return answered;
     };
@@ -610,7 +610,7 @@ fn ask_within(
     std::thread::spawn(move || {
         // The claim goes with the work, not with the caller: it is released when the ask ends.
         let _held = held;
-        let answered = ask_immediate(kind, &mine, path_of_mine.as_deref());
+        let answered = ask_synchronous(kind, &mine, path_of_mine.as_deref());
         // Nobody may be listening any more, which is the whole point of this.
         let _ = tell.send(answered);
     });
@@ -640,15 +640,15 @@ fn ask_within(
     }
 }
 
-/// Ask the `immediate` model for one item whose parts are on disk, with the item's claim held by
+/// Ask the `synchronous` model for one item whose parts are on disk, with the item's claim held by
 /// the caller. Records the attempt, stores the outcome, answers the fresh row, and deletes the
 /// parts right after a caption lands.
-fn ask_immediate(
+fn ask_synchronous(
     kind: &'static prepare::Kind,
     sha256: &str,
     path: Option<&str>,
 ) -> Result<Value, String> {
-    let (provider, model) = match settings::slot("immediate") {
+    let (provider, model) = match settings::slot("synchronous") {
         Ok(chosen) => chosen,
         Err(e) => {
             journal::info!("ask kind={} sha256={sha256} blocked: {e}", kind.name);
@@ -1108,7 +1108,7 @@ pub fn discard(ctx: &Ctx) -> Result<Out, String> {
 /// losing the connection on work that is going fine.
 const WAIT_DEFAULT: f64 = 50.0;
 
-/// One item, now: from the table if it is there, else prepared and asked of the `immediate`
+/// One item, now: from the table if it is there, else prepared and asked of the `synchronous`
 /// model. It waits `wait` seconds for the model and then answers `working` with the hash, unless
 /// `wait` is 0, which waits for as long as the ask itself may. The card is pushed once at the end,
 /// whatever happened: a hit moves its totals, and everything else moves its counts.

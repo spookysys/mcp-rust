@@ -1,5 +1,5 @@
 //! A real, manual end-to-end check against the daemon this session already has running: real
-//! ffmpeg, real tesseract, and a real ask of whatever provider the `immediate` and `batch` slots
+//! ffmpeg, real tesseract, and a real ask of whatever provider the `synchronous` and `batch` slots
 //! point at. It costs whatever that provider charges, so it is never part of `cargo test` and
 //! nothing here runs it automatically. Run it yourself with:
 //!
@@ -33,7 +33,7 @@
 //! afford to wait a day:
 //! - collecting a batch's real result once the provider has actually finished it (up to 48 h for
 //!   Gemini, 24 h for OpenAI);
-//! - the caption a completed batch stores matching what the immediate model would have said;
+//! - the caption a completed batch stores matching what the synchronous model would have said;
 //! - a batch's expiry past those same windows.
 //!
 //! The polling and piggyback logic that leads up to those - due time, a stale poll, an expired
@@ -459,7 +459,7 @@ fn a_race_by_path_then_by_hash(fx: &Fixture) {
 }
 
 fn a_batch_reservation_and_a_pre_empting_caption(fx: &Fixture) {
-    say!("\n== a batch reservation, named again, then taken by an immediate caption ==");
+    say!("\n== a batch reservation, named again, then taken by an synchronous caption ==");
     let mut conn = bare();
 
     let first = conn.tool(

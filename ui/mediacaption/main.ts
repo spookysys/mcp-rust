@@ -97,8 +97,8 @@ function wireSelectedModels(mcp: Mcp, panel: HTMLElement, status: Record<string,
         const found = providers().find((p) => p.provider === provider.value);
         // Each slot draws from its own list: a provider may serve a model for `caption` that its
         // batch API does not take, and a provider with no batch API has no batch models at all.
-        const slot = picker instanceof HTMLSelectElement ? picker.value : "immediate";
-        const field = slot === "batch" ? "batch_models" : "immediate_models";
+        const slot = picker instanceof HTMLSelectElement ? picker.value : "synchronous";
+        const field = slot === "batch" ? "batch_models" : "synchronous_models";
         const models = (found?.[field] as string[] | undefined) ?? [];
         const was = model.value;
         fill(model, ...models.map((m) => el("option", { value: m, selected: m === was }, m)));

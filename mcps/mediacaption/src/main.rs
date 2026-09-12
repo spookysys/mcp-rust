@@ -143,7 +143,7 @@ const MAIN_TOOLS: &[Tool] = &[
         "caption",
         leaves_machine!(
             "One item, now: from the table if it is there, else prepared and asked of the \
-             `immediate` model. Give `path`, `sha256`, or both; the reply carries the hash to use \
+             `synchronous` model. Give `path`, `sha256`, or both; the reply carries the hash to use \
              from then on.\n\n\
              A model can take longer than a client will wait. So this answers within `wait` \
              seconds whatever happens: with the caption if it is there, and otherwise with \
@@ -171,10 +171,11 @@ const MAIN_TOOLS: &[Tool] = &[
     Tool::new(
         "batch",
         leaves_machine!(
-            "Get many items going through the `batch` model and the provider's batch API: the \
-             captions land in the table hours later, collected by `lookup`. Hits come back with \
-             their captions at once. An item may give `path`, `sha256`, or both; once a reply says \
-             `needs_original: false`, the file can be deleted."
+            "Get many items going through the `batch` model and the provider's batch API: each \
+             caption lands in the table whenever the provider answers, minutes to a day later, \
+             collected by `lookup`. Hits come back with their captions at once. An item may give \
+             `path`, `sha256`, or both; once a reply says `needs_original: false`, the file can be \
+             deleted."
         ),
         || {
             json!({
@@ -269,7 +270,7 @@ const ADMIN_TOOLS: &[Tool] = &[
                     "dialect": { "type": "string", "enum": settings::DIALECTS, "order": 2,
                                  "description": "Which wire format the server speaks." },
                     "url": { "type": "string", "order": 3, "description": URL_DESCRIPTION },
-                    "immediate_models": { "type": "array", "items": { "type": "string" }, "order": 4,
+                    "synchronous_models": { "type": "array", "items": { "type": "string" }, "order": 4,
                                           "description": MODELS_DESCRIPTION },
                     "batch_models": { "type": "array", "items": { "type": "string" }, "order": 5,
                                       "description": BATCH_MODELS_DESCRIPTION },
@@ -297,7 +298,7 @@ const ADMIN_TOOLS: &[Tool] = &[
                 "properties": {
                     "provider": { "type": "string", "order": 1, "description": "Which provider." },
                     "url": { "type": "string", "order": 2, "description": URL_DESCRIPTION },
-                    "immediate_models": { "type": "array", "items": { "type": "string" }, "order": 3,
+                    "synchronous_models": { "type": "array", "items": { "type": "string" }, "order": 3,
                                           "description": MODELS_DESCRIPTION },
                     "batch_models": { "type": "array", "items": { "type": "string" }, "order": 4,
                                       "description": BATCH_MODELS_DESCRIPTION },
@@ -325,7 +326,7 @@ const ADMIN_TOOLS: &[Tool] = &[
                                "description": "Which of its models to ask." },
                     "batch": { "type": "boolean", "order": 3,
                                "description": "Check the batch API too, and take the model from \
-                                               the batch list rather than the immediate one." },
+                                               the batch list rather than the synchronous one." },
                 },
                 "required": ["provider", "model"],
             })
@@ -354,7 +355,7 @@ const ADMIN_TOOLS: &[Tool] = &[
     .doing(Hints::DESTROYS),
     Tool::new(
         "update_slot",
-        "Choose which provider and model answer `caption` (the `immediate` slot) and which answer \
+        "Choose which provider and model answer `caption` (the `synchronous` slot) and which answer \
          `batch` (the `batch` slot).",
         || {
             // The schema is built on every listing, so the providers that exist right now are the
@@ -369,7 +370,7 @@ const ADMIN_TOOLS: &[Tool] = &[
             }
             let mut models: Vec<&str> = known
                 .iter()
-                .flat_map(|p| p.immediate_models.iter().chain(&p.batch_models))
+                .flat_map(|p| p.synchronous_models.iter().chain(&p.batch_models))
                 .map(String::as_str)
                 .collect();
             models.sort_unstable();
@@ -382,7 +383,7 @@ const ADMIN_TOOLS: &[Tool] = &[
             json!({
                 "type": "object",
                 "properties": {
-                    "slot": { "type": "string", "enum": ["immediate", "batch"], "order": 1,
+                    "slot": { "type": "string", "enum": ["synchronous", "batch"], "order": 1,
                               "description": "Which slot to point." },
                     "provider": provider,
                     "model": model,
@@ -473,7 +474,7 @@ const DOORS: &[Door] = &[
         .described("mediacaption MCP - the admin door, where a person configures providers and kinds")
         .instructing(
             "The providers, the kinds, the two slots, and the journal. To set up: `add_provider` \
-             with the key, then `update_slot` for `immediate` and for `batch`, then `test_provider`. \
+             with the key, then `update_slot` for `synchronous` and for `batch`, then `test_provider`. \
              `remove_provider` refuses while the provider has an open batch; `collect` first. No \
              tool here returns a key. `set_journal` chooses how much the daemon writes to the \
              journal.",

@@ -4,9 +4,9 @@ An agent hands this backend media files by path, each with a kind, and gets a ca
 transcript for speech, a description for an image, a summary for a document. The daemon prepares
 each file (scales, compresses, extracts), sends the prepared parts with the kind's prompt to a
 multimodal model at a provider, and remembers the answer in SQLite, keyed on the file's hash and the
-kind. A second request for the same file and kind costs nothing. A call can go to the interactive
-model now, or to the provider's batch API, where the answer comes hours later and the client
-collects it with `lookup`.
+kind. A second request for the same file and kind costs nothing. A call can go to the synchronous
+model now, or to the provider's batch API, which answers any time from minutes to a day later; the
+client collects it with `lookup`.
 
 The reason the backend exists: captions are small and media is large. A client that gets a caption,
 or a promise of one, can delete the file, and everything it kept becomes searchable text.
@@ -39,7 +39,7 @@ daemon never deletes a file it did not create.
 | **kind** | one of five, fixed in code: `speech`, `music`, `image`, `video`, `document`. Each is a preparation routine with **settings** a person can change and a **prompt** a person can rewrite. |
 | **parts** | the files preparation makes from the original: a JPEG, an MP3, five frames. These are what the model sees. They live 72 hours at most. |
 | **provider** | a server that speaks one **dialect** (`gemini` or `openai`) at one base URL, with one API key and a list of model names. |
-| **slot** | `immediate` or `batch`: which provider and model answer `caption`, and which answer `batch`. Each slot names one provider and one model. |
+| **slot** | `synchronous` or `batch`: which provider and model answer `caption`, and which answer `batch`. Each slot names one provider and one model. |
 | **batch** | one submission to a provider's batch API, carrying many items. The provider answers within hours, or expires it: Gemini after 48 hours, OpenAI after 24. |
 | **claim** | an in-memory mark that a call is working on an item or a batch right now. Held for one step of work, never across a call. |
 
@@ -55,8 +55,8 @@ to a provider and spend money, one deletes.
 | `list_kinds` | reads | The five kinds, each with what it takes, its settings, and its prompt. Call this first. |
 | `lookup` | reads, networked | `items` of `kind`, `sha256`. The state of each item, with the caption when there is one. Answers from the table at once; a batch that is due for a poll is polled behind the answer, so the next `lookup` sees the result. Never prepares, never asks a model, never needs a file. |
 | `inspect` | reads | `items` of `kind`, `sha256`. Everything recorded about each item: prompt, settings, parts, request, response, model version, times. See section 4. |
-| `caption` | writes, networked | `kind` with `path`, `sha256`, or both. One item, now: from the table if it is there, else from the `immediate` model. Blocks until the caption is there. |
-| `batch` | writes, networked | `items` of `kind` with `path`, `sha256`, or both. Gets many items going through the `batch` model and the provider's batch API; the captions are in the table hours later. Hits come back with their captions. |
+| `caption` | writes, networked | `kind` with `path`, `sha256`, or both. One item, now: from the table if it is there, else from the `synchronous` model. Blocks until the caption is there. |
+| `batch` | writes, networked | `items` of `kind` with `path`, `sha256`, or both. Gets many items going through the `batch` model and the provider's batch API; each caption lands in the table whenever the provider answers, minutes to a day later. Hits come back with their captions. |
 | `discard` | destroys | `items` of `kind`, `sha256`, and `drop_caption` (default false). Drops the parts now. With `drop_caption`, the row and its caption go too. |
 
 The rule behind the arguments: a path lets the daemon start from the file; a hash addresses what
@@ -78,11 +78,11 @@ page's convention: `add_<record>`, `update_<record>`, and a verb per button.
 |---|---|---|
 | `update_kind` | writes | `kind` (enum of the five), then any of `prompt`, `long_edge`, `quality`, `channels`, `sample_rate`, `bitrate`, `frames`. Only the fields given change. A field the kind does not have is refused by name (section 5 says which kind has which). |
 | `reset_kind` | writes | `kind`. Back to the shipped prompt and settings. |
-| `add_provider` | writes | `provider` (the name), `dialect` (enum `gemini`, `openai`), `url` (the base URL; the page fills the dialect's default), `immediate_models` and `batch_models` (lists of model names, one per slot, both optional: a provider is reachable without them, and a slot simply cannot name one whose list for that slot is empty), `key` (`"format": "password"`, optional). The key goes to the keyring, never into a file. |
-| `update_provider` | writes | `provider`, then any of `url`, `immediate_models`, `batch_models`, `key`. A model removed from a list empties the slot that named it - each slot is checked against its own list - and the reply says so. |
-| `test_provider` | reads, networked | `provider`, `model`, `batch` (default false). Sends one short text request and reports the answer or the failure class. Waits 20 s at most. With `batch`, the model is taken from the batch list rather than the immediate one, and the provider's batch API is asked for one listing afterwards: that spends nothing, and it is what says whether `batch` can use this provider at all. A provider that answers the chat path but has no batch API - OpenRouter today - passes the first half and fails the second, which is reported as a sentence rather than as a failure. |
+| `add_provider` | writes | `provider` (the name), `dialect` (enum `gemini`, `openai`), `url` (the base URL; the page fills the dialect's default), `synchronous_models` and `batch_models` (lists of model names, one per slot, both optional: a provider is reachable without them, and a slot simply cannot name one whose list for that slot is empty), `key` (`"format": "password"`, optional). The key goes to the keyring, never into a file. |
+| `update_provider` | writes | `provider`, then any of `url`, `synchronous_models`, `batch_models`, `key`. A model removed from a list empties the slot that named it - each slot is checked against its own list - and the reply says so. |
+| `test_provider` | reads, networked | `provider`, `model`, `batch` (default false). Sends one short text request and reports the answer or the failure class. Waits 20 s at most. With `batch`, the model is taken from the batch list rather than the synchronous one, and the provider's batch API is asked for one listing afterwards: that spends nothing, and it is what says whether `batch` can use this provider at all. A provider that answers the chat path but has no batch API - OpenRouter today - passes the first half and fails the second, which is reported as a sentence rather than as a failure. |
 | `remove_provider` | destroys | `provider`. Refuses while the provider has an open batch, naming the count and `collect`: the provider holds paid answers nobody could fetch afterwards. Otherwise removes it, clears its key from the keyring, and empties any slot that named it. |
-| `update_slot` | writes | `slot` (enum `immediate`, `batch`), `provider`, `model`. The model must be in that slot's own list on the provider: `immediate_models` for `immediate`, `batch_models` for `batch`. |
+| `update_slot` | writes | `slot` (enum `synchronous`, `batch`), `provider`, `model`. The model must be in that slot's own list on the provider: `synchronous_models` for `synchronous`, `batch_models` for `batch`. |
 | `set_journal` | writes | `level` (enum `info`, `debug`, `trace`). How much the daemon writes to its journal (section 7); errors and warnings are always written. Stored with the settings, applied at once. |
 | `collect` | writes, networked | Starts a poll of every open batch now, behind its answer, and answers with the counts of providers and batches. What the polls find lands on the status card, which the page watches. The page's "Check batches" button. |
 | `list_work` | reads | Items by state: `batched`, `failed`, and the last `done`. For the page. Each also carries `asked`, `answered`, and `batch` when set, which a caption reply omits (section 4) but a person reading the page wants. |
@@ -151,11 +151,11 @@ The reply is the item:
 ```
 
 The call blocks until the caption is there. A hit answers from the table. Anything else asks the
-`immediate` model and answers when it has replied: a new item, a failed one, and an item that is in a
+`synchronous` model and answers when it has replied: a new item, a failed one, and an item that is in a
 batch, because `caption` means now and the caller chose it over `lookup`. An item in a batch gets
 one check before the money is spent twice: unless its batch was polled in the last 60 s, `caption`
 polls it in line, and a batch that has ended is collected and its caption reported, paid for once.
-A batch still running, and a poll that fails, do not hold the call: `caption` asks the `immediate` model,
+A batch still running, and a poll that fails, do not hold the call: `caption` asks the `synchronous` model,
 and when the batch answer for that item arrives later, collection finds the row `done` and leaves
 it. If another call is on the same item right now, this one waits for that step and then acts on
 what it finds.
@@ -337,15 +337,15 @@ the call takes the claim on `(kind, sha256)`, reads the row, and acts on the tab
 
 | row | `caption` | `batch` | `lookup` |
 |---|---|---|---|
-| none, path given | prepare, insert `prepared`, ask the `immediate` model, store `done`; report it | prepare, insert `prepared` reserved for this call, release; at the end of the call, claim every row still reserved for it in sorted order, submit them, store `batched`, release; report | (never has a path) |
+| none, path given | prepare, insert `prepared`, ask the `synchronous` model, store `done`; report it | prepare, insert `prepared` reserved for this call, release; at the end of the call, claim every row still reserved for it in sorted order, submit them, store `batched`, release; report | (never has a path) |
 | none, hash only | report `missing` | report `missing` | report `missing` |
 | `failed`, no parts, path given | as none | as none | |
 | `failed`, no parts, hash only | report `failed`, `needs_original: true` | the same | the same |
-| `failed` with parts | ask the `immediate` model from the parts; report | reserve for this call; submit at the end with the others | report it |
-| `prepared`, reserved by a live `batch` call | take the reservation away; ask the `immediate` model; report | reserve for this call instead (the earlier call skips it at submit and reports `working` for it) | report `working` |
+| `failed` with parts | ask the `synchronous` model from the parts; report | reserve for this call; submit at the end with the others | report it |
+| `prepared`, reserved by a live `batch` call | take the reservation away; ask the `synchronous` model; report | reserve for this call instead (the earlier call skips it at submit and reports `working` for it) | report `working` |
 | `prepared`, reservation dead (the call ended without submitting) | as `failed` with parts | as `failed` with parts | report it as `failed`, class `transient`, step `submit`, "the call that prepared it ended before sending" |
 | claimed by another call | wait on the condvar, then read the row and act on this table again | the same | report `working` |
-| `batched` | poll its batch in line unless a poll ran within 60 s, and report the caption when the batch has ended. Else ask the `immediate` model from the parts, or from the file when the parts are gone and a path was given (the batch keeps running; its answer is skipped later because the row is `done`). With neither, report the row as it is, `needs_original: true` | report `batched`; poll behind the answer if due | report `batched`; poll behind the answer if due |
+| `batched` | poll its batch in line unless a poll ran within 60 s, and report the caption when the batch has ended. Else ask the `synchronous` model from the parts, or from the file when the parts are gone and a path was given (the batch keeps running; its answer is skipped later because the row is `done`). With neither, report the row as it is, `needs_original: true` | report `batched`; poll behind the answer if due | report `batched`; poll behind the answer if due |
 | `done` | report the caption | the same | the same |
 
 The reservation is what keeps an item from being paid for twice without holding claims across a
@@ -720,9 +720,9 @@ A panic in a tool is a failed call, as everywhere in this repo. A poisoned lock 
            "music": {"bitrate": 96}},
  "providers": [{"provider": "Gemini", "dialect": "gemini",
                 "url": "https://generativelanguage.googleapis.com/v1beta",
-                "immediate_models": ["gemini-2.5-flash", "gemini-2.5-pro"],
+                "synchronous_models": ["gemini-2.5-flash", "gemini-2.5-pro"],
                 "batch_models": ["gemini-2.5-flash"]}],
- "slots": {"immediate": {"provider": "Gemini", "model": "gemini-2.5-flash"},
+ "slots": {"synchronous": {"provider": "Gemini", "model": "gemini-2.5-flash"},
            "batch":     {"provider": "Gemini", "model": "gemini-2.5-flash"}},
  "journal": "debug"}
 ```
@@ -732,14 +732,16 @@ default in a later release reaches everybody who did not override it, and `reset
 the entry". A missing `journal` means `info`.
 
 A provider keeps two model lists, because `caption` and `batch` are different endpoints and often
-take different models: `immediate_models` and `batch_models`. A slot may only name a model from its
+take different models: `synchronous_models` and `batch_models`. A slot may only name a model from its
 own list, and an empty `batch_models` is how a provider with no batch API at all - OpenRouter today
 - says so, which is what stops the `batch` slot being pointed at it. A file from before the split
-carries one `models`, and it becomes both lists, so nothing set up earlier stops working.
+carries one `models`, and it becomes both lists, so nothing set up earlier stops working. A file
+from before the slot was renamed carries `immediate_models` and a slot named `immediate`; both are
+read under the new spelling, and the file is written back in the new spelling at the next change.
 
 **With no file at all, a fresh install is already set up, bar the keys.** Three providers are
 seeded - OpenRouter, OpenAI, and Gemini - each with its base URL, its dialect, and its models, and
-both slots are pointed at a pair that works: `immediate` at OpenRouter's `xiaomi/mimo-v2.5`, `batch`
+both slots are pointed at a pair that works: `synchronous` at OpenRouter's `xiaomi/mimo-v2.5`, `batch`
 at Gemini's `gemini-3.7-flash`. OpenRouter's `batch_models` is empty because it has no batch API, so
 the `batch` slot will not offer it. The one thing missing is a key, which is the one thing this
 daemon will not invent.
@@ -837,7 +839,7 @@ Written as `<id>.new/` and renamed, so a directory that exists is complete. Prep
 today. `page()` builds a status card, one panel per kind of record the status lists, and a card per
 remaining tool, all from the schemas. So the page is decided by the status card and the tool names:
 
-- The status card lists `providers` (each with `provider`, `dialect`, `url`, `immediate_models`,
+- The status card lists `providers` (each with `provider`, `dialect`, `url`, `synchronous_models`,
   `batch_models`, and `key: true|false` or `keyring: <reason>`), `kinds` (each with `kind`, its settings, its prompt, and
   `changed`, the names of the fields that differ from the default), and `slots`, always the two of
   them, each with `slot` and, once a person has pointed it somewhere, `provider` and `model`, plus
@@ -1031,7 +1033,7 @@ for the tests and for nothing else.
    model empties the slot and says so; `remove_provider` with an open batch is refused naming
    `collect`; `remove_provider` otherwise empties the slot and leaves the seeded three; a name typed
    in another case reaches the same provider. Each slot takes a model from its own list: the batch
-   slot refuses an immediate-only model and the other way round, dropping a model from one list
+   slot refuses an synchronous-only model and the other way round, dropping a model from one list
    empties only that slot, and a provider with an empty `batch_models` cannot be named by the batch
    slot at all. Two admin calls at once, on their own connections, both
    survive: one reading before the other wrote used to overwrite it.
@@ -1056,7 +1058,7 @@ for the tests and for nothing else.
    batch submitted two hours ago (the test writes the table) and not polled for an hour, makes the
    fake see one listing behind it. `caption` on a batched item whose batch the fake lists as ended
    answers the batch's caption, and the fake's `generateContent` endpoint is reached zero times; on
-   a batch the fake lists as running, `caption` asks the `immediate` model, answers `done`, and the batch
+   a batch the fake lists as running, `caption` asks the `synchronous` model, answers `done`, and the batch
    stays open; a batch polled within the last 60 s is not polled again: `caption` asks at once and
    the fake sees no listing.
 8. Failures: the fake refuses the connection twice then answers, and `caption` returns `done`; the
@@ -1068,7 +1070,7 @@ for the tests and for nothing else.
    client's whole reason to delete early. A poll that gets 503 leaves the items `batched` with a
    `problem` and the batch row's `problem` set; the next working poll clears it; a poll that gets
    404 closes the batch and fails its items `transient` at `collect`; a `caption` on a batched item
-   whose in-line poll gets 503 still asks the `immediate` model and answers `done`. `discard` on a
+   whose in-line poll gets 503 still asks the `synchronous` model and answers `done`. `discard` on a
    failed item removes its parts and the row then says `needs_original: true`; `batch` with the hash
    alone then answers `failed` with `needs_original: true` rather than submitting; `discard` with
    `drop_caption` on a `done` item makes `lookup` say `missing`. A row whose `expires` is set into
@@ -1087,7 +1089,7 @@ for the tests and for nothing else.
     the submit), `caption` takes the reservation and asks the fake; the batch then submits nothing
     for it, and the item is `done`, not `batched`. A third case: `caption` on a batched item while
     another call's poll of that batch is fetching the results (the fake holds them); `caption`
-    waits, answers the batch's caption, and the `immediate` endpoint is reached zero times. `Conn`'s read
+    waits, answers the batch's caption, and the `synchronous` endpoint is reached zero times. `Conn`'s read
     timeout turns a deadlock into a named failure.
 11. `forget` on a claimed item waits and then removes it; `forget` on a `done` item removes the
     row, and the next `caption` reaches the fake again.

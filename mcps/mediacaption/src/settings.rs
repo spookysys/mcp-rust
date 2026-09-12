@@ -38,7 +38,7 @@ pub struct Provider {
     pub dialect: String,
     pub url: String,
     /// The models this provider answers `caption` with.
-    pub immediate_models: Vec<String>,
+    pub synchronous_models: Vec<String>,
     /// The models it takes through its batch API, which is a different endpoint and often a
     /// different, shorter list - and empty for a provider with no batch API at all, such as
     /// OpenRouter today. The `batch` slot can only name one of these.
@@ -58,7 +58,7 @@ pub struct Settings {
     /// Kind name to the overrides a person made, kept as JSON: `{"long_edge": 1280, "prompt": ...}`.
     pub kinds: Map<String, Value>,
     pub providers: Vec<Provider>,
-    pub immediate: Option<Slot>,
+    pub synchronous: Option<Slot>,
     pub batch: Option<Slot>,
     /// The journal level as saved. Missing means `info`.
     pub journal: Option<String>,
@@ -118,11 +118,11 @@ impl Settings {
             "kinds": Value::Object(self.kinds.clone()),
             "providers": self.providers.iter().map(|p| json!({
                 "provider": p.provider, "dialect": p.dialect, "url": p.url,
-                "immediate_models": p.immediate_models, "batch_models": p.batch_models,
+                "synchronous_models": p.synchronous_models, "batch_models": p.batch_models,
             })).collect::<Vec<_>>(),
         });
         let mut slots = json!({});
-        for (name, slot) in [("immediate", &self.immediate), ("batch", &self.batch)] {
+        for (name, slot) in [("synchronous", &self.synchronous), ("batch", &self.batch)] {
             if let Some(slot) = slot {
                 slots[name] = json!({ "provider": slot.provider, "model": slot.model });
             }
@@ -159,7 +159,7 @@ impl Settings {
                 let named = Settings::from_rest(value);
                 return Ok(Settings {
                     providers: seeded(),
-                    immediate: named.immediate.or_else(|| seeded_slot(SEEDED_IMMEDIATE)),
+                    synchronous: named.synchronous.or_else(|| seeded_slot(SEEDED_SYNCHRONOUS)),
                     batch: named.batch.or_else(|| seeded_slot(SEEDED_BATCH)),
                     ..named
                 });
@@ -179,8 +179,11 @@ impl Settings {
                 dialect: text("dialect")?,
                 url: text("url")?,
                 // A file from before the lists were split carries one `models`, which both kinds of
-                // call used; it becomes both lists, so nothing a person set up stops working.
-                immediate_models: Settings::names_of(entry, "immediate_models")
+                // call used; it becomes both lists. A file from before the slot was renamed
+                // carries `immediate_models`, which is the same list under the old name. Either
+                // way, nothing a person set up stops working.
+                synchronous_models: Settings::names_of(entry, "synchronous_models")
+                    .or_else(|| Settings::names_of(entry, "immediate_models"))
                     .or_else(|| Settings::names_of(entry, "models"))
                     .unwrap_or_default(),
                 batch_models: Settings::names_of(entry, "batch_models")
@@ -214,6 +217,7 @@ impl Settings {
                 model: entry.get("model")?.as_str()?.to_owned(),
             })
         };
+        // The synchronous slot was once named `immediate`; read both spellings, new one first.
 
         Settings {
             kinds: value
@@ -222,7 +226,7 @@ impl Settings {
                 .cloned()
                 .unwrap_or_default(),
             providers: Vec::new(),
-            immediate: slot("immediate"),
+            synchronous: slot("synchronous").or_else(|| slot("immediate")),
             batch: slot("batch"),
             journal: value
                 .get("journal")
@@ -245,7 +249,7 @@ struct Seed {
     provider: &'static str,
     dialect: &'static str,
     url: &'static str,
-    immediate: &'static [&'static str],
+    synchronous: &'static [&'static str],
     batch: &'static [&'static str],
 }
 
@@ -254,7 +258,7 @@ const SEEDED: &[Seed] = &[
         provider: "OpenRouter",
         dialect: "openai",
         url: "https://openrouter.ai/api/v1",
-        immediate: &[
+        synchronous: &[
             "openrouter/free",
             "deepseek/deepseek-v4-flash-vision-exp",
             "xiaomi/mimo-v2.5",
@@ -265,21 +269,21 @@ const SEEDED: &[Seed] = &[
         provider: "OpenAI",
         dialect: "openai",
         url: "https://api.openai.com/v1",
-        immediate: &["gpt-5.6-luna"],
+        synchronous: &["gpt-5.6-luna"],
         batch: &["gpt-5.6-luna"],
     },
     Seed {
         provider: "Gemini",
         dialect: "gemini",
         url: "https://generativelanguage.googleapis.com/v1beta",
-        immediate: &["gemini-3.7-flash"],
+        synchronous: &["gemini-3.7-flash"],
         batch: &["gemini-3.7-flash"],
     },
 ];
 
 /// Where the two slots point on a fresh install: `caption` at a provider with no batch API but a
 /// cheap model, and `batch` at one whose batch API works.
-const SEEDED_IMMEDIATE: (&str, &str) = ("OpenRouter", "xiaomi/mimo-v2.5");
+const SEEDED_SYNCHRONOUS: (&str, &str) = ("OpenRouter", "xiaomi/mimo-v2.5");
 const SEEDED_BATCH: (&str, &str) = ("Gemini", "gemini-3.7-flash");
 
 fn seeded() -> Vec<Provider> {
@@ -289,7 +293,7 @@ fn seeded() -> Vec<Provider> {
             provider: seed.provider.to_owned(),
             dialect: seed.dialect.to_owned(),
             url: seed.url.to_owned(),
-            immediate_models: seed.immediate.iter().map(|m| (*m).to_owned()).collect(),
+            synchronous_models: seed.synchronous.iter().map(|m| (*m).to_owned()).collect(),
             batch_models: seed.batch.iter().map(|m| (*m).to_owned()).collect(),
         })
         .collect()
@@ -307,7 +311,7 @@ fn seeded_slot((provider, model): (&str, &str)) -> Option<Slot> {
 fn fresh() -> Settings {
     Settings {
         providers: seeded(),
-        immediate: seeded_slot(SEEDED_IMMEDIATE),
+        synchronous: seeded_slot(SEEDED_SYNCHRONOUS),
         batch: seeded_slot(SEEDED_BATCH),
         ..Settings::default()
     }
@@ -318,7 +322,7 @@ fn fresh() -> Settings {
 pub fn models_for<'a>(provider: &'a Provider, slot: &str) -> &'a [String] {
     match slot {
         "batch" => &provider.batch_models,
-        _ => &provider.immediate_models,
+        _ => &provider.synchronous_models,
     }
 }
 
@@ -429,7 +433,7 @@ pub fn effective(
 pub fn slot(which: &str) -> Result<(Provider, String), String> {
     let settings = all()?;
     let chosen = match which {
-        "immediate" => &settings.immediate,
+        "synchronous" => &settings.synchronous,
         "batch" => &settings.batch,
         _ => return Err(format!("`{which}` is not a slot")),
     };
@@ -473,7 +477,7 @@ pub fn describe() -> Value {
         .map(|p| {
             let mut out = json!({
                 "provider": p.provider, "dialect": p.dialect, "url": p.url,
-                "immediate_models": p.immediate_models, "batch_models": p.batch_models,
+                "synchronous_models": p.synchronous_models, "batch_models": p.batch_models,
             });
             // `key` only when the keyring answered: an account with no key and a keyring that will
             // not say are different states, and reporting the second as the first tells a person to
@@ -504,7 +508,7 @@ pub fn describe() -> Value {
     // like a kind, and unlike a provider, its picker offers nothing to add.
     let mut slots = Vec::new();
     for (name, chosen) in [
-        ("immediate", &settings.immediate),
+        ("synchronous", &settings.synchronous),
         ("batch", &settings.batch),
     ] {
         let mut out = json!({ "slot": name });
@@ -645,7 +649,7 @@ pub fn add_provider(
     name: &str,
     dialect: &str,
     url: &str,
-    immediate_models: Vec<String>,
+    synchronous_models: Vec<String>,
     batch_models: Vec<String>,
     key: Option<&str>,
 ) -> Result<(), String> {
@@ -671,7 +675,7 @@ pub fn add_provider(
             provider: name.to_owned(),
             dialect: dialect.to_owned(),
             url: url.trim().to_owned(),
-            immediate_models,
+            synchronous_models,
             batch_models,
         });
         Ok(())
@@ -683,7 +687,7 @@ pub fn add_provider(
 pub fn update_provider(
     name: &str,
     url: Option<&str>,
-    immediate_models: Option<Vec<String>>,
+    synchronous_models: Option<Vec<String>>,
     batch_models: Option<Vec<String>>,
     key: Option<&str>,
 ) -> Result<Vec<&'static str>, String> {
@@ -709,18 +713,18 @@ pub fn update_provider(
             net::http::Url::parse(url)?;
             entry.url = url.trim().to_owned();
         }
-        if let Some(models) = immediate_models {
-            entry.immediate_models = models;
+        if let Some(models) = synchronous_models {
+            entry.synchronous_models = models;
         }
         if let Some(models) = batch_models {
             entry.batch_models = models;
         }
         // Each slot is checked against its own list, so dropping a model from the batch list
-        // empties the batch slot and leaves the immediate one alone.
-        let left = [entry.immediate_models.clone(), entry.batch_models.clone()];
+        // empties the batch slot and leaves the synchronous one alone.
+        let left = [entry.synchronous_models.clone(), entry.batch_models.clone()];
         let mut emptied = Vec::new();
         for ((slot_name, slot), models) in [
-            ("immediate", &mut settings.immediate),
+            ("synchronous", &mut settings.synchronous),
             ("batch", &mut settings.batch),
         ]
         .into_iter()
@@ -759,7 +763,7 @@ pub fn remove_provider(name: &str) -> Result<Option<String>, String> {
             journal::warn!("remove_provider provider={stored} keyring not cleared: {reason}");
         }
         settings.providers.retain(|p| p.provider != stored);
-        for slot in [&mut settings.immediate, &mut settings.batch] {
+        for slot in [&mut settings.synchronous, &mut settings.batch] {
             if slot
                 .as_ref()
                 .is_some_and(|s| s.provider.eq_ignore_ascii_case(&stored))
@@ -797,11 +801,11 @@ pub fn update_slot(which: &str, provider: &str, model: &str) -> Result<(), Strin
             model: model.to_owned(),
         };
         match which {
-            "immediate" => settings.immediate = Some(slot),
+            "synchronous" => settings.synchronous = Some(slot),
             "batch" => settings.batch = Some(slot),
             _ => {
                 return Err(format!(
-                    "`{which}` is not a slot; the slots are immediate, batch"
+                    "`{which}` is not a slot; the slots are synchronous, batch"
                 ));
             }
         }
