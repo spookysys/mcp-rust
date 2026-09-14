@@ -20,12 +20,9 @@ pub(crate) const PROGRESS_TOKEN: &str = "progressToken";
 
 /// How many items one page of a list holds.
 ///
-/// Deliberately small. A per-user daemon serves only a handful of tools or resources, so a larger page
-/// would fit every list in one response, and the code that fetches a second page would run only in
-/// tests. At three, an ordinary `tools/list` or `resources/list` spans more than one page. A round trip
-/// is about 46 microseconds, and both clients follow the cursor without being asked, so paging this
-/// often is cheap.
-pub(crate) const PAGE: usize = 3;
+/// Keep ordinary tool lists on one page for clients that do not follow pagination cursors.
+/// Larger lists still use cursors, which the pagination tests exercise.
+pub(crate) const PAGE: usize = 500;
 
 pub(crate) const METHOD_NOT_FOUND: i32 = -32601;
 pub(crate) const INVALID_PARAMS: i32 = -32602;

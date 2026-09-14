@@ -503,28 +503,23 @@ fn a_client_that_has_finished_asking_still_gets_its_answer() {
     }
 }
 
-/// A list too long for one page is followed by its cursor to the end, each item exactly once. A cursor
-/// the daemon did not issue is refused rather than silently restarting, which would loop a client
-/// forever.
+/// An ordinary resource list fits on one page. Invalid cursors are still refused.
 #[test]
-fn a_list_that_does_not_fit_one_page_is_followed_by_its_cursor() {
+fn an_ordinary_list_fits_one_page_and_rejects_invalid_cursors() {
     let d = daemon();
     let mut c = d.connect();
     c.open();
 
     let first = c.call("resources/list", json!({}));
     let page = first["result"]["resources"].as_array().unwrap().len();
-    let cursor = first["result"]["nextCursor"]
-        .as_str()
-        .unwrap_or_else(|| panic!("the first page must offer a cursor: {first}"))
-        .to_owned();
+    assert_eq!(first["result"].get("nextCursor"), None, "{first}");
 
     let uris: Vec<String> = c
         .list_all("resources/list", "resources")
         .iter()
         .map(|r| r["uri"].as_str().unwrap().to_owned())
         .collect();
-    assert!(uris.len() > page, "the list must span more than one page");
+    assert_eq!(uris.len(), page, "the first page must contain every resource");
     for wanted in [mcp::STATUS, NOTES, "mcp://notes.txt", "mcp://readme"] {
         assert_eq!(
             uris.iter().filter(|u| *u == wanted).count(),
@@ -532,9 +527,6 @@ fn a_list_that_does_not_fit_one_page_is_followed_by_its_cursor() {
             "{wanted} must appear exactly once in {uris:?}"
         );
     }
-
-    let last = c.call("resources/list", json!({ "cursor": cursor }));
-    assert_eq!(last["result"].get("nextCursor"), None, "{last}");
 
     for bad in ["nonsense", "999"] {
         let reply = c.call("resources/list", json!({ "cursor": bad }));
