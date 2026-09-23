@@ -1,5 +1,7 @@
 # Working in this repo
 
+Visibility: publishable
+
 Local MCP servers as small Rust daemons: one daemon per user, reached by any agent through one small
 relay, with a web surface for configuring it and reading its data.
 
