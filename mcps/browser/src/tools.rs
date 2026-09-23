@@ -715,9 +715,10 @@ pub fn sign_in(ctx: &Ctx) -> Result<Out, String> {
         "opened": open,
         "profile": settings.profile.display().to_string(),
         "note": "A window is open on this machine with nothing attached to it. Tell the person to \
-                 sign in there and close it. Until they do, every tool on the page door answers that \
-                 the profile is busy, because Chrome allows one process per profile. What they sign \
-                 into stays in the profile, so the next page tool starts already signed in.",
+                 sign in there and close it. Until they do, a tool that needs the browser answers \
+                 that the profile is busy, because Chrome allows one process per profile. Tabs in \
+                 the apps still work. What they sign into stays in the profile, so the next page \
+                 tool starts already signed in.",
     })
     .into())
 }

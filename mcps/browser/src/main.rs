@@ -230,9 +230,10 @@ const SIGN_IN: Tool = Tool::new(
      hand. Nothing is attached to it: no debugging port, no automation, so a site that refuses \
      automated browsers - Google refuses its own sign-in page to one - sees an ordinary browser. \
      Call this when a site will not let you in. Tell the person what you are stuck on first, because \
-     they have to be at the keyboard for it to be any use. While that window is open every other \
-     tool here answers that the profile is busy, and when they close it the session they made is in \
-     the profile and you carry on already signed in.",
+     they have to be at the keyboard for it to be any use. While that window is open every tool \
+     that needs the browser answers that the profile is busy, and the apps work as usual. When the \
+     person closes the window, the session they made is in the profile and you carry on already \
+     signed in.",
     || {
         json!({
             "type": "object",

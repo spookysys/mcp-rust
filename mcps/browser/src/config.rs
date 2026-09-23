@@ -179,6 +179,17 @@ impl Session {
     /// The program called `name`, starting it if it is not running.
     fn program(&mut self, name: &str) -> Result<&mut Running, String> {
         if !self.programs.contains_key(name) {
+            // A sign-in window holds the browser's profile, so the automated browser cannot start
+            // while one is open. An app has a profile of its own and starts as usual. Saying so
+            // beats letting Chrome refuse, which reads as a fault in this daemon.
+            if name == BROWSER && signing_in() {
+                return Err(
+                    "a sign-in window is open on the browser's profile right now, and Chrome \
+                     allows one process per profile. The person must finish signing in and close \
+                     that window before the browser can start. Tabs in the apps still work."
+                        .to_owned(),
+                );
+            }
             let started = start(name)?;
             self.programs.insert(name.to_owned(), started);
         }
@@ -416,15 +427,6 @@ pub fn sign_in(open: &str) -> Result<Settings, String> {
 
 /// The session, with what has gone since the last call forgotten.
 fn session() -> Result<std::sync::MutexGuard<'static, Session>, String> {
-    // A sign-in window holds the profile, so the automated browser cannot start while one is open.
-    // Saying so beats letting Chrome refuse, which reads as a fault in this daemon.
-    if signing_in() {
-        return Err(
-            "a sign-in window is open on this profile right now, and Chrome allows one process per \
-             profile. Finish signing in and close that window, then try again."
-                .to_owned(),
-        );
-    }
     let mut session = mcp::lock(&SESSION, "the browser session");
     session.prune();
     Ok(session)
@@ -695,7 +697,7 @@ pub fn status() -> Value {
                 // touching Chrome.
                 "running": up.iter().any(|name| name == BROWSER),
                 "apps": apps,
-                // A person signing in by hand right now. The page door answers nothing until they are
+                // A person signing in by hand right now. The browser cannot start until they are
                 // done, so the card says which of the two browsers has the profile.
                 "signing_in": signing_in(),
             })

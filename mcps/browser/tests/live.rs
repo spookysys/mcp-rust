@@ -286,6 +286,72 @@ fn a_browser_left_by_a_killed_daemon_does_not_block_the_next_one() {
     admin.text("stop_browser", json!({}));
 }
 
+/// A sign-in window holds the browser's profile and nothing else, so an app keeps working while a
+/// person signs in, and only the browser refuses.
+///
+/// This was broken once: the check sat in front of every tool, so an agent that worked in an app was
+/// stopped by another agent's sign-in in the browser. The sign-in window here is a script that only
+/// sleeps, so the test opens no window on the desktop of the person who runs it.
+#[test]
+fn a_sign_in_window_blocks_the_browser_and_not_the_apps() {
+    if !have_chrome() {
+        eprintln!("skipped: no Chrome on this machine, and this backend drives one");
+        return;
+    }
+    let held = profile("held");
+    std::fs::create_dir_all(&held).expect("the profile");
+    let window = std::path::Path::new(&held).join("sign-in-window");
+    std::fs::write(&window, "#!/bin/sh\nexec sleep 60\n").expect("the script");
+    std::fs::set_permissions(&window, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("the script's mode");
+
+    let daemon = daemon();
+    let mut admin = daemon.door("admin");
+    admin.open();
+    admin.text(
+        "set_browser",
+        json!({ "headless": false, "binary": window, "profile": held }),
+    );
+    let chrome = std::fs::read_to_string(std::path::Path::new("/usr/bin/google-chrome"))
+        .map(|_| "/usr/bin/google-chrome")
+        .unwrap_or("/usr/bin/google-chrome-canary");
+    admin.text(
+        "set_app",
+        json!({ "name": "twin", "binary": chrome, "profile": profile("twin-held"), "headless": true }),
+    );
+
+    let mut page = daemon.connect();
+    page.open();
+    answer(&mut page, "sign_in", json!({}));
+
+    let started = answer(
+        &mut page,
+        "apps",
+        json!({ "action": "launch", "app": "twin" }),
+    );
+    assert_eq!(started["apps"][0]["running"], true, "{started}");
+    let listed = answer(&mut page, "tabs", json!({}));
+    let in_app = listed["tabs"][0]["tab"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the app's tab must be listed: {listed}"))
+        .to_owned();
+    let read = answer(&mut page, "snapshot", json!({ "tab": in_app }));
+    assert_eq!(read["tab"], in_app, "{read}");
+
+    let refused = page.tool("tabs", json!({ "action": "open" }));
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    let text = refused["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(text.contains("sign-in window"), "{text}");
+
+    // Closes the sign-in window too, so no sleeping script outlives the test. The settings file is
+    // shared with the tests that run after this one, so the real browser goes back into it.
+    admin.text("stop_browser", json!({}));
+    admin.text("set_browser", json!({ "headless": true, "binary": chrome }));
+    admin.text("remove_app", json!({ "name": "twin" }));
+}
+
 /// A handle whose element has been replaced fails at once and says the page redrew.
 ///
 /// This is the silent one. A page that redraws replaces its nodes, Chrome still resolves the old one,
