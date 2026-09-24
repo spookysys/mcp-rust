@@ -1246,8 +1246,8 @@ mod tests {
     const CLAUDE: &str = "\
 Checking MCP server health...
 playwright: http://localhost:8933/mcp (HTTP) - ✔ Connected
-demo: /home/you/.local/bin/mcpcat demo - ✔ Connected
-demo-admin: /home/you/.local/bin/mcpcat demo-admin - ✘ Failed to connect — -32601: this server speaks MCP 2026-07-28, which has no `initialize` handshake; call `server/discover` instead
+demo: /usr/bin/ncat -U /run/user/1000/mcp-demo.sock - ✔ Connected
+demo-admin: /usr/bin/ncat -U /run/user/1000/mcp-demo-admin.sock - ✘ Failed to connect — -32601: this server speaks MCP 2026-07-28, which has no `initialize` handshake; call `server/discover` instead
 ";
 
     /// Real output from `opencode mcp list`, 1.18.19, with the colour left in.
@@ -1256,11 +1256,11 @@ demo-admin: /home/you/.local/bin/mcpcat demo-admin - ✘ Failed to connect — -
 │      \u{1b}[90mhttp://127.0.0.1:8936/mcp
 │
 ●  ✓ demo \u{1b}[90mconnected
-│      \u{1b}[90m/home/you/.local/bin/mcpcat demo
+│      \u{1b}[90m/usr/bin/ncat -U /run/user/1000/mcp-demo.sock
 │
 ●  ✗ demo-admin \u{1b}[90mfailed
 │      MCP error -32601: this server speaks MCP 2026-07-28, which has no `initialize` handshake; call `server/discover` instead
-│      \u{1b}[90m/home/you/.local/bin/mcpcat demo-admin
+│      \u{1b}[90m/usr/bin/ncat -U /run/user/1000/mcp-demo-admin.sock
 └  3 server(s)
 ";
 
