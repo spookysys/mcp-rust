@@ -1378,13 +1378,14 @@ fn caption_checks_the_batch_before_paying_twice() {
 fn a_slow_model_answers_working_and_the_caption_lands_anyway() {
     let daemon = daemon();
     let fake = Fake::start();
-    // Slower than the `wait` below, faster than this test's patience.
+    // Slower than the `wait` below and the preparation before it, also on a loaded machine, and
+    // faster than this test's patience.
     fake.on_slow(
         "POST",
         "/chat/completions",
         200,
         &openai_answer("Worth the wait.", "stop"),
-        std::time::Duration::from_secs(3),
+        std::time::Duration::from_secs(10),
     );
     let _admin = wire_up(&daemon, &fake, "openai", &["synchronous"]);
     let mut agent = daemon.connect();
@@ -1412,7 +1413,7 @@ fn a_slow_model_answers_working_and_the_caption_lands_anyway() {
     // The parts are on disk, so the caller may delete the file whatever happens next.
     assert_eq!(item["needs_original"], false, "{item}");
     assert!(
-        began.elapsed() < std::time::Duration::from_secs(3),
+        began.elapsed() < std::time::Duration::from_secs(10),
         "it waited for the model anyway"
     );
 
@@ -1430,7 +1431,7 @@ fn a_slow_model_answers_working_and_the_caption_lands_anyway() {
             break item["caption"].as_str().expect("a caption").to_owned();
         }
         assert!(
-            waited < std::time::Duration::from_secs(20),
+            waited < std::time::Duration::from_secs(30),
             "the caption never landed: {item}"
         );
     };
@@ -1589,10 +1590,10 @@ fn the_gemini_dialect_catches_its_own_refusals() {
 fn a_refused_connection_is_retried_and_a_timeout_is_not() {
     // Refused twice, then served: the waits are 2 s and 8 s, so the caption lands after ~10 s.
     //
-    // The refusal has to outlast preparation, because `caption` prepares before it asks and the
-    // window starts before both. It is 6 s rather than the two waits' 2 s, so that the second
-    // attempt is still refused however long ffmpeg and tesseract take: at 3 s the window closed
-    // during preparation on a machine where an image takes over a second, the second attempt was
+    // The window starts before preparation, because `caption` prepares before it asks. If
+    // preparation takes p seconds, the attempts come at p, p + 2 and p + 10, so the window must
+    // end after p + 2 and before p + 10. It is 9 s, which holds for any p under 7 s. At 3 s, and
+    // later at 6 s, preparation on a loaded machine outlasted the window, the second attempt was
     // served, and only one wait happened.
     let daemon = daemon();
     let fake = Fake::start();
@@ -1611,7 +1612,7 @@ fn a_refused_connection_is_retried_and_a_timeout_is_not() {
         "red.png",
         &["-f", "lavfi", "-i", "color=c=red:s=64x64", "-frames:v", "1"],
     );
-    fake.refuse_for(std::time::Duration::from_secs(6));
+    fake.refuse_for(std::time::Duration::from_secs(9));
     let began = std::time::Instant::now();
     let answered = agent.tool(
         "caption",
