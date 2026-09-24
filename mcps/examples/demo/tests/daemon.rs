@@ -519,7 +519,11 @@ fn an_ordinary_list_fits_one_page_and_rejects_invalid_cursors() {
         .iter()
         .map(|r| r["uri"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(uris.len(), page, "the first page must contain every resource");
+    assert_eq!(
+        uris.len(),
+        page,
+        "the first page must contain every resource"
+    );
     for wanted in [mcp::STATUS, NOTES, "mcp://notes.txt", "mcp://readme"] {
         assert_eq!(
             uris.iter().filter(|u| *u == wanted).count(),

@@ -398,7 +398,11 @@ fn a_file_from_before_the_rename_is_read_and_written_back() {
         .as_array()
         .and_then(|all| all.iter().find(|p| p["provider"] == "Two"))
         .expect("the provider on the card");
-    assert_eq!(provider["synchronous_models"], json!(["quick"]), "{provider}");
+    assert_eq!(
+        provider["synchronous_models"],
+        json!(["quick"]),
+        "{provider}"
+    );
 
     // The first change a person makes writes the file back in the new spelling.
     let chosen = admin.tool("set_journal", json!({ "level": "debug" }));

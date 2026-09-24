@@ -760,8 +760,14 @@ mod tests {
 
     #[test]
     fn sends_to_one_server_share_a_turn_and_servers_do_not() {
-        assert!(Arc::ptr_eq(&turn("smtp.example.org"), &turn("smtp.example.org")));
-        assert!(!Arc::ptr_eq(&turn("smtp.example.org"), &turn("smtp.example.net")));
+        assert!(Arc::ptr_eq(
+            &turn("smtp.example.org"),
+            &turn("smtp.example.org")
+        ));
+        assert!(!Arc::ptr_eq(
+            &turn("smtp.example.org"),
+            &turn("smtp.example.net")
+        ));
     }
 
     #[test]

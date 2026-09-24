@@ -295,7 +295,10 @@ fn install(chosen: &[String], ui: bool, modern: bool) -> Result<(), String> {
     let bin = std::env::var_os("XDG_BIN_HOME").map_or(home().join(".local/bin"), PathBuf::from);
     for old in [bin.join("mcpcat"), libexec().join("mcpcat")] {
         if fs::remove_file(&old).is_ok() {
-            println!("removed {}: register the agents again with the lines below", old.display());
+            println!(
+                "removed {}: register the agents again with the lines below",
+                old.display()
+            );
         }
     }
 
@@ -401,7 +404,9 @@ fn install(chosen: &[String], ui: bool, modern: bool) -> Result<(), String> {
         socket("<backend-door>").display()
     );
     if ncat().is_none() {
-        println!("\nThere is no ncat on PATH. Install it first: on Fedora the package is nmap-ncat.");
+        println!(
+            "\nThere is no ncat on PATH. Install it first: on Fedora the package is nmap-ncat."
+        );
     }
 
     // The tools the daemons mark as needing a person prompt on every call in Claude Code on their

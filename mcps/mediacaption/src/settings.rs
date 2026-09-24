@@ -159,7 +159,9 @@ impl Settings {
                 let named = Settings::from_rest(value);
                 return Ok(Settings {
                     providers: seeded(),
-                    synchronous: named.synchronous.or_else(|| seeded_slot(SEEDED_SYNCHRONOUS)),
+                    synchronous: named
+                        .synchronous
+                        .or_else(|| seeded_slot(SEEDED_SYNCHRONOUS)),
                     batch: named.batch.or_else(|| seeded_slot(SEEDED_BATCH)),
                     ..named
                 });

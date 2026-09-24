@@ -404,11 +404,10 @@ impl Client {
             })?;
 
         let mut reader = BufReader::new(stream);
-        let response = read_response(&mut reader)
-            .map_err(|e| Failure {
-                sent: true,
-                message: format!("cannot read the answer to {method} {}: {e}", url.text()),
-            })?;
+        let response = read_response(&mut reader).map_err(|e| Failure {
+            sent: true,
+            message: format!("cannot read the answer to {method} {}: {e}", url.text()),
+        })?;
 
         // Keep the connection only if both sides still want it. HTTP/1.1 keeps by default, so the test
         // is for the header that opts out.
