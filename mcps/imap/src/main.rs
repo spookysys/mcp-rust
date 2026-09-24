@@ -15,7 +15,7 @@
 //! signs in, cannot read a password back, and cannot empty a folder with one call.
 //!
 //! ```text
-//! agent  --> mcpcat imap        --> mcp-imap.sock       --> the mail
+//! agent  --> ncat -U           --> mcp-imap.sock       --> the mail
 //! person --> the Cockpit page   --> mcp-imap-admin.sock --> the accounts, and the sweeps
 //! ```
 

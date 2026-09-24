@@ -11,7 +11,7 @@
 //! providers with their keys, the kinds' settings and prompts, the two slots, and the journal.
 //!
 //! ```text
-//! agent  --> mcpcat mediacaption --> mcp-mediacaption.sock       --> the captions
+//! agent  --> ncat -U             --> mcp-mediacaption.sock       --> the captions
 //! person --> the Cockpit page    --> mcp-mediacaption-admin.sock --> the providers and kinds
 //! ```
 

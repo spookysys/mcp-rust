@@ -11,8 +11,10 @@
 //! under the same `mcp-` prefix, and the marker is what keeps this tool off them.
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
+use std::net::Shutdown;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
@@ -103,18 +105,17 @@ fn libexec() -> PathBuf {
     home().join(".local/libexec/mcp")
 }
 
-/// Where `mcpcat` goes, which is a `bin` dir. It is the one thing here a person types, so it belongs on
-/// `PATH`.
-fn bin() -> PathBuf {
-    match std::env::var_os("XDG_BIN_HOME") {
-        Some(dir) => PathBuf::from(dir),
-        None => home().join(".local/bin"),
-    }
+/// The socket of a door, by the name its registration carries. An agent starts `ncat` with no shell,
+/// so nothing expands `$XDG_RUNTIME_DIR` there, and a registration names the full path.
+fn socket(target: &str) -> PathBuf {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").unwrap_or_default();
+    PathBuf::from(runtime).join(format!("mcp-{target}.sock"))
 }
 
-/// Where `mcpcat` is installed.
-fn mcpcat() -> PathBuf {
-    bin().join("mcpcat")
+/// The relay between an agent's stdio and a door, as an absolute path. An agent started from a desktop
+/// session may have almost no `PATH`, so a registration names the program in full.
+fn ncat() -> Option<PathBuf> {
+    which("ncat")
 }
 
 /// Where the systemd user units go.
@@ -289,14 +290,18 @@ fn install(chosen: &[String], ui: bool, modern: bool) -> Result<(), String> {
     fs::create_dir_all(libexec()).map_err(|e| format!("{}: {e}", libexec().display()))?;
     fs::create_dir_all(units()).map_err(|e| format!("{}: {e}", units().display()))?;
 
-    fs::create_dir_all(bin()).map_err(|e| format!("{}: {e}", bin().display()))?;
-    place(&target.join("mcpcat"), &mcpcat(), 0o755)?;
-    // An older install put mcpcat beside the daemons. Remove that copy, so `mcpcat` names one file.
-    let _ = fs::remove_file(libexec().join("mcpcat"));
+    // An older install put our own relay, `mcpcat`, in these places. `ncat` replaces it, so remove the
+    // copies. A registration that still names one fails until you replace it with a line printed below.
+    let bin = std::env::var_os("XDG_BIN_HOME").map_or(home().join(".local/bin"), PathBuf::from);
+    for old in [bin.join("mcpcat"), libexec().join("mcpcat")] {
+        if fs::remove_file(&old).is_ok() {
+            println!("removed {}: register the agents again with the lines below", old.display());
+        }
+    }
 
     for name in chosen {
-        // The daemon binary carries a `d`, so the install dir shows which files are daemons and which is
-        // `mcpcat`. The package keeps the plain name.
+        // The daemon binary carries a `d`, so the install dir shows which files are daemons. The package
+        // keeps the plain name.
         let daemon = format!("{name}d");
         place(&target.join(&daemon), &libexec().join(&daemon), 0o755)?;
 
@@ -377,21 +382,27 @@ fn install(chosen: &[String], ui: bool, modern: bool) -> Result<(), String> {
     // should configure a backend is the exception, and the person adds that line by hand. From the
     // answer taken above, not a second ask: by here the units are written, reloaded and enabled, and a
     // daemon that failed to answer now would abort an install that has already happened.
+    let relay = ncat().unwrap_or_else(|| PathBuf::from("ncat"));
     for door in serving.iter().flat_map(|(_, doors)| doors) {
         if door.fd == "admin" {
             continue;
         }
         let target = door.target();
         println!(
-            "  claude mcp add {target} -- {} {target}",
-            mcpcat().display()
+            "  claude mcp add {target} -- {} -U {}",
+            relay.display(),
+            socket(target).display()
         );
     }
     println!("\nThe admin door of each backend is for its Cockpit page, so it is not listed.");
     println!(
-        "\nOpenCode: {{\"type\": \"local\", \"command\": [\"{}\", \"<backend-door>\"]}}",
-        mcpcat().display()
+        "\nOpenCode: {{\"type\": \"local\", \"command\": [\"{}\", \"-U\", \"{}\"]}}",
+        relay.display(),
+        socket("<backend-door>").display()
     );
+    if ncat().is_none() {
+        println!("\nThere is no ncat on PATH. Install it first: on Fedora the package is nmap-ncat.");
+    }
 
     // The tools the daemons mark as needing a person prompt on every call in Claude Code on their
     // own. Other clients do not read the marker, so hand the person the matching rules to paste.
@@ -498,7 +509,7 @@ fn stop_running(chosen: &[String]) {
     }
 }
 
-/// Every door of every chosen backend, by the name `mcpcat` dials.
+/// Every door of every chosen backend, by the name its registration carries.
 fn targets(chosen: &[String]) -> Result<Vec<String>, String> {
     let mut all = Vec::new();
     for name in chosen {
@@ -534,26 +545,18 @@ fn answering(chosen: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Send one `ping` through `mcpcat` and return the reply. Dropping the stdin handle closes the write
-/// half, which is how `mcpcat` learns there is no more input.
+/// Send one `ping` to a door and return the reply. Closing the write half tells the daemon that no
+/// more input comes, and the daemon still owes the reply.
 fn round_trip(target: &str) -> Result<String, String> {
-    let mut child = Command::new(mcpcat())
-        .arg(target)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("cannot run mcpcat: {e}"))?;
-
-    child
-        .stdin
-        .take()
-        .ok_or("no stdin")?
+    let mut stream = UnixStream::connect(socket(target)).map_err(|e| e.to_string())?;
+    stream
         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":{}}\n")
+        .and_then(|()| stream.shutdown(Shutdown::Write))
         .map_err(|e| e.to_string())?;
 
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    let reply = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let mut out = String::new();
+    stream.read_to_string(&mut out).map_err(|e| e.to_string())?;
+    let reply = out.trim().to_owned();
     match reply.is_empty() {
         true => Err("no reply".to_owned()),
         false => Ok(reply),
@@ -567,16 +570,20 @@ fn ask_claude(dialled: &[String], era: Era, checks: &mut Vec<Check>) {
         println!("  claude: not installed, skipping");
         return;
     };
+    let Some(ncat) = ncat() else {
+        println!("  claude: no ncat on PATH, skipping");
+        return;
+    };
     let dir = std::env::temp_dir().join(format!("mcp-verify-{}", std::process::id()));
     let _ = fs::create_dir_all(&dir);
-    let mcpcat = mcpcat();
 
     for door in dialled {
         let _ = Command::new(&claude)
             .current_dir(&dir)
             .args(["mcp", "add", door, "--scope", "local", "--"])
-            .arg(&mcpcat)
-            .arg(door)
+            .arg(&ncat)
+            .arg("-U")
+            .arg(socket(door))
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
@@ -637,13 +644,18 @@ fn ask_opencode(dialled: &[String], era: Era, checks: &mut Vec<Check>) {
         return;
     };
 
-    let cat = json_escape(&mcpcat().to_string_lossy());
+    let Some(ncat) = ncat() else {
+        println!("  opencode: no ncat on PATH, skipping");
+        return;
+    };
+    let relay = json_escape(&ncat.to_string_lossy());
     let entries: Vec<String> = dialled
         .iter()
         .map(|door| {
             let d = json_escape(door);
+            let sock = json_escape(&socket(door).to_string_lossy());
             format!(
-                "\"{d}\":{{\"type\":\"local\",\"command\":[\"{cat}\",\"{d}\"],\"enabled\":true}}"
+                "\"{d}\":{{\"type\":\"local\",\"command\":[\"{relay}\",\"-U\",\"{sock}\"],\"enabled\":true}}"
             )
         })
         .collect();
@@ -736,8 +748,7 @@ fn plain(text: &str) -> String {
     out
 }
 
-/// Reverse an install: disable and remove the sockets and units, remove the daemon and its page, and
-/// remove `mcpcat` once no backend still needs it. Only a unit this tool wrote is removed, so nothing
+/// Reverse an install: disable and remove the sockets and units, and remove the daemon and its page. Only a unit this tool wrote is removed, so nothing
 /// here can touch another `mcp-` daemon.
 ///
 /// Units installed before this tool began marking them are not removed, because nothing in them says
@@ -764,18 +775,6 @@ fn uninstall(chosen: &[String]) -> Result<(), String> {
         }
         remove(&libexec().join(format!("{name}d")));
         remove(&cockpit().join(name));
-    }
-
-    // Keep `mcpcat` while any other installed backend still dials through it.
-    let left: Vec<String> = every_backend()
-        .into_iter()
-        .filter(|b| !chosen.contains(b))
-        .filter(|b| libexec().join(format!("{b}d")).exists())
-        .collect();
-    if left.is_empty() {
-        remove(&mcpcat());
-    } else {
-        println!("kept mcpcat: still used by {left:?}");
     }
 
     run("systemctl", &["--user", "daemon-reload"])
@@ -869,7 +868,7 @@ struct Door {
 }
 
 impl Door {
-    /// The name `mcpcat` dials, which is the stem without the `mcp-` the units carry.
+    /// The name of the door in a registration, which is the stem without the `mcp-` the units carry.
     fn target(&self) -> &str {
         self.stem.strip_prefix("mcp-").unwrap_or(&self.stem)
     }

@@ -17,7 +17,7 @@ it; when the two disagree, fix whichever is wrong and say so here.
 ## 1. Shape
 
 ```
-agent --stdio--> mcpcat mediacaption --> mcp-mediacaption.sock ---------+
+agent --stdio--> ncat -U ------------> mcp-mediacaption.sock ---------+
 Cockpit page ---------------------------> mcp-mediacaption-admin.sock --+--> mediacaptiond
                                                                         |
    $XDG_CONFIG_HOME/mcp-mediacaption/settings.json   (kinds, providers, the two slots)
@@ -1119,7 +1119,7 @@ for the tests and for nothing else.
 
 Then: `cargo xtask install mediacaption`, open the Cockpit page, paste a key into one of the three
 seeded providers - the slots already name one - and
-`echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"caption","arguments":{"kind":"image","path":"/home/.../photo.jpg"}}}' | mcpcat mediacaption`.
+`echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"caption","arguments":{"kind":"image","path":"/home/.../photo.jpg"}}}' | ncat -U $XDG_RUNTIME_DIR/mcp-mediacaption.sock`.
 `cargo xtask verify mediacaption` checks both clients connect and list the tools.
 
 ## Assumptions stated

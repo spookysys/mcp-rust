@@ -24,7 +24,6 @@ The pieces:
 - `net/`: TLS, HTTP/1.1, and the date and zone code the two backends share. It knows nothing of MCP.
 - `mcps/examples/demo/`: the backend to copy when you want an example of every feature.
 - `mcps/examples/hello/`: the backend to copy when tools are all you need.
-- `mcpcat/`: a small relay, so an agent can reach a daemon.
 - `xtask/`: install, uninstall, status, and verify, as `cargo xtask`.
 - `ui/`: the Cockpit web surface.
 
@@ -33,20 +32,20 @@ The pieces:
 ## 2. The shape
 
 ```
-Claude Code 1 ----> mcpcat ----.
-Claude Code 2 ----> mcpcat ----+--------> mcp-imap.sock -----.
-OpenCode      ----> mcpcat ----+                             |
-Zed           ----> mcpcat ----'                             |
+Claude Code 1 ----> ncat -U ---.
+Claude Code 2 ----> ncat -U ---+--------> mcp-imap.sock -----.
+OpenCode      ----> ncat -U ---+                             |
+Zed           ----> ncat -U ---'                             |
                                                              +----> imapd   (one per user, started
 Cockpit page ----------------> mcp-imap-admin.sock ----------'               on the first connection)
 ```
 
-- An agent speaks MCP over stdio. Its client starts `mcpcat imap`, and each door of each backend has
-  a socket of its own in `$XDG_RUNTIME_DIR`: `mcp-imap.sock`, `mcp-imap-admin.sock`.
-- `mcpcat` is a plain pipe between that stdio and a Unix socket. It parses nothing. The MCP clients we
-  use speak stdio or HTTP and do not dial a Unix socket, so this pipe is the missing part.
+- An agent speaks MCP over stdio. Its client starts `ncat -U` on a socket, and each door of each
+  backend has a socket of its own in `$XDG_RUNTIME_DIR`: `mcp-imap.sock`, `mcp-imap-admin.sock`.
+- `ncat -U` is a plain pipe between that stdio and a Unix socket. It parses nothing. The MCP clients
+  we use speak stdio or HTTP and do not dial a Unix socket, so this pipe is the missing part.
 - The daemon listens on every one of its sockets. Everything we write ourselves connects to a socket
-  directly, with no `mcpcat` in between; the Cockpit page connects to the admin door.
+  directly, with no `ncat` in between; the Cockpit page connects to the admin door.
 
 Three properties of this shape come up again and again:
 
@@ -65,7 +64,7 @@ MCP here is newline-delimited JSON-RPC over a Unix socket. Each message is one J
 `\n`. A request carries an `id`, and its reply echoes it. A message with no `id` is a notification and
 gets no reply.
 
-The framing is the same on stdio and on the socket, so `mcpcat` has nothing to translate and only moves
+The framing is the same on stdio and on the socket, so `ncat` has nothing to translate and only moves
 bytes.
 
 ---
@@ -93,7 +92,7 @@ that to running with a door that silently serves nothing.
 ## 5. Doors
 
 A backend declares one or more doors. A door is a socket suffix plus what is served on it, and each
-door is its own MCP: `mcpcat` dials it by name, and an agent registers against the one it should have.
+door is its own MCP with a socket of its own, and an agent registers against the one it should have.
 The demo declares two:
 
 | socket | serves |
@@ -259,24 +258,22 @@ announce a change. Templates have no such partner because the protocol has no
 
 ---
 
-## 7. The relay: `mcpcat`
+## 7. The relay: `ncat -U`
 
-`mcpcat` moves bytes between stdio and a socket, and nothing else.
+`ncat -U <socket>` moves bytes between stdio and a socket, and nothing else. We use a stock program
+here and write none of our own.
 
 - It parses no message, so it cannot damage, reorder, or drop one. Which tools a connection sees is
   decided by which socket it reaches.
-- If the daemon dies mid-call, the socket ends, the process exits, stdout closes, and the client fails
-  its pending calls. We prefer that to a relay that invents a polite answer, or hangs.
-- Nothing but daemon bytes reaches stdout; diagnostics go to stderr.
-- Exit codes are the `ncat` exit codes: 0 for a clean end, 1 for a connection the far end reset, 2 for
-  a command-line error.
-- It resolves a bare name through `$XDG_RUNTIME_DIR` and never guesses `/run/user/<uid>`. It accepts
-  `-U`, so a command written for `ncat` works here too.
+- At the end of the input it closes its write half and waits for the daemon's replies, with no time
+  limit. Never give it `--no-shutdown`: the daemon then never sees the end, and the client waits.
+- If the daemon dies mid-call, the socket ends, `ncat` exits, stdout closes, and the client fails its
+  pending calls.
 
-`ncat -U` and `socat` do the same job, and we keep our own program for its size: 0.5 MB PSS per open
-connection, against 1.3 MB for `socat` and 2.9 MB for `ncat`. The comparison is in `AGENTS.md`, so the
-question does not have to be re-argued from memory. When a client can open a Unix socket, `mcpcat` is
-to be deleted.
+We had our own relay, `mcpcat`, for its size: 0.5 MB PSS per open connection, against 2.9 MB for
+`ncat`. We removed it, because a few megabytes cost less than a program to keep. `socat -t60` is
+smaller, at 1.3 MB, but its `-t` limit drops the reply of a one-shot call that takes longer. When a
+client can open a Unix socket, the relay goes away.
 
 ---
 
@@ -355,8 +352,8 @@ An agent calls `write` to add a note:
 {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"write","arguments":{"text":"buy milk"}}}
 ```
 
-1. The agent writes the line to `mcpcat`'s stdin.
-2. `mcpcat` forwards it, unchanged, to `$XDG_RUNTIME_DIR/mcp-demo.sock`.
+1. The agent writes the line to `ncat`'s stdin.
+2. `ncat` forwards it, unchanged, to `$XDG_RUNTIME_DIR/mcp-demo.sock`.
 3. The daemon's accept loop hands the connection to its own thread, which reads the line and spawns a
    request thread. The thread runs `answer` with the `Door` that socket belongs to.
 4. `answer` records the request as in flight, builds the channel back to the caller, and calls
@@ -365,7 +362,7 @@ An agent calls `write` to add a note:
    notebook and the status, so any subscribed page hears at once.
 6. `answer` takes the request off the in-flight list. Had the caller cancelled meanwhile, the reply
    would be dropped here.
-7. The reply is written through the connection's single writer thread, and `mcpcat` forwards it to
+7. The reply is written through the connection's single writer thread, and `ncat` forwards it to
    stdout.
 8. The connection came in on the bare door, so `clear` is not in its tool list, and a call to `clear`
    answers `no such tool: clear`.
@@ -388,7 +385,6 @@ cargo test --workspace --features modern
   millisecond.
 - `mcps/examples/hello/tests/daemon.rs`: the same for the tools-only backend, asserting the empty lists
   come back as lists and the two doors do not share their tools.
-- `mcpcat/tests/pipe.rs`: the relay's byte passthrough, its exit codes, and its argument parsing.
 - `xtask/src/main.rs`: the parsers that read `claude mcp list` and `opencode mcp list`.
 - `cargo xtask verify`: the real clients, against each build.
 
@@ -400,7 +396,7 @@ closes the gap.
 
 ## 13. Behaviours that look wrong and are not
 
-- **`connections: 0` from a one-shot pipe.** `echo ... | mcpcat demo` closes its write half the moment
+- **`connections: 0` from a one-shot pipe.** `echo ... | ncat -U <socket>` closes its write half the moment
   the input ends, so the asking connection can be gone by the time `mcp://status` counts. The count is
   correct; the connection really had gone.
 - **A running request outlives its connection.** If a caller leaves while a tool runs, the tool still
@@ -415,7 +411,6 @@ closes the gap.
 
 | path | what it is |
 |---|---|
-| `mcpcat/src/main.rs` | the stdio-to-socket relay |
 | `mcps/libs/src/lib.rs` | the trait and the types: `Mcp`, `Door`, `Tool`, `Resource`, `Template`, `Prompt`, `Ctx`, `Out` |
 | `mcps/libs/src/feature.rs` | every MCP method, written once for both protocols |
 | `mcps/libs/src/rpc.rs` | the envelope for MCP `2026-07-28` (`--modern`) |

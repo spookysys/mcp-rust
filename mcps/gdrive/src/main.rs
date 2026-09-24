@@ -12,7 +12,7 @@
 //! nothing anywhere returns one.
 //!
 //! ```text
-//! agent  --> mcpcat gdrive    --> mcp-gdrive.sock       --> Drive and Sheets
+//! agent  --> ncat -U          --> mcp-gdrive.sock       --> Drive and Sheets
 //! person --> the Cockpit page --> mcp-gdrive-admin.sock --> the account
 //! ```
 //!

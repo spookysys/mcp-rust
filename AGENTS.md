@@ -14,33 +14,34 @@ making leaves the code shorter *and* its reasoning easier to state.
 ### Shape
 
 ```
-Claude Code 1 ----> mcpcat ----.
-Claude Code 2 ----> mcpcat ----+--------> mcp-imap.sock -----.
-OpenCode      ----> mcpcat ----+                             |
-Zed           ----> mcpcat ----'                             |
+Claude Code 1 ----> ncat -U ---.
+Claude Code 2 ----> ncat -U ---+--------> mcp-imap.sock -----.
+OpenCode      ----> ncat -U ---+                             |
+Zed           ----> ncat -U ---'                             |
                                                              +----> imapd   (one per user, started
 Cockpit page ----------------> mcp-imap-admin.sock ----------'               on the first connection)
 ```
 
-`mcpcat <name>[-<door>]` relays an agent's stdio to `$XDG_RUNTIME_DIR/mcp-<name>[-<door>].sock`. The
-Cockpit page connects to a socket directly, with no `mcpcat`, and by convention to the `admin` door.
+`ncat -U $XDG_RUNTIME_DIR/mcp-<name>[-<door>].sock` relays an agent's stdio to a door. The Cockpit page
+connects to a socket directly, with no `ncat`, and by convention to the `admin` door.
 
 - **One daemon per user**, never per session or per machine. It is a `systemd --user` service, started
   by socket activation. Per-session is wrong: a messenger that allows one linked device cannot be
   linked once per session, and an IMAP sync should run once per account, not once per session.
   Per-machine is wrong because the data is one person's.
 - **Newline-delimited JSON-RPC over a Unix socket.** No Rust code here speaks HTTP.
-- **`mcpcat` exists only because no MCP client opens a socket.** It does not read the messages and does
+- **`ncat` is there only because no MCP client opens a socket.** It does not read the messages and does
   not change them; anything we write connects to the socket directly. The specification allows this
   transport: it says the stdio message format works unchanged over a Unix socket, and it tells a custom
   transport on a byte stream to use that same format. But stdio and Streamable HTTP are the only
   *standard* transports, so a Unix socket is a custom transport, one a client may support but none we
-  use does. `mcpcat` supplies the missing part. **When a client can open a Unix socket, delete `mcpcat`.**
-- **`ncat -U <socket>` does the same work, and `socat -t60` does too.** Both are correct. We keep
-  `mcpcat` because it is smaller: 0.5 MB PSS per connection, against 2.9 MB for `ncat` and 1.3 MB for
-  `socat`. The measurement is in the table below. Two warnings if you use the other programs on a daemon:
-  `socat` without `-t` closes the connection 0.5 seconds after the input ends, so a slower tool loses its
-  result, and `ncat --no-shutdown` makes the client wait forever.
+  use does. `ncat` supplies the missing part. **When a client can open a Unix socket, drop the relay
+  from the registrations.**
+- **We use a stock relay and write none of our own.** Our own, `mcpcat`, was smaller, and we removed it
+  on 2026-09-24; the table below has the numbers. `ncat -U` needs no option to behave: at the end of the
+  input it closes its write half and waits for the replies. Never give it `--no-shutdown`, which makes
+  the client wait forever. `socat` is smaller, but without `-t` it closes the connection 0.5 seconds
+  after the input ends, and with `-t60` a one-shot call slower than a minute still loses its result.
 - **A connection is not a session.** The protocol is stateless: a connection carries no conversation and
   no identity, one client may open several, and unrelated work may share one. Nothing is minted or
   remembered between requests, so the count the status card shows is `connections`. `sessions` used to
@@ -50,7 +51,6 @@ Cockpit page connects to a socket directly, with no `mcpcat`, and by convention 
 
 ### Layout
 
-- `mcpcat/` - the stdio-to-socket relay. Not an MCP, hence not under `mcps/`.
 - `mcps/libs/` - one crate, packaged `mcp`: the trait, the sockets, every MCP feature in `feature.rs`,
   and one protocol envelope in each of `rpc.rs` and `rpc_legacy.rs`. It is `libs/`, plural, so a second
   library crate has a home when there is one, not before. It also holds what a daemon needs from this
@@ -69,7 +69,7 @@ Cockpit page connects to a socket directly, with no `mcpcat`, and by convention 
 - `net/` - packaged `net`: what a backend needs when the thing it serves is on somebody else's machine.
   A connection with TLS, HTTP/1.1 for CalDAV, base64, the date spellings the protocols use, and the zone
   files behind the wall clocks in them. It knows nothing about MCP and does not depend on `mcp`, so it
-  sits at the top level beside `mcpcat/` rather than under `mcps/`, because it is not an MCP either.
+  sits at the top level rather than under `mcps/`, because it is not an MCP.
   Its `tls` feature carries `http` with it and is on by default; a backend that reaches nobody over TLS
   turns it off and gets the base64 and the zones without a TLS stack.
 - `mcps/caldav/` - calendars and tasks on a CalDAV server. Nothing is mirrored: every read is a request.
@@ -121,8 +121,8 @@ in a new one starts from nothing.
 |---|---|
 | directory | `mcps/<name>/` |
 | package | `<name>` - the `mcps/` path already says what it is |
-| binary | `<name>d` - so the install directory says which files are daemons and which is `mcpcat` |
-| installed to | `~/.local/libexec/mcp/` for a daemon, `~/.local/bin/` for `mcpcat` |
+| binary | `<name>d` - so the name says it is a daemon |
+| installed to | `~/.local/libexec/mcp/` |
 | socket | `$XDG_RUNTIME_DIR/mcp-<name>-<door>.sock`, or `mcp-<name>.sock` for a null-suffix door |
 | lock | `$XDG_RUNTIME_DIR/mcp-<name>[-<door>].lock`, held for the process's life so a second daemon cannot take a live door |
 | units | one `.socket` per door, generated from `const DOORS`, plus one `mcp-<name>.service` |
@@ -152,15 +152,13 @@ specifier for `$XDG_CONFIG_HOME`, so the env file is always under `~/.config` wh
 the variable. Move the variable and the two part company, and because the unit writes
 `EnvironmentFile=-`, systemd starts the daemon without a word about the file it did not find.
 
-**A daemon never goes on `PATH`; `mcpcat` does.** The two are different things. Nobody starts a daemon
-by hand - systemd's `ExecStart` names an absolute path and never consults `PATH` - and a daemon sitting
-on `PATH` is one tab-complete away from a second copy of itself, which is the failure this whole design
-exists to prevent. `mcpcat` is the opposite case: dialling a door by hand is how you examine a running
-daemon, and it is the one thing here a person types.
+**A daemon never goes on `PATH`.** Nobody starts a daemon by hand - systemd's `ExecStart` names an
+absolute path and never consults `PATH` - and a daemon sitting on `PATH` is one tab-complete away from
+a second copy of itself, which is the failure this whole design exists to prevent.
 
-**An agent registration still names `mcpcat` in full.** An agent started from a desktop session may
-have almost no `PATH`, so an absolute path is the one that always works. `PATH` is for the person at
-the keyboard, never for a caller.
+**An agent registration names `ncat` and the socket in full.** An agent started from a desktop session
+may have almost no `PATH`, so an absolute path is the one that always works. The client starts `ncat`
+with no shell, so nothing expands `$XDG_RUNTIME_DIR` either. `cargo xtask install` prints the lines.
 
 ## Rules
 
@@ -172,7 +170,7 @@ the keyboard, never for a caller.
   handshake or a `tools/list`, never paginates, never asks which protocol it serves, and never asks at
   runtime which door it was called through.
 - **Each door is its own MCP, not a permission level.** A backend declares `Door`s - a socket suffix and
-  the tools on it - and each is its own MCP that `mcpcat` dials by name. Doors do not nest, and none is a
+  the tools on it - and each is its own MCP with a socket of its own. Doors do not nest, and none is a
   superset of another: an agent registers against the door it should have, and one that needs two
   registers twice. The lib has no notion of "admin". That a door named `admin` is where a person
   configures a backend is a convention held by the backends, by `ui/libs/transport.ts`, and by the
@@ -232,7 +230,7 @@ the keyboard, never for a caller.
 - **A request outlives its connection.** If the caller really leaves while a tool is running, the tool
   still runs to completion, and its reply is written to a channel nobody reads. Harmless for a cheap tool;
   for a mail sync it means work continues after the requester left. It also means a one-shot client
-  (`echo ... | mcpcat x`) can read `connections: 0` in its own status call: the count is correct, and the
+  (`echo ... | ncat -U <socket>`) can read `connections: 0` in its own status call: the count is correct, and the
   connection really had gone.
 - **A subscription means someone is watching.** Compute live figures only while a page is subscribed; no
   daemon runs a timer for a page nobody has open. A subscription ends when the client cancels it or the
@@ -529,13 +527,13 @@ MCP `2026-07-28` removed the `initialize` handshake. Each request now names its 
 - **No backend source differs between the two, and no backend reads the feature.** A backend still
   declares a literal and a function. The test suite proves it, because it must pass both ways.
 - **When OpenCode ships the v2 SDK, make `modern` the default, then delete `rpc_legacy.rs` and the
-  feature.** The condition is recorded at the top of that file. It is the same arrangement as `mcpcat`:
-  a small piece of code that exists because a client lags, with its removal condition written next to it.
+  feature.** The condition is recorded at the top of that file. It is a small piece of code that exists
+  because a client lags, with its removal condition written next to it.
 
 ### Measured, not guessed
 
-Release build on one laptop, 2026-08-20. The `mcpcat` row was re-measured on 2026-08-21, after its read
-buffer went from 64 KiB to 8 KiB, and the binaries row on 2026-08-30, when `mcps/browser` arrived and
+Release build on one laptop, 2026-08-20. The `mcpcat` row was re-measured on 2026-08-21, before we
+removed it, and the binaries row on 2026-08-30, when `mcps/browser` arrived and
 made the TLS in `net` optional. That row is the whole argument for the `tls` feature: `browserd` speaks
 to Chrome on this machine and is 1.3 MB smaller than it would be linking rustls to reach nobody. The perf test in `mcps/examples/demo/tests/daemon.rs` re-measures the round
 trip and fails if it regresses past a millisecond.
@@ -544,15 +542,15 @@ trip and fails if it regresses past a millisecond.
 |---|---|
 | `tools/call` round trip, through the whole path | **46 microseconds**, and 55 on the `--modern` build |
 | daemon, idle, two doors open | **2.5 MB** RSS (0.6 MB PSS) |
-| `mcpcat`, per open connection | **0.5 MB** PSS (2.2 MB RSS) |
+| `ncat -U`, per open connection | **2.9 MB** PSS (7.9 MB RSS), 12 libraries |
 | the same connection through `socat -t60` | 1.3 MB PSS (4.0 MB RSS), 8 libraries |
-| the same connection through `ncat -U` | 2.9 MB PSS (7.9 MB RSS), 12 libraries |
-| binaries | 0.36 MB `mcpcat`, 0.66 MB a backend that reaches nobody, 1.07 MB one that speaks only to this machine, 2.2 to 2.4 MB one with TLS, 4.7 MB with TLS and SQLite compiled in (`mediacaptiond`, measured 2026-08-24) |
+| the same connection through our removed `mcpcat` | 0.5 MB PSS (2.2 MB RSS) |
+| binaries | 0.66 MB a backend that reaches nobody, 1.07 MB one that speaks only to this machine, 2.2 to 2.4 MB one with TLS, 4.7 MB with TLS and SQLite compiled in (`mediacaptiond`, measured 2026-08-24) |
 | for comparison, an MCP server on Node or Python | 30 to 150 MB |
 
 PSS is the column to read: RSS counts shared library pages, and `ncat` links twelve of them. Those three
-rows are why `mcpcat` exists, rather than a line of `ncat` in each registration; without them the
-question comes back every six months.
+rows are the price of the stock relay: about 2.4 MB per open connection over our own. We pay it, so
+that no relay code is ours to keep.
 
 The first row also shows that transport cost is four orders of magnitude below the 10 to 100 ms of real
 work in a tool call. That is why NDJSON over a socket, rather than HTTP, was never a performance decision.
@@ -563,8 +561,7 @@ The `mcp` crate has one feature, `modern`, and each backend passes it through, s
 `cargo test --workspace --features modern` reaches both builds. The feature adds no dependency, and no
 backend reads it.
 
-`mcpcat` depends on nothing, and that empty list is why we ship it instead of `ncat`. `mcps/libs` and
-every backend depend on **`serde_json`** and nothing else, and without its `derive` feature, so `syn`
+`mcps/libs` and every backend depend on **`serde_json`** and nothing else, and without its `derive` feature, so `syn`
 never enters the build. That rule is about serde's derive macros only: `#[derive(Debug)]` is fine,
 because it is built into the compiler and pulls in no crate.
 

@@ -19,7 +19,7 @@
 //! [`runtime`] is the fifth, and the odd one: it is where the sockets and locks live, it is wiped at
 //! logout, and it hands back the directory itself rather than one named for a backend, because a
 //! socket is a file sitting directly in it. Every XDG variable this crate reads, it reads here.
-//! `mcpcat` and `xtask` read their own, because both depend on nothing and that is worth more than
+//! `xtask` reads its own, because it depends on nothing and that is worth more than
 //! sharing six lines.
 //!
 //! A password is in none of them. It lives in the login keyring; see [`crate::secret`].

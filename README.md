@@ -79,15 +79,15 @@ nothing attached, so you sign in by hand and the agent carries on with the sessi
 This is what installing a server puts on your machine, with `imap` as the example:
 
 ```
-Claude Code 1 ----> mcpcat ----.
-Claude Code 2 ----> mcpcat ----+--------> mcp-imap.sock -----.
-OpenCode      ----> mcpcat ----+                             |
-Zed           ----> mcpcat ----'                             |
+Claude Code 1 ----> ncat -U ---.
+Claude Code 2 ----> ncat -U ---+--------> mcp-imap.sock -----.
+OpenCode      ----> ncat -U ---+                             |
+Zed           ----> ncat -U ---'                             |
                                                              +----> imapd   (one per user, started
 Cockpit page ----------------> mcp-imap-admin.sock ----------'               on the first connection)
 ```
 
-`mcpcat` relays an agent's stdio to the daemon's Unix socket in `$XDG_RUNTIME_DIR`. Each socket is a
+`ncat -U` relays an agent's stdio to the daemon's Unix socket in `$XDG_RUNTIME_DIR`. Each socket is a
 door with its own tools: agents get the mail tools on `mcp-imap.sock`, and the Cockpit page connects
 to the admin door, `mcp-imap-admin.sock`, where the settings tools live. Both reach the same daemon.
 
@@ -175,27 +175,31 @@ lines for copying:
 
 ```sh
 # Claude Code - one line per door you want that agent to have.
-claude mcp add imap -- ~/.local/bin/mcpcat imap
-claude mcp add caldav -- ~/.local/bin/mcpcat caldav
+claude mcp add imap -- /usr/bin/ncat -U /run/user/1000/mcp-imap.sock
+claude mcp add caldav -- /usr/bin/ncat -U /run/user/1000/mcp-caldav.sock
 
 # The admin door, only if you want it - leaving it out keeps the agent's tool list short and keeps it
 # out of settings it might misread.
-claude mcp add imap-admin -- ~/.local/bin/mcpcat imap-admin
+claude mcp add imap-admin -- /usr/bin/ncat -U /run/user/1000/mcp-imap-admin.sock
 ```
 
 ```jsonc
 // OpenCode - ~/.config/opencode/opencode.jsonc
 "mcp": {
-  "imap": { "type": "local", "command": ["/home/you/.local/bin/mcpcat", "imap"] }
+  "imap": { "type": "local", "command": ["/usr/bin/ncat", "-U", "/run/user/1000/mcp-imap.sock"] }
 }
 ```
 
 ```toml
 # Codex - ~/.codex/config.toml
 [mcp_servers.imap]
-command = "/home/you/.local/bin/mcpcat"
-args = ["imap"]
+command = "/usr/bin/ncat"
+args = ["-U", "/run/user/1000/mcp-imap.sock"]
 ```
+
+The paths are absolute because a client starts the relay with no shell, so nothing expands
+`$XDG_RUNTIME_DIR`. `ncat` comes from nmap; on Fedora the package is `nmap-ncat`. Do not give it
+`--no-shutdown`: the daemon then never sees the end of the input, and a one-shot call waits for ever.
 
 ### Managing an installation
 
@@ -212,12 +216,11 @@ cargo xtask uninstall <backend>   # reverse it, file by file
 ```
 
 `xtask` exists so you do not have to remember the paths; `install` is the complete procedure.
-It puts things in three places, none of them `PATH`:
+It puts things in three places, none of them on `PATH`:
 
 | what | where | why |
 |---|---|---|
 | the daemons (`imapd`, `caldavd`, and yours) | `~/.local/libexec/mcp/` | nobody starts one by hand, and a daemon on `PATH` is one tab-complete away from a second copy of itself |
-| `mcpcat` | `~/.local/bin/` | you type this one by hand, to examine a daemon |
 | systemd units | `~/.config/systemd/user/` | one socket per door, plus one service per backend |
 | Cockpit pages | `$XDG_DATA_HOME/cockpit/<backend>/` | built with `bun`; skipped if bun is missing |
 
@@ -226,9 +229,8 @@ when idle with nothing lost. Two things it does carefully: it replaces a binary 
 because writing over a running process fails `ETXTBSY`, and it restarts whatever was already running
 onto what was just built, so what runs is what you built.
 
-Uninstall disables the sockets, removes every file by name, and drops the Cockpit page. It keeps
-`mcpcat` as long as any remaining backend reaches through it, and it touches only files it wrote, so
-it cannot remove another daemon's units.
+Uninstall disables the sockets, removes every file by name, and drops the Cockpit page. It touches
+only files it wrote, so it cannot remove another daemon's units.
 
 **Which protocol it speaks.** MCP `2026-07-28` replaced the `initialize` handshake with per-request
 metadata. The daemons build either way, and you install one:
@@ -245,19 +247,11 @@ test suite passes both ways. `cargo xtask verify` asks the clients themselves: i
 in turn and checks that every door connects from Claude Code and OpenCode. Your own client
 configuration is never written.
 
-**Talking to a daemon by hand.** `mcpcat` is also the debug client: everything you pipe in reaches
+**Talking to a daemon by hand.** `ncat` is also the debug client: everything you pipe in reaches
 the daemon, and everything it answers comes back out.
 
 ```sh
-echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | mcpcat imap
-```
-
-Stock tools do the same work, and `mcpcat -U <socket>` accepts the `ncat` spelling:
-
-```sh
-S=$XDG_RUNTIME_DIR/mcp-imap.sock
-echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | ncat -U "$S"
-echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | socat -t60 STDIO "UNIX-CONNECT:$S"
+echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | ncat -U $XDG_RUNTIME_DIR/mcp-imap.sock
 ```
 
 Give `socat` the `-t60` option: without it, `socat` closes the connection 0.5 seconds after the input

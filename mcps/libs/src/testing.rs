@@ -122,7 +122,7 @@ impl Drop for Daemon {
     }
 }
 
-/// One connection to a daemon: the same thing an agent's `mcpcat` or a Cockpit page holds.
+/// One connection to a daemon: the same thing an agent's `ncat` or a Cockpit page holds.
 pub struct Conn {
     stream: UnixStream,
     reader: BufReader<UnixStream>,

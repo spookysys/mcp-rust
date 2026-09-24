@@ -35,7 +35,7 @@ async function doorCard(backend: string, door: Door): Promise<HTMLElement> {
             socket: `$XDG_RUNTIME_DIR/${door.socket}`,
             unit: door.unit,
             "Description=": door.description,
-            dial: `mcpcat ${backend}${suffix ? `-${suffix}` : ""}`,
+            dial: `ncat -U $XDG_RUNTIME_DIR/${door.socket}`,
         }),
     );
     try {

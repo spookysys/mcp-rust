@@ -8,7 +8,7 @@
 //! Two start paths must both work. Normally the systemd `.socket` units hold the listeners and pass
 //! them to the daemon at startup, so the daemon can sleep idle and wake on the first connection. The
 //! daemon can also bind the paths itself. The tests use the second path and the units use the first.
-//! Keep both working, or `mcpcat`'s error messages start to mislead the next person who reads them.
+//! Keep both working, or the error a client sees on connect starts to mislead the next person who reads it.
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};

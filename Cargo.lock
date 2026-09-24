@@ -164,10 +164,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mcpcat"
-version = "0.1.1"
-
-[[package]]
 name = "mediacaption"
 version = "0.1.1"
 dependencies = [

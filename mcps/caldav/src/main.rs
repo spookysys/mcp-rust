@@ -13,7 +13,7 @@
 //! nothing anywhere returns it.
 //!
 //! ```text
-//! agent  --> mcpcat caldav       --> mcp-caldav.sock       --> the calendar
+//! agent  --> ncat -U             --> mcp-caldav.sock       --> the calendar
 //! person --> the Cockpit page    --> mcp-caldav-admin.sock --> the account
 //! ```
 

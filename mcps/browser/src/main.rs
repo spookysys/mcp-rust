@@ -17,7 +17,7 @@
 //! offered, and how.
 //!
 //! ```text
-//! agent  --> mcpcat browser   --> mcp-browser.sock       --> the page
+//! agent  --> ncat -U          --> mcp-browser.sock       --> the page
 //! person --> the Cockpit page --> mcp-browser-admin.sock --> the browser
 //! ```
 //!

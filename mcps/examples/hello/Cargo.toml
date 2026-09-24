@@ -7,7 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 
 # `d` for the daemon, as everywhere here: the install directory then says which files are daemons and
-# which one is `mcpcat`. The package keeps the plain name, matching `examples/hello/`.
+# which are not. The package keeps the plain name, matching `examples/hello/`.
 [[bin]]
 name = "hellod"
 path = "src/main.rs"

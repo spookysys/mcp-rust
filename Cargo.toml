@@ -4,7 +4,6 @@ resolver = "3"
 # as a crate, and excluding that directory would take the examples inside it along. A test in xtask
 # checks that every crate under `mcps/` is listed here, so a new backend cannot be left out quietly.
 members = [
-    "mcpcat",
     "mcps/libs",
     "mcps/browser",
     "mcps/caldav",
@@ -17,7 +16,6 @@ members = [
 ]
 # xtask is dev tooling, not a deliverable - keep it out of a plain `cargo build`.
 default-members = [
-    "mcpcat",
     "mcps/libs",
     "mcps/browser",
     "mcps/caldav",
