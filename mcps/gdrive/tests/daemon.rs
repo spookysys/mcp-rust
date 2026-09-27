@@ -74,10 +74,10 @@ fn failure(reply: &mcp::Value) -> String {
         .to_owned()
 }
 
-/// The drive door serves the five file and spreadsheet tools, reads before writes.
+/// The drive door serves the file and spreadsheet tools, reads before writes.
 ///
 /// The order is the requirement, not decoration: a door is sorted by what each tool does to the world,
-/// so the two that change something are the last two and are visibly apart from the three that do not.
+/// so the reads come first, the two transfers next, and the write that changes a spreadsheet last.
 #[test]
 fn the_drive_door_lists_its_tools_with_the_reads_before_the_writes() {
     let daemon = daemon();
@@ -91,6 +91,7 @@ fn the_drive_door_lists_its_tools_with_the_reads_before_the_writes() {
             "read_file",
             "read_sheet",
             "download_file",
+            "upload_file",
             "update_cell"
         ]
     );
@@ -161,10 +162,11 @@ fn the_tools_that_change_something_can_be_hidden_forced_or_offered_plainly() {
             .map(|tool| tool["_meta"]["anthropic/requiresUserInteraction"].clone())
     };
 
-    // The defaults, which differ on purpose: writing a cell cannot be undone, and downloading a file
-    // reaches nobody.
+    // The defaults, which differ on purpose: writing a cell cannot be undone and an upload leaves this
+    // machine, so both ask; a download reaches nobody, so it does not.
     assert_eq!(marked(&mut drive, "update_cell"), Some(json!(true)));
     assert_eq!(marked(&mut drive, "download_file"), Some(mcp::Value::Null));
+    assert_eq!(marked(&mut drive, "upload_file"), Some(json!(true)));
 
     // Off takes the tool away entirely, so an agent does not see it and cannot call it.
     admin.tool(
@@ -241,8 +243,14 @@ fn moving_and_binning_are_not_offered_until_they_are_switched_on() {
     ] {
         assert!(!start.contains(&hidden.to_owned()), "{hidden}: {start:?}");
     }
-    // The reads and the two tools a person sets this up for are there from the start.
-    for there in ["search_files", "read_file", "download_file", "update_cell"] {
+    // The reads and the three tools a person sets this up for are there from the start.
+    for there in [
+        "search_files",
+        "read_file",
+        "download_file",
+        "upload_file",
+        "update_cell",
+    ] {
         assert!(start.contains(&there.to_owned()), "{there}: {start:?}");
     }
     assert_eq!(
@@ -326,6 +334,7 @@ fn every_tool_behind_a_consent_switch_says_to_ask_first() {
         "trash_file",
         "restore_file",
         "download_file",
+        "upload_file",
     ] {
         let text = described(switched);
         assert!(

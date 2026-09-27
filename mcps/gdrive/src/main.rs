@@ -79,6 +79,7 @@ fn drive_tools() -> Vec<Tool> {
                 "rename_file" | "move_file" | "create_folder" => offered.organising,
                 "trash_file" | "restore_file" => offered.trashing,
                 "download_file" => offered.downloading,
+                "upload_file" => offered.uploading,
                 _ => offered::Switch::Soft,
             };
             if switch == offered::Switch::Hidden {
@@ -203,6 +204,38 @@ const DRIVE_TOOLS: &[Tool] = &[
         tools::download_file,
     )
     .titled("Download a file")
+    .doing(Hints::WRITES.networked()),
+    Tool::new(
+        "upload_file",
+        ask_first!(
+            "Put a file from this machine into Drive. The file leaves this machine, and anyone the \
+             folder is shared with can see it. Say which file and which folder before you call this. \
+             A file bigger than 5 MB is refused, because Google needs a resumable session for one and \
+             this daemon does not open one."
+        ),
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "The file on this machine, by its absolute path.",
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "What to call it on Drive. Default the file's own name.",
+                    },
+                    "folder_id": {
+                        "type": "string",
+                        "description": "The `file_id` of the folder to put it in, from `search_files` with kind folder. Without it, the top of the drive.",
+                    },
+                },
+                "required": ["path"],
+            })
+        },
+        tools::upload_file,
+    )
+    .titled("Upload a file")
     .doing(Hints::WRITES.networked()),
     Tool::new(
         "update_cell",
@@ -358,6 +391,7 @@ const ADMIN_TOOLS: &[Tool] = &[
                     "organising": switch_arg(2, "`rename_file`, `move_file` and `create_folder`. The files are unchanged; somebody looking where they left one is who notices. Not offered by default."),
                     "trashing": switch_arg(3, "`trash_file` and `restore_file`. Drive's bin keeps a file for thirty days, then removes it for good. Not offered by default."),
                     "downloading": switch_arg(4, "`download_file`, which puts a copy of something from Drive on this machine's disk. It never writes over an existing file."),
+                    "uploading": switch_arg(5, "`upload_file`, which puts a copy of a file from this machine into Drive, where anyone the drive is shared with may see it."),
                 },
             })
         },
@@ -438,10 +472,11 @@ const DOORS: &[Door] = &[
              Times come back as the local wall clock with its offset, such as \
              2026-08-21T16:30:00+02:00. `read_file` returns text and says so when a file has none; \
              `download_file` puts anything on disk and returns the path, which is also the way to \
-             handle a file too big to read into the conversation. `update_cell` is the one tool that \
-             changes anything: it needs the person to say yes to that exact cell and that exact value \
-             first. One yes is enough, because nothing on this door reaches another person - there is \
-             no way here to share a file or to send anything.",
+             handle a file too big to read into the conversation. `update_cell` and `upload_file` are \
+             the tools that change something: each needs the person to say yes first, and \
+             `upload_file` to that exact file and that exact folder. One yes is enough, because \
+             nothing here can share a file, invite anybody, or send anything; an upload lands only in \
+             the person's own Drive.",
         ),
     Door::new(Some("admin"), ADMIN_TOOLS)
         .described("gdrive MCP - the admin door, where a person sets the Google account")

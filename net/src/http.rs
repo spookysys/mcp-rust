@@ -11,8 +11,8 @@
 //! to a storage host.
 //!
 //! A body is bytes. Most of them are UTF-8 text - XML, iCalendar, JSON - and [`Response::text`] reads
-//! one back as text, replacing any byte that is not. A download is the case that is not text at all,
-//! and decoding it here would hand the caller a corrupt file.
+//! one back as text, replacing any byte that is not. A download and an upload are the cases that are
+//! not text at all, and decoding one here would hand the caller a corrupt file.
 
 use std::borrow::Cow;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -292,17 +292,35 @@ impl Client {
         url.host == self.host && url.port == self.port && (url.scheme == "https") == self.tls
     }
 
-    /// Send one request and read the whole answer.
+    /// Send one request whose body is text.
     ///
-    /// A kept connection that turns out to be dead is retried once on a fresh one. That is not a
-    /// general retry: it happens only when the failure is the first write or read on a socket that was
-    /// already open, which is exactly the shape of a server that closed an idle connection.
+    /// Everything but a file upload passes text, and this is that call. It is
+    /// [`request_bytes`](Self::request_bytes) with the body read as UTF-8.
     pub fn request(
         &mut self,
         method: &str,
         url: &Url,
         headers: &[(&str, &str)],
         body: Option<&str>,
+    ) -> Result<Response, Failure> {
+        self.request_bytes(method, url, headers, body.map(str::as_bytes))
+    }
+
+    /// Send one request whose body is bytes, so a file can be uploaded as it is.
+    ///
+    /// A file upload carries bytes that are not text, and reading them into a `String` on the way out
+    /// would replace every byte that is not UTF-8 and send a corrupt file. Everything else passes text
+    /// and goes through [`request`](Self::request), which calls this.
+    ///
+    /// A kept connection that turns out to be dead is retried once on a fresh one. That is not a
+    /// general retry: it happens only when the failure is the first write or read on a socket that was
+    /// already open, which is exactly the shape of a server that closed an idle connection.
+    pub fn request_bytes(
+        &mut self,
+        method: &str,
+        url: &Url,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
     ) -> Result<Response, Failure> {
         if !self.serves(url) {
             let mine = format!(
@@ -354,7 +372,7 @@ impl Client {
         method: &str,
         url: &Url,
         headers: &[(&str, &str)],
-        body: Option<&str>,
+        body: Option<&[u8]>,
     ) -> Result<Response, Failure> {
         // Nothing has left this machine until the first write, so a failure here is one a caller may
         // retry without sending twice.
@@ -391,12 +409,12 @@ impl Client {
         // where servers start guessing, and a guess here would desynchronise the connection.
         request.push_str(&format!(
             "Content-Length: {}\r\n\r\n",
-            body.map_or(0, str::len)
+            body.map_or(0, <[u8]>::len)
         ));
 
         stream
             .write_all(request.as_bytes())
-            .and_then(|()| stream.write_all(body.unwrap_or("").as_bytes()))
+            .and_then(|()| stream.write_all(body.unwrap_or(&[])))
             .and_then(|()| stream.flush())
             .map_err(|e| Failure {
                 sent: true,

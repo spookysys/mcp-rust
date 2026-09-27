@@ -1,9 +1,9 @@
 //! The two Google APIs this backend speaks: Drive v3 for files, Sheets v4 for cells.
 //!
 //! Both are JSON over HTTPS with a bearer token, so there is no client library here and nothing is
-//! generated. Each method below is one request and one answer, and the whole surface is the nine of
-//! them. `googleapis`, the library the TypeScript version used for exactly this, is 400 kB of
-//! generated code for every Google API there is; we call three paths of one of them.
+//! generated. Each method below is one request and one answer. `googleapis`, the library the
+//! TypeScript version used for exactly this, is 400 kB of generated code for every Google API there
+//! is; we call a few paths of one of them.
 //!
 //! One [`Google`] holds the access token and a kept connection to each host. The token lasts an hour,
 //! so it is refreshed a minute early, in place, and the connections are unaffected: the token changed,
@@ -130,6 +130,39 @@ impl Google {
         let url = Url::parse(&format!("{DRIVE}{path}"))?;
         let response = self.get(DRIVE, &path)?;
         follow(response, url)
+    }
+
+    /// Put a local file into the person's Drive.
+    ///
+    /// `uploadType=multipart` carries the metadata and the bytes in one request: a JSON part naming the
+    /// file, then the file itself. Google takes about 5 MB this way; a larger file needs a resumable
+    /// session, which this does not open, and [`crate::tools`] refuses one before it gets here.
+    pub fn upload(
+        &mut self,
+        name: &str,
+        folder: Option<&str>,
+        bytes: &[u8],
+        mime: &str,
+    ) -> Result<Value, String> {
+        self.fresh()?;
+        let mut metadata = json!({ "name": name });
+        if let Some(folder) = folder {
+            metadata["parents"] = json!([folder]);
+        }
+        let boundary = boundary_for(bytes);
+        let body = multipart(&boundary, &metadata.to_string(), bytes, mime);
+        let url = Url::parse(&format!(
+            "{DRIVE}/upload/drive/v3/files?uploadType=multipart\
+             &fields=id,name,mimeType,size,webViewLink"
+        ))?;
+        let content_type = format!("multipart/related; boundary={boundary}");
+        let response = self.drive.request_bytes(
+            "POST",
+            &url,
+            &[("Content-Type", content_type.as_str())],
+            Some(&body),
+        )?;
+        answer(&response)
     }
 
     /// Put a file in the bin, or take it out again.
@@ -290,6 +323,43 @@ impl Google {
     }
 }
 
+/// A multipart boundary that does not occur inside the file it separates.
+///
+/// A multipart body is split on the boundary string, so a boundary that appears in the file would cut
+/// it in two and Google would store a broken file. The file is arbitrary bytes, so the candidate is
+/// checked against them and nudged until it cannot occur.
+fn boundary_for(bytes: &[u8]) -> String {
+    let mut n = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    loop {
+        let candidate = format!("mcpGdriveBoundary{n:x}");
+        let occurs = candidate.len() <= bytes.len()
+            && bytes
+                .windows(candidate.len())
+                .any(|window| window == candidate.as_bytes());
+        if !occurs {
+            return candidate;
+        }
+        n = n.wrapping_add(1);
+    }
+}
+
+/// One `multipart/related` body: a JSON part with the file's metadata, then the file's own bytes.
+fn multipart(boundary: &str, metadata: &str, bytes: &[u8], mime: &str) -> Vec<u8> {
+    let mut body = Vec::with_capacity(bytes.len() + metadata.len() + 256);
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{metadata}\r\n\
+             --{boundary}\r\nContent-Type: {mime}\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
+}
+
 /// Google may answer a download with a redirect to a storage host.
 ///
 /// The token is dropped at the first hop and never sent again. The redirect target is chosen by the
@@ -370,4 +440,47 @@ fn first_line(text: &str) -> String {
         .find(|line| !line.trim().is_empty())
         .unwrap_or("");
     line.chars().take(200).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The metadata part, the file part, and the closing boundary all arrive in that order, which is
+    /// the whole shape Google expects of a multipart upload.
+    #[test]
+    fn a_multipart_body_carries_the_metadata_then_the_file() {
+        let body = multipart("BOUND", r#"{"name":"x"}"#, b"hello", "text/plain");
+        let text = String::from_utf8(body).expect("this body is text");
+        assert!(
+            text.starts_with(
+                "--BOUND\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{\"name\":\"x\"}\r\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("--BOUND\r\nContent-Type: text/plain\r\n\r\nhello\r\n"),
+            "{text}"
+        );
+        assert!(text.ends_with("\r\n--BOUND--\r\n"), "{text}");
+    }
+
+    /// A boundary that occurred in the file would split it, so the one chosen must never appear there.
+    #[test]
+    fn the_boundary_is_never_found_in_the_file() {
+        let bytes: Vec<u8> = (0..=255u8).cycle().take(10_000).collect();
+        let boundary = boundary_for(&bytes);
+        assert!(
+            !bytes
+                .windows(boundary.len())
+                .any(|window| window == boundary.as_bytes())
+        );
+    }
+
+    /// A file shorter than any candidate boundary still gets one, rather than panicking on a window
+    /// longer than the file.
+    #[test]
+    fn a_short_file_still_gets_a_boundary() {
+        assert!(!boundary_for(b"x").is_empty());
+    }
 }

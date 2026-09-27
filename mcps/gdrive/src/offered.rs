@@ -22,7 +22,8 @@
 //! but reading and writing cells is what a person sets this up for. `downloading` starts at `on` because
 //! it writes a file into a folder on this machine, never over another file, and reaches nobody; a
 //! question in front of every download is the kind people learn to click past, and that habit gets
-//! paid for at the one that matters.
+//! paid for at the one that matters. `uploading` starts at `ask` because it goes the other way: a file
+//! leaves this machine and lands where the person's Drive may already be shared with others.
 
 use std::sync::Mutex;
 
@@ -80,6 +81,9 @@ pub struct Offered {
     pub trashing: Switch,
     /// `download_file`, which puts a copy of something from Drive on this machine's disk.
     pub downloading: Switch,
+    /// `upload_file`, which puts a copy of a file from this machine into Drive, where others the drive
+    /// is shared with may see it.
+    pub uploading: Switch,
 }
 
 /// The switches, once read. `None` means the file has not been read yet.
@@ -110,6 +114,7 @@ pub fn offered() -> Offered {
         organising: position("organising", Switch::Hidden),
         trashing: position("trashing", Switch::Hidden),
         downloading: position("downloading", Switch::Soft),
+        uploading: position("uploading", Switch::Enforced),
     };
     *cached = Some(read);
     read
@@ -128,6 +133,7 @@ pub fn set(wanted: &Value) -> Result<Offered, String> {
         organising: pick("organising", was.organising)?,
         trashing: pick("trashing", was.trashing)?,
         downloading: pick("downloading", was.downloading)?,
+        uploading: pick("uploading", was.uploading)?,
     };
     store::save(&xdg::config("gdrive")?, FILE, &describe(now))?;
     *mcp::lock(&CACHE, "the tool switches") = Some(now);
@@ -142,5 +148,6 @@ pub fn describe(offered: Offered) -> Value {
         "organising": offered.organising.name(),
         "trashing": offered.trashing.name(),
         "downloading": offered.downloading.name(),
+        "uploading": offered.uploading.name(),
     })
 }

@@ -334,6 +334,91 @@ fn safe_filename(name: &str) -> String {
     }
 }
 
+// ---- uploading ------------------------------------------------------------------------------------
+
+/// The most one upload may carry.
+///
+/// Google's `uploadType=multipart` takes about 5 MB in a single request. A larger file needs a
+/// resumable session, which this daemon does not open yet, so a bigger file is refused by name rather
+/// than sent and half-accepted.
+const MOST_UPLOAD: usize = 5 * 1024 * 1024;
+
+/// Put a file from this machine into Drive.
+pub fn upload_file(ctx: &Ctx) -> Result<Out, String> {
+    let path = PathBuf::from(ctx.str("path")?);
+    let meta =
+        std::fs::metadata(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a file", path.display()));
+    }
+    let bytes = std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if bytes.len() > MOST_UPLOAD {
+        return Err(format!(
+            "{} is {} bytes, and one upload may carry {MOST_UPLOAD}. A larger file needs a resumable \
+             session, which this daemon does not open yet.",
+            path.display(),
+            bytes.len()
+        ));
+    }
+
+    let name = match ctx.opt_str("name") {
+        Some(given) if !given.trim().is_empty() => given.trim().to_owned(),
+        _ => path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .ok_or_else(|| format!("{} names no file", path.display()))?,
+    };
+    let folder = ctx.opt_str("folder_id");
+    let mime = guess_type(&name);
+
+    let done = config::with_google(|google| google.upload(&name, folder, &bytes, mime))?;
+    let said = |key: &str| done.get(key).and_then(Value::as_str).unwrap_or_default();
+    let mut out = json!({
+        "file_id": said("id"),
+        "name": said("name"),
+        "type": said("mimeType"),
+        "bytes": bytes.len(),
+    });
+    if !said("webViewLink").is_empty() {
+        out["link"] = json!(said("webViewLink"));
+    }
+    // The folder the caller named, so the answer says where the file landed and not only what it is.
+    if let Some(folder) = folder {
+        out["folder_id"] = json!(folder);
+    }
+    Ok(out.into())
+}
+
+/// The type Drive records for a file, taken from its extension.
+///
+/// Google stores an upload under the type it is given. Sending `application/octet-stream` for a file
+/// whose extension says otherwise makes it awkward to open later, so the common ones are named and
+/// anything else is left to Drive.
+fn guess_type(name: &str) -> &'static str {
+    let extension = name
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .unwrap_or_default();
+    match extension.as_str() {
+        "md" | "markdown" => "text/markdown",
+        "txt" => "text/plain",
+        "csv" => "text/csv",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "html" | "htm" => "text/html",
+        "ics" => "text/calendar",
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "zip" => "application/zip",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        _ => "application/octet-stream",
+    }
+}
+
 // ---- spreadsheets ---------------------------------------------------------------------------------
 
 /// The cells of one sheet in a spreadsheet.
@@ -644,5 +729,17 @@ mod tests {
     #[test]
     fn a_time_google_writes_differently_is_passed_through_untouched() {
         assert_eq!(google_time("whenever"), "whenever");
+    }
+
+    /// Google records the type an upload is given, so the common extensions are named rather than every
+    /// file arriving as `application/octet-stream`.
+    #[test]
+    fn an_upload_takes_its_type_from_the_extension() {
+        assert_eq!(guess_type("notes.md"), "text/markdown");
+        assert_eq!(guess_type("Report.PDF"), "application/pdf");
+        assert_eq!(guess_type("photo.jpeg"), "image/jpeg");
+        // A name with no extension, or an unknown one, is left to Drive.
+        assert_eq!(guess_type("no-extension"), "application/octet-stream");
+        assert_eq!(guess_type("archive.tar"), "application/octet-stream");
     }
 }
