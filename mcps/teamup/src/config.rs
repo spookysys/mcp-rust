@@ -36,11 +36,6 @@ pub struct Setup {
 
 /// The settings, once read. `None` means they have not been read yet, not that there are none.
 static SETUP: Mutex<Option<Setup>> = Mutex::new(None);
-/// Held across a read-modify-write of the settings. The lib serves each request on its own thread, so
-/// two settings changes can arrive at once; without this they would both read the same list and one
-/// change would be lost, and their two writes would race on the same temporary file. Every writer takes
-/// this before it reads, and nothing takes it while holding `SETUP`.
-static WRITING: Mutex<()> = Mutex::new(());
 /// The open connection, and a count of how often the key behind it has changed. A connection that was
 /// out on a call when the count moved is not put back.
 static SESSION: Mutex<(u64, Option<Teamup>)> = Mutex::new((0, None));
@@ -56,32 +51,55 @@ pub fn setup() -> Result<Setup, String> {
     }
     let loaded = match store::load(&xdg::config("teamup")?, FILE)? {
         None => Setup::default(),
-        Some(saved) => Setup {
-            calendars: saved
-                .get("calendars")
-                .and_then(Value::as_array)
-                .map(|keys| keys.iter().filter_map(Value::as_str).map(str::to_owned).collect())
-                .ok_or("the saved setup names no calendar list")?,
-            api_key: saved.get("api_key").and_then(Value::as_bool).unwrap_or(false),
-        },
+        Some(saved) => from_saved(&saved)?,
     };
     *cached = Some(loaded.clone());
     Ok(loaded)
 }
 
-/// Write the settings and refresh the cache. This is the one writer, so `save` is where the file gets
-/// its shape: the settings file, the status card, and the tool answers all say the same thing.
-fn save(setup: &Setup) -> Result<(), String> {
-    store::save(
-        &xdg::config("teamup")?,
-        FILE,
-        &json!({
-            "calendars": setup.calendars,
-            "api_key": setup.api_key,
-        }),
-    )?;
-    *mcp::lock(&SETUP, "the Teamup setup") = Some(setup.clone());
-    Ok(())
+/// The settings a saved value names. The shape is one thing, written and read in one place, so the
+/// file, the status card, and the tool answers cannot drift apart.
+fn from_saved(saved: &Value) -> Result<Setup, String> {
+    Ok(Setup {
+        calendars: saved
+            .get("calendars")
+            .and_then(Value::as_array)
+            .map(|keys| {
+                keys.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .ok_or("the saved setup names no calendar list")?,
+        api_key: saved
+            .get("api_key")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    })
+}
+
+/// The value the settings file holds for a setup.
+fn as_saved(setup: &Setup) -> Value {
+    json!({ "calendars": setup.calendars, "api_key": setup.api_key })
+}
+
+/// Change the settings, with no other change able to run in between.
+///
+/// `mcp::store::update` holds the one settings lock across the read, the change, and the write, so two
+/// changes that arrive on two request threads both land. What the change leaves is put in the cache
+/// too, so the next read sees it without touching the file.
+fn change<T>(change: impl FnOnce(&mut Setup) -> Result<T, String>) -> Result<T, String> {
+    store::update(&xdg::config("teamup")?, FILE, |saved| {
+        let mut setup = if saved.is_null() {
+            Setup::default()
+        } else {
+            from_saved(saved)?
+        };
+        let done = change(&mut setup)?;
+        *saved = as_saved(&setup);
+        *mcp::lock(&SETUP, "the Teamup setup") = Some(setup);
+        Ok(done)
+    })
 }
 
 /// Store the API key, and note in the settings that one is stored.
@@ -95,10 +113,10 @@ pub fn set_api_key(key: &str) -> Result<(), String> {
         return Err("the API key cannot be empty".to_owned());
     }
     secret::save(SERVICE, API_ACCOUNT, "Teamup API key for mcp-teamup", key)?;
-    let _writing = mcp::lock(&WRITING, "the Teamup settings");
-    let mut now = setup()?;
-    now.api_key = true;
-    save(&now)?;
+    change(|setup| {
+        setup.api_key = true;
+        Ok(())
+    })?;
     drop_session();
     Ok(())
 }
@@ -115,36 +133,35 @@ pub fn api_key_present() -> Result<bool, String> {
 /// in exactly the situation - Teamup being down - when a person most wants the form to still work.
 pub fn add_calendar(given: &str) -> Result<String, String> {
     let key = calendar_key(given)?;
-    let _writing = mcp::lock(&WRITING, "the Teamup settings");
-    let mut now = setup()?;
-    if now.calendars.iter().any(|one| *one == key) {
-        return Err(format!("`{key}` is already set up in this daemon"));
-    }
-    now.calendars.push(key.clone());
-    save(&now)?;
-    Ok(key)
+    change(|setup| {
+        if setup.calendars.iter().any(|one| *one == key) {
+            return Err(format!("`{key}` is already set up in this daemon"));
+        }
+        setup.calendars.push(key.clone());
+        Ok(key.clone())
+    })
 }
 
 /// Remove a calendar key from the list. Nothing on Teamup changes.
 pub fn remove_calendar(given: &str) -> Result<String, String> {
     let key = calendar_key(given)?;
-    let _writing = mcp::lock(&WRITING, "the Teamup settings");
-    let mut now = setup()?;
-    let before = now.calendars.len();
-    now.calendars.retain(|one| *one != key);
-    if now.calendars.len() == before {
-        return Err(format!("no calendar `{key}` is set up in this daemon"));
-    }
-    save(&now)?;
-    Ok(key)
+    change(|setup| {
+        let before = setup.calendars.len();
+        setup.calendars.retain(|one| *one != key);
+        if setup.calendars.len() == before {
+            return Err(format!("no calendar `{key}` is set up in this daemon"));
+        }
+        Ok(key.clone())
+    })
 }
 
 /// Forget everything this daemon knows: the keys and the API secret.
 pub fn forget() -> Result<(), String> {
     secret::clear(SERVICE, API_ACCOUNT)?;
-    let _writing = mcp::lock(&WRITING, "the Teamup settings");
-    store::forget(&xdg::config("teamup")?, FILE)?;
-    *mcp::lock(&SETUP, "the Teamup setup") = Some(Setup::default());
+    change(|setup| {
+        *setup = Setup::default();
+        Ok(())
+    })?;
     drop_session();
     Ok(())
 }
