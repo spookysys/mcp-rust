@@ -166,28 +166,42 @@ pub fn all() -> Result<Vec<Account>, String> {
     if let Some(known) = cached.as_ref() {
         return Ok(known.clone());
     }
-    let loaded = match store::load(&xdg::config("imap")?, FILE)? {
-        None => Vec::new(),
-        Some(saved) => saved
-            .get("accounts")
-            .and_then(Value::as_array)
-            .ok_or("the saved accounts file has no `accounts` list")?
-            .iter()
-            .map(Account::from_json)
-            .collect::<Result<Vec<_>, _>>()?,
-    };
+    let loaded = from_saved(&store::load(&xdg::config("imap")?, FILE)?.unwrap_or(Value::Null))?;
     *cached = Some(loaded.clone());
     Ok(loaded)
 }
 
-fn write(accounts: &[Account]) -> Result<(), String> {
-    store::save(
-        &xdg::config("imap")?,
-        FILE,
-        &json!({ "accounts": accounts.iter().map(Account::to_json).collect::<Vec<_>>() }),
-    )?;
-    *mcp::lock(&ACCOUNTS, "the mail accounts") = Some(accounts.to_vec());
-    Ok(())
+/// The accounts a saved value names. A file that is not there is no accounts; a file that is there
+/// must carry the list, or it is not one this daemon will guess at.
+fn from_saved(saved: &Value) -> Result<Vec<Account>, String> {
+    if saved.is_null() {
+        return Ok(Vec::new());
+    }
+    saved
+        .get("accounts")
+        .and_then(Value::as_array)
+        .ok_or("the saved accounts file has no `accounts` list")?
+        .iter()
+        .map(Account::from_json)
+        .collect()
+}
+
+fn as_saved(accounts: &[Account]) -> Value {
+    json!({ "accounts": accounts.iter().map(Account::to_json).collect::<Vec<_>>() })
+}
+
+/// Change the accounts, with no other change able to run in between, and put the result in the cache.
+///
+/// The read, the change, and the write are one act under `mcp::store::update`, so two admin calls
+/// that arrive on two request threads both land rather than one overwriting the other.
+fn edit<T>(change: impl FnOnce(&mut Vec<Account>) -> Result<T, String>) -> Result<T, String> {
+    store::update(&xdg::config("imap")?, FILE, |saved| {
+        let mut accounts = from_saved(saved)?;
+        let done = change(&mut accounts)?;
+        *saved = as_saved(&accounts);
+        *mcp::lock(&ACCOUNTS, "the mail accounts") = Some(accounts);
+        Ok(done)
+    })
 }
 
 /// Find the account a tool was pointed at.
@@ -240,31 +254,31 @@ fn names(accounts: &[Account]) -> String {
 
 /// Add an account. The password is set separately, so a new account starts unusable and says so.
 pub fn add(account: Account) -> Result<Account, String> {
-    let mut accounts = all()?;
-    if accounts
-        .iter()
-        .any(|have| have.name.eq_ignore_ascii_case(&account.name))
-    {
-        return Err(format!(
-            "there is already an account called `{}`",
-            account.name
-        ));
-    }
-    accounts.push(account.clone());
-    write(&accounts)?;
-    Ok(account)
+    edit(|accounts| {
+        if accounts
+            .iter()
+            .any(|have| have.name.eq_ignore_ascii_case(&account.name))
+        {
+            return Err(format!(
+                "there is already an account called `{}`",
+                account.name
+            ));
+        }
+        accounts.push(account.clone());
+        Ok(account.clone())
+    })
 }
 
 /// Change an account, keeping its id. `change` is given the account to edit.
 pub fn update(id: &str, change: impl FnOnce(&mut Account)) -> Result<Account, String> {
-    let mut accounts = all()?;
-    let account = accounts
-        .iter_mut()
-        .find(|account| account.id == id)
-        .ok_or_else(|| format!("there is no account `{id}`"))?;
-    change(account);
-    let changed = account.clone();
-    write(&accounts)?;
+    let changed = edit(|accounts| {
+        let account = accounts
+            .iter_mut()
+            .find(|account| account.id == id)
+            .ok_or_else(|| format!("there is no account `{id}`"))?;
+        change(account);
+        Ok(account.clone())
+    })?;
     // The open connection was built from the settings that just changed.
     close(id);
     Ok(changed)
@@ -272,14 +286,13 @@ pub fn update(id: &str, change: impl FnOnce(&mut Account)) -> Result<Account, St
 
 /// Remove an account, its password, and its connection.
 pub fn remove(id: &str) -> Result<Account, String> {
-    let mut accounts = all()?;
-    let at = accounts
-        .iter()
-        .position(|account| account.id == id)
-        .ok_or_else(|| format!("there is no account `{id}`"))?;
-    let gone = accounts.remove(at);
-
-    write(&accounts)?;
+    let gone = edit(|accounts| {
+        let at = accounts
+            .iter()
+            .position(|account| account.id == id)
+            .ok_or_else(|| format!("there is no account `{id}`"))?;
+        Ok(accounts.remove(at))
+    })?;
     close(id);
     // Both keyring entries, because a separate submission password may have been set.
     secret::clear(SERVICE, id)?;

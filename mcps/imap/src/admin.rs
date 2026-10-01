@@ -273,8 +273,7 @@ pub fn edit_spam_list(ctx: &Ctx) -> Result<Out, String> {
         return Err("say what to add or remove".to_owned());
     }
 
-    let mut lists = lists::load()?;
-    {
+    let now = lists::edit(|lists| {
         let list = if which == "spam" {
             &mut lists.spam
         } else {
@@ -286,14 +285,14 @@ pub fn edit_spam_list(ctx: &Ctx) -> Result<Out, String> {
         for domain in &removing {
             list.remove(domain);
         }
-    }
-    lists::save(&lists)?;
+        Ok(list.len())
+    })?;
 
     Ok(json!({
         "list": which,
         "added": adding,
         "removed": removing,
-        "now": if which == "spam" { lists.spam.len() } else { lists.allowed.len() },
+        "now": now,
     })
     .into())
 }

@@ -92,6 +92,14 @@ pub fn offered() -> Offered {
         .ok()
         .flatten()
         .unwrap_or_else(|| json!({}));
+    let read = from_saved(&saved);
+    *cached = Some(read);
+    read
+}
+
+/// The switches a saved value names. A key the file does not carry answers with its default, because
+/// losing tools over a broken file would be a worse failure than offering them.
+fn from_saved(saved: &Value) -> Offered {
     let position = |key: &str, fallback: Switch| {
         saved
             .get(key)
@@ -99,42 +107,47 @@ pub fn offered() -> Offered {
             .and_then(|text| Switch::parse(text).ok())
             .unwrap_or(fallback)
     };
-    let read = Offered {
+    Offered {
         tasks: saved.get("tasks").and_then(Value::as_bool).unwrap_or(true),
         writing: position("writing", Switch::Soft),
         deleting: position("deleting", Switch::Enforced),
-    };
-    *cached = Some(read);
-    read
+    }
 }
 
 /// Change the consent switches named in `wanted` and keep the rest. A value that is not a position is
 /// an error naming the field, and nothing changes. Answers the new state.
 pub fn set(wanted: &Value) -> Result<Offered, String> {
-    let was = offered();
-    let pick = |key: &str, keep: Switch| match wanted.get(key).and_then(Value::as_str) {
-        None => Ok(keep),
-        Some(text) => Switch::parse(text).map_err(|e| format!("`{key}`: {e}")),
-    };
-    let now = Offered {
-        writing: pick("writing", was.writing)?,
-        deleting: pick("deleting", was.deleting)?,
-        ..was
-    };
-    save(now)?;
-    Ok(now)
+    change(|was| {
+        let pick = |key: &str, keep: Switch| match wanted.get(key).and_then(Value::as_str) {
+            None => Ok(keep),
+            Some(text) => Switch::parse(text).map_err(|e| format!("`{key}`: {e}")),
+        };
+        was.writing = pick("writing", was.writing)?;
+        was.deleting = pick("deleting", was.deleting)?;
+        Ok(*was)
+    })
 }
 
 /// Offer the task tools, or stop offering them.
 pub fn set_tasks(tasks: bool) -> Result<(), String> {
-    let now = Offered { tasks, ..offered() };
-    save(now)
+    change(|was| {
+        was.tasks = tasks;
+        Ok(())
+    })
 }
 
-fn save(now: Offered) -> Result<(), String> {
-    store::save(&xdg::config("caldav")?, FILE, &describe(now))?;
-    *mcp::lock(&CACHE, "the tool switches") = Some(now);
-    Ok(())
+/// Change the switches, with no other change able to run in between, and put the result in the cache.
+///
+/// The read, the change, and the write are one act under `mcp::store::update`, so two `offer_tools`
+/// calls that arrive on two request threads both land rather than one overwriting the other.
+fn change<T>(change: impl FnOnce(&mut Offered) -> Result<T, String>) -> Result<T, String> {
+    store::update(&xdg::config("caldav")?, FILE, |saved| {
+        let mut offered = from_saved(saved);
+        let done = change(&mut offered)?;
+        *saved = describe(offered);
+        *mcp::lock(&CACHE, "the tool switches") = Some(offered);
+        Ok(done)
+    })
 }
 
 /// The settings as JSON, under the names the admin tools take: the settings file, the tools' answers,

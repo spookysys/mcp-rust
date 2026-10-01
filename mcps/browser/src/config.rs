@@ -247,56 +247,58 @@ pub fn settings() -> Result<Settings, String> {
     if let Some(known) = cached.as_ref() {
         return Ok(known.clone());
     }
-
-    let mut settings = Settings::fresh()?;
-    if let Some(saved) = store::load(&xdg::config("browser")?, FILE)? {
-        let text = |key: &str| saved.get(key).and_then(Value::as_str).map(PathBuf::from);
-        let flag = |key: &str| saved.get(key).and_then(Value::as_bool);
-        let size = |key: &str| saved.get(key).and_then(Value::as_u64).map(|n| n as u32);
-        if let Some(binary) = text("binary") {
-            settings.binary = binary;
-        }
-        if let Some(profile) = text("profile") {
-            settings.profile = profile;
-        }
-        if let Some(headless) = flag("headless") {
-            settings.headless = headless;
-        }
-        if let Some(width) = size("width") {
-            settings.width = width;
-        }
-        if let Some(height) = size("height") {
-            settings.height = height;
-        }
-        if let Some(apps) = saved.get("apps").and_then(Value::as_object) {
-            for (name, app) in apps {
-                // An app without both paths cannot be started, so it is not one.
-                let path = |key: &str| app.get(key).and_then(Value::as_str).map(PathBuf::from);
-                if let (Some(binary), Some(profile)) = (path("binary"), path("profile")) {
-                    settings.apps.insert(
-                        name.clone(),
-                        App {
-                            binary,
-                            profile,
-                            headless: app
-                                .get("headless")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false),
-                        },
-                    );
-                }
-            }
-        }
-    }
+    let saved = store::load(&xdg::config("browser")?, FILE)?.unwrap_or(Value::Null);
+    let settings = from_saved(&saved)?;
     *cached = Some(settings.clone());
     Ok(settings)
 }
 
-/// Change the settings, and stop the browser if the change is one it cannot follow.
-pub fn save(changed: impl FnOnce(&mut Settings)) -> Result<Settings, String> {
-    let mut settings = settings()?;
-    let before = settings.clone();
-    changed(&mut settings);
+/// The settings a saved value names, starting from the ones a fresh install would have and letting the
+/// file override each field it carries.
+fn from_saved(saved: &Value) -> Result<Settings, String> {
+    let mut settings = Settings::fresh()?;
+    let text = |key: &str| saved.get(key).and_then(Value::as_str).map(PathBuf::from);
+    let flag = |key: &str| saved.get(key).and_then(Value::as_bool);
+    let size = |key: &str| saved.get(key).and_then(Value::as_u64).map(|n| n as u32);
+    if let Some(binary) = text("binary") {
+        settings.binary = binary;
+    }
+    if let Some(profile) = text("profile") {
+        settings.profile = profile;
+    }
+    if let Some(headless) = flag("headless") {
+        settings.headless = headless;
+    }
+    if let Some(width) = size("width") {
+        settings.width = width;
+    }
+    if let Some(height) = size("height") {
+        settings.height = height;
+    }
+    if let Some(apps) = saved.get("apps").and_then(Value::as_object) {
+        for (name, app) in apps {
+            // An app without both paths cannot be started, so it is not one.
+            let path = |key: &str| app.get(key).and_then(Value::as_str).map(PathBuf::from);
+            if let (Some(binary), Some(profile)) = (path("binary"), path("profile")) {
+                settings.apps.insert(
+                    name.clone(),
+                    App {
+                        binary,
+                        profile,
+                        headless: app
+                            .get("headless")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                    },
+                );
+            }
+        }
+    }
+    Ok(settings)
+}
+
+/// The value the settings file holds for a settings.
+fn as_saved(settings: &Settings) -> Value {
     let apps: serde_json::Map<String, Value> = settings
         .apps
         .iter()
@@ -311,19 +313,26 @@ pub fn save(changed: impl FnOnce(&mut Settings)) -> Result<Settings, String> {
             )
         })
         .collect();
-    store::save(
-        &xdg::config("browser")?,
-        FILE,
-        &json!({
-            "binary": settings.binary.display().to_string(),
-            "profile": settings.profile.display().to_string(),
-            "headless": settings.headless,
-            "width": settings.width,
-            "height": settings.height,
-            "apps": apps,
-        }),
-    )?;
-    *mcp::lock(&SETTINGS, "the browser settings") = Some(settings.clone());
+    json!({
+        "binary": settings.binary.display().to_string(),
+        "profile": settings.profile.display().to_string(),
+        "headless": settings.headless,
+        "width": settings.width,
+        "height": settings.height,
+        "apps": apps,
+    })
+}
+
+/// Change the settings, and stop the browser if the change is one it cannot follow.
+pub fn save(changed: impl FnOnce(&mut Settings)) -> Result<Settings, String> {
+    let (settings, before) = store::update(&xdg::config("browser")?, FILE, |saved| {
+        let mut settings = from_saved(saved)?;
+        let before = settings.clone();
+        changed(&mut settings);
+        *saved = as_saved(&settings);
+        *mcp::lock(&SETTINGS, "the browser settings") = Some(settings.clone());
+        Ok((settings, before))
+    })?;
 
     // Only a change the running browser cannot follow costs it its life.
     let same_browser = (&before.binary, &before.profile, before.headless)

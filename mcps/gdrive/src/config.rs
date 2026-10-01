@@ -66,16 +66,21 @@ pub fn setup() -> Result<Setup, String> {
     }
     let loaded = match store::load(&xdg::config("gdrive")?, FILE)? {
         None => Setup::default(),
-        Some(saved) => Setup {
-            client_id: saved
-                .get("client_id")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-        },
+        Some(saved) => from_saved(&saved),
     };
     *cached = Some(loaded.clone());
     Ok(loaded)
+}
+
+/// The setup a saved value names. A client id the file does not carry is no client at all.
+fn from_saved(saved: &Value) -> Setup {
+    Setup {
+        client_id: saved
+            .get("client_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+    }
 }
 
 /// Set the OAuth client: which program Google thinks is asking.
@@ -89,27 +94,26 @@ pub fn set_client(client_id: &str, client_secret: &str) -> Result<(), String> {
         return Err("both the client id and the client secret are needed".to_owned());
     }
 
-    let previous = setup()?.client_id;
-    if !previous.is_empty() && previous != client_id {
-        // The old client's two secrets go together, so neither is left behind under a name nothing
-        // reads any more.
-        secret::clear(SERVICE, &previous)?;
-        secret::clear(SERVICE, &token_account(&previous))?;
-    }
     secret::save(
         SERVICE,
         client_id,
         &format!("Google OAuth client secret for {client_id}"),
         client_secret,
     )?;
-    store::save(
-        &xdg::config("gdrive")?,
-        FILE,
-        &json!({ "client_id": client_id }),
-    )?;
-    *mcp::lock(&SETUP, "the Google account") = Some(Setup {
-        client_id: client_id.to_owned(),
-    });
+    let previous = store::update(&xdg::config("gdrive")?, FILE, |saved| {
+        let previous = from_saved(saved).client_id;
+        *saved = json!({ "client_id": client_id });
+        *mcp::lock(&SETUP, "the Google account") = Some(Setup {
+            client_id: client_id.to_owned(),
+        });
+        Ok(previous)
+    })?;
+    if !previous.is_empty() && previous != client_id {
+        // The old client's two secrets go together, so neither is left behind under a name nothing
+        // reads any more.
+        secret::clear(SERVICE, &previous)?;
+        secret::clear(SERVICE, &token_account(&previous))?;
+    }
     drop_session();
     Ok(())
 }

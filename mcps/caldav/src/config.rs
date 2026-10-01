@@ -52,23 +52,27 @@ pub fn account() -> Result<Option<Account>, String> {
 
     let loaded = match store::load(&xdg::config("caldav")?, FILE)? {
         None => None,
-        Some(saved) => {
-            let url = saved
-                .get("url")
-                .and_then(Value::as_str)
-                .ok_or("the saved account names no server URL")?;
-            let user = saved
-                .get("user")
-                .and_then(Value::as_str)
-                .ok_or("the saved account names no user")?;
-            Some(Account {
-                url: Url::parse(url)?,
-                user: user.to_owned(),
-            })
-        }
+        Some(saved) => Some(from_saved(&saved)?),
     };
     *cached = Some(loaded.clone());
     Ok(loaded)
+}
+
+/// The account a saved value names. Both fields are required: an account without a server or a user
+/// is not one this daemon can sign in with.
+fn from_saved(saved: &Value) -> Result<Account, String> {
+    let url = saved
+        .get("url")
+        .and_then(Value::as_str)
+        .ok_or("the saved account names no server URL")?;
+    let user = saved
+        .get("user")
+        .and_then(Value::as_str)
+        .ok_or("the saved account names no user")?;
+    Ok(Account {
+        url: Url::parse(url)?,
+        user: user.to_owned(),
+    })
 }
 
 /// Write the server and the user. The password is written separately, and is not touched here.
@@ -79,16 +83,15 @@ pub fn set_account(url: &str, user: &str) -> Result<Account, String> {
         return Err("the user name cannot be empty".to_owned());
     }
 
-    store::save(
-        &xdg::config("caldav")?,
-        FILE,
-        &json!({ "url": url.text(), "user": user }),
-    )?;
     let account = Account {
         url,
         user: user.to_owned(),
     };
-    *mcp::lock(&ACCOUNT, "the calendar account") = Some(Some(account.clone()));
+    store::update(&xdg::config("caldav")?, FILE, |saved| {
+        *saved = json!({ "url": account.url.text(), "user": &account.user });
+        *mcp::lock(&ACCOUNT, "the calendar account") = Some(Some(account.clone()));
+        Ok(())
+    })?;
     drop_session();
     Ok(account)
 }
