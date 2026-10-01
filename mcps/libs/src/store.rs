@@ -28,6 +28,8 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
 
@@ -61,7 +63,7 @@ pub fn save(dir: &Path, file: &str, value: &Value) -> Result<(), String> {
     let path = dir.join(file);
     // The temporary file is in the same directory, because `rename` is only atomic within a filesystem
     // and `/tmp` may be another one.
-    let temporary = dir.join(format!("{file}.new"));
+    let temporary = dir.join(temporary_name(file));
 
     let text = serde_json::to_string_pretty(value)
         .map_err(|e| format!("cannot write {file} as JSON: {e}"))?;
@@ -86,6 +88,46 @@ pub fn save(dir: &Path, file: &str, value: &Value) -> Result<(), String> {
         let _ = fs::remove_file(&temporary);
         format!("cannot put {} in place: {e}", path.display())
     })
+}
+
+/// A temporary name no other write in this process is using.
+///
+/// A daemon serves each request on its own thread, so `save` can run twice at once. A fixed name would
+/// have both writes fill the same temporary file and then race to rename it, and the loser would fail
+/// with "no such file" although its own write was fine. The pid separates two daemons and the counter
+/// separates two writes in one.
+fn temporary_name(file: &str) -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "{file}.{}.{}.new",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// Change one settings file, with no other change to the same file able to run in between.
+///
+/// A plain read, change, and write lets two changes read the same value, so the second write drops the
+/// first. The daemon serves requests on their own threads, so that can happen. This holds one lock for
+/// the whole of a change, so the second change reads what the first one wrote.
+///
+/// The file as it is arrives in the closure, or `Value::Null` when there is no file yet, so a caller
+/// can tell "nothing saved" from "a file with nothing in it". The change must leave an object behind;
+/// one that leaves `Null` is a bug, and the file is not written at all.
+pub fn update<T>(
+    dir: &Path,
+    file: &str,
+    change: impl FnOnce(&mut Value) -> Result<T, String>,
+) -> Result<T, String> {
+    static WRITING: Mutex<()> = Mutex::new(());
+    let _writing = crate::lock(&WRITING, "the settings files");
+    let mut value = load(dir, file)?.unwrap_or(Value::Null);
+    let done = change(&mut value)?;
+    if value.is_null() {
+        return Err(format!("the change to {file} left nothing to write"));
+    }
+    save(dir, file, &value)?;
+    Ok(done)
 }
 
 /// Remove one file from `dir`. Removing one that is not there succeeds: the caller asked for it to be
@@ -187,6 +229,96 @@ mod tests {
         assert_eq!(
             load(&dir, "lists.json").expect("still there"),
             Some(json!({ "n": 2 }))
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Two writes at once must not fight over one temporary file. With a fixed name, one rename took
+    /// the file the other was about to rename, and the loser failed although its own write was fine.
+    #[test]
+    fn two_saves_at_once_do_not_fail_each_other() {
+        let dir = alone("concurrent-saves");
+        let writers: Vec<_> = (0..8)
+            .map(|n| {
+                let dir = dir.clone();
+                std::thread::spawn(move || save(&dir, "accounts.json", &json!({ "n": n })))
+            })
+            .collect();
+        for writer in writers {
+            writer.join().expect("a thread").expect("a save");
+        }
+        // Every write succeeded, and what is on disk is one whole file rather than a mixture.
+        assert!(load(&dir, "accounts.json").expect("a load").is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Two changes at once must both land. Without the lock both would read the value from before
+    /// either wrote, and one increment would be lost.
+    #[test]
+    fn two_changes_at_once_both_land() {
+        let dir = alone("concurrent-updates");
+        save(&dir, "count.json", &json!({ "n": 0 })).expect("a start");
+        let writers: Vec<_> = (0..16)
+            .map(|_| {
+                let dir = dir.clone();
+                std::thread::spawn(move || {
+                    update(&dir, "count.json", |value| {
+                        value["n"] = json!(value["n"].as_i64().unwrap_or(0) + 1);
+                        Ok(())
+                    })
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().expect("a thread").expect("an update");
+        }
+        assert_eq!(
+            load(&dir, "count.json").expect("a load"),
+            Some(json!({ "n": 16 }))
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A file that is not there yet arrives as `Null`, so a caller can tell "nothing saved" from "a
+    /// file with nothing in it".
+    #[test]
+    fn a_missing_file_arrives_as_null() {
+        let dir = alone("update-missing");
+        let was_null = update(&dir, "count.json", |value| {
+            let was_null = value.is_null();
+            *value = json!({ "n": 1 });
+            Ok(was_null)
+        })
+        .expect("an update");
+        assert!(was_null, "the closure must be told there was no file");
+        assert_eq!(
+            load(&dir, "count.json").expect("a load"),
+            Some(json!({ "n": 1 }))
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A change that fails leaves the file as it was, and one that leaves nothing to write is refused
+    /// rather than writing a null file.
+    #[test]
+    fn a_change_that_fails_or_empties_the_file_writes_nothing() {
+        let dir = alone("update-refused");
+        save(&dir, "count.json", &json!({ "n": 1 })).expect("a start");
+
+        let refused: Result<(), String> = update(&dir, "count.json", |value| {
+            value["n"] = json!(2);
+            Err("no".to_owned())
+        });
+        assert!(refused.is_err());
+        let emptied: Result<(), String> = update(&dir, "count.json", |value| {
+            *value = Value::Null;
+            Ok(())
+        });
+        assert!(emptied.is_err());
+
+        assert_eq!(
+            load(&dir, "count.json").expect("a load"),
+            Some(json!({ "n": 1 }))
         );
         let _ = fs::remove_dir_all(&dir);
     }
