@@ -77,6 +77,9 @@ connects to a socket directly, with no `ncat`, and by convention to the `admin` 
 - `mcps/gdrive/` - files on Google Drive and cells in a Google spreadsheet. Nothing is mirrored either.
   Drive v3 and Sheets v4 are JSON over HTTPS with a bearer token, so there is no client library and
   nothing generated: `api.rs` is nine requests.
+- `mcps/teamup/` - calendars on Teamup, addressed by calendar key. Nothing is mirrored either. Teamup
+  asks two things of every request: an API key, which is a secret in the keyring, and one calendar key
+  per calendar, which is a setting because every tool call is addressed by it.
 - `mcps/browser/` - one Chrome window this machine owns, and beside it the desktop apps a person has
   named, all driven over the DevTools Protocol. It is the one backend here that runs other programs,
   so it also owns their lives: see *A browser is a process* below.
@@ -576,10 +579,10 @@ stale. Only the backends that reach a server on the internet link it: the settin
 the keyring are in `mcp`, so a backend that talks to nobody gets those without a TLS stack.
 
 **Which backends link it is now written down rather than implied.** `net`'s `tls` feature is off in the
-workspace's dependency line and `mcps/caldav`, `mcps/imap` and `mcps/gdrive` each ask for it, so adding
-a backend makes you decide. `mcps/browser` does not ask: it speaks to Chrome on this machine and wants
-`b64` for the WebSocket handshake and `tz` for the times it reports. Building rustls for a base64
-encoder would be a megabyte for twenty lines.
+workspace's dependency line and `mcps/caldav`, `mcps/imap`, `mcps/gdrive` and `mcps/teamup` each ask
+for it, so adding a backend makes you decide. `mcps/browser` does not ask: it speaks to Chrome on this
+machine and wants `b64` for the WebSocket handshake and `tz` for the times it reports. Building rustls
+for a base64 encoder would be a megabyte for twenty lines.
 
 `mcps/browser` also reaches two programs outside this workspace, and both are worth naming here. It
 runs **Chrome** and speaks its DevTools Protocol, which is the whole point of it. An Electron or CEF

@@ -10,6 +10,7 @@ members = [
     "mcps/gdrive",
     "mcps/imap",
     "mcps/mediacaption",
+    "mcps/teamup",
     "mcps/examples/*",
     "net",
     "xtask",
@@ -22,6 +23,7 @@ default-members = [
     "mcps/gdrive",
     "mcps/imap",
     "mcps/mediacaption",
+    "mcps/teamup",
     "mcps/examples/*",
 ]
 

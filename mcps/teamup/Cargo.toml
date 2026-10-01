@@ -1,0 +1,22 @@
+[package]
+name = "teamup"
+description = "Calendars on Teamup, read and written where they live rather than mirrored here."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "teamupd"
+path = "src/main.rs"
+
+# Passes the protocol choice through to the lib, so `cargo test --features modern` reaches this crate's
+# tests and the dispatcher they drive. No source file here reads it.
+[features]
+modern = ["mcp/modern"]
+
+[dependencies]
+mcp = { workspace = true }
+# `tls` because this backend reaches a server on the internet. See net/Cargo.toml.
+net = { workspace = true, features = ["tls"] }
+serde_json = { workspace = true }

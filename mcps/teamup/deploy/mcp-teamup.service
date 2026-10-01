@@ -1,0 +1,21 @@
+[Unit]
+Description=teamup MCP daemon
+Documentation=https://github.com/spookysys/mcp-rust
+# `cargo xtask install` writes `Requires=` into this section from the doors the daemon declares, and
+# writes one .socket unit per door. A door is named once, in `const DOORS`, and nowhere else.
+
+[Service]
+ExecStart=%h/.local/libexec/mcp/teamupd
+EnvironmentFile=-%h/.config/mcp-teamup/env
+# A panic writes its message and location to stderr, which is the journal. Without this it stops there
+# and says "run with RUST_BACKTRACE=1", so the line a failed tool sends its caller - "see the journal
+# for the backtrace" - would point at a backtrace nobody enabled. It costs nothing until a panic.
+Environment=RUST_BACKTRACE=1
+# Exit 2 means the daemon is misconfigured, not that it crashed. A restart cannot fix a missing door,
+# so a restart on exit 2 is prevented; it would only loop.
+RestartPreventExitStatus=2
+Restart=on-failure
+RestartSec=2
+
+# No [Install] here on purpose: the sockets are the enabled units, not the service. The first
+# connection starts the daemon, and it may exit when idle with nothing lost.
