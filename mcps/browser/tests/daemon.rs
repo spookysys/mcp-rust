@@ -49,7 +49,7 @@ fn every_page_tool_can_name_its_tab() {
     for tool in page.list_all("tools/list", "tools") {
         let name = tool["name"].as_str().expect("a name");
         // These open a tab, start an app, or open a window of their own, so no tab is theirs to name.
-        if matches!(name, "tabs" | "apps" | "sign_in") {
+        if matches!(name, "tabs" | "apps" | "set_app" | "remove_app" | "sign_in") {
             continue;
         }
         assert!(
@@ -57,6 +57,73 @@ fn every_page_tool_can_name_its_tab() {
             "{name} cannot name its tab"
         );
     }
+}
+
+/// An agent on the page door sets up an app, as the Cockpit page does on the admin door. An app with
+/// no profile named gets a directory of its own. When its program is gone, the list marks it and a
+/// start says so, so the agent can tell the person. Nothing here starts a program.
+#[test]
+fn an_agent_sets_up_an_app_and_hears_when_its_program_is_gone() {
+    let daemon = daemon();
+    let mut page = daemon.connect();
+    page.open();
+    let reply = |page: &mut Conn, name: &str, args| {
+        let text = page.text(name, args);
+        serde_json::from_str::<mcp::Value>(&text).unwrap_or_else(|_| json!({ "error": text }))
+    };
+
+    let refused = reply(&mut page, "set_app", json!({ "name": "probe" }));
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("needs a `binary`"),
+        "{refused}"
+    );
+    let listed = reply(&mut page, "apps", json!({}));
+    assert_eq!(
+        listed["apps"],
+        json!([]),
+        "a refused call must leave no app behind: {listed}"
+    );
+
+    let program = std::env::temp_dir().join(format!("mcp-browser-app-{}", std::process::id()));
+    std::fs::write(&program, "").expect("a stand-in program");
+    let set = reply(
+        &mut page,
+        "set_app",
+        json!({ "name": "probe", "binary": program.display().to_string() }),
+    );
+    assert!(
+        set["profile"]
+            .as_str()
+            .unwrap_or("")
+            .ends_with("browser/apps/probe"),
+        "an app with no profile named gets a directory of its own: {set}"
+    );
+    let listed = reply(&mut page, "apps", json!({}));
+    assert_eq!(listed["apps"][0]["app"], "probe", "{listed}");
+    assert!(listed["apps"][0].get("missing").is_none(), "{listed}");
+
+    std::fs::remove_file(&program).expect("the stand-in program removed");
+    let listed = reply(&mut page, "apps", json!({}));
+    assert_eq!(listed["apps"][0]["missing"], true, "{listed}");
+    let started = reply(
+        &mut page,
+        "apps",
+        json!({ "action": "launch", "app": "probe" }),
+    );
+    assert!(
+        started["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("remove_app"),
+        "{started}"
+    );
+
+    reply(&mut page, "remove_app", json!({ "name": "probe" }));
+    let listed = reply(&mut page, "apps", json!({}));
+    assert_eq!(listed["apps"], json!([]), "{listed}");
 }
 
 /// The admin door serves the browser itself, and nothing that reaches a page.
@@ -206,6 +273,8 @@ fn every_acting_tool_carries_the_consent_rule_and_no_read_does() {
         "handle_dialog",
         "tabs",
         "apps",
+        "set_app",
+        "remove_app",
         "resize",
         "evaluate",
     ] {

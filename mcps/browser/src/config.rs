@@ -1,7 +1,7 @@
 //! The programs this daemon runs, and the settings that decide how.
 //!
 //! One browser, started on the first tool call that needs it and kept for the life of the daemon, and
-//! beside it any number of apps: an Electron or CEF program a person has named on the admin door, such
+//! beside it any number of apps: an Electron or CEF program set up with `set_app` on either door, such
 //! as JLCONE or Spotify, started by name and stopped by name. Every window of every running program is
 //! a tab to the tools, so an agent names one the same way whichever program it belongs to.
 //!
@@ -82,7 +82,7 @@ impl Settings {
         self.apps.get(name).ok_or_else(|| {
             let known: Vec<&str> = self.apps.keys().map(String::as_str).collect();
             if known.is_empty() {
-                format!("there is no app called `{name}`, and none is set up. `set_app` on the admin door adds one.")
+                format!("there is no app called `{name}`, and none is set up. `set_app` adds one.")
             } else {
                 format!(
                     "there is no app called `{name}`. The apps set up are: {}.",

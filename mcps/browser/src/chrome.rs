@@ -107,8 +107,8 @@ impl Chrome {
 
         let mut child = command.spawn().map_err(|e| {
             format!(
-                "cannot start {}: {e}. Set another program with `set_browser` or `set_app` on the \
-                 admin door.",
+                "cannot start {}: {e}. Set another program with `set_app`, or with `set_browser` \
+                 on the admin door.",
                 launch.binary.display()
             )
         })?;

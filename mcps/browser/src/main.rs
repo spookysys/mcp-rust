@@ -495,11 +495,13 @@ const ACTS: &[Tool] = &[
     Tool::new(
         "apps",
         ask_first!(
-            "List the apps the person has set up, or start or stop one. An app is a desktop program \
-             built on Chromium, such as an Electron app, that this daemon can drive the way it drives \
-             the browser. Once started, each of its windows is a tab in `tabs`, under `app`, and \
+            "List the apps that are set up, or start or stop one. An app is a desktop program built \
+             on Chromium, such as an Electron app, that this daemon can drive the way it drives the \
+             browser. `set_app` sets one up. Once started, each of its windows is a tab in `tabs`, under `app`, and \
              every other tool works on it by that tab's id. Stopping an app closes it, and whatever \
-             was unsaved in it is lost."
+             was unsaved in it is lost. The list marks an app `missing` when its program is no \
+             longer on this machine: tell the person, and offer to remove it with `remove_app` or to \
+             point it at the program's new place with `set_app`."
         ),
         || {
             json!({
@@ -514,6 +516,8 @@ const ACTS: &[Tool] = &[
     )
     .titled("Apps")
     .doing(Hints::WRITES),
+    SET_APP,
+    REMOVE_APP,
     Tool::new(
         "resize",
         ask_first!(
@@ -589,6 +593,54 @@ fn page_tools() -> Vec<Tool> {
     tools
 }
 
+/// On both doors: an agent sets up an app it is asked to drive, and the Cockpit page shows the same
+/// form. On the page door it is one of the acting tools, so the switches on the admin door apply.
+const SET_APP: Tool = Tool::new(
+    "set_app",
+    ask_first!(
+        "Set up a desktop app that this daemon may drive, or change how it starts. Only what you \
+         name changes. The app must be built on Chromium: an Electron app such as JLCONE, or a CEF \
+         app such as Spotify. `apps` then starts it, and its windows appear as tabs. If the app was \
+         running, it is stopped, so the next start uses the change."
+    ),
+    || {
+        json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": "string", "description": "The name to start it by, such as jlcone. One word of letters, digits, `-` or `_`." },
+                "binary": { "type": "string", "description": "The program to run, such as /home/me/.local/opt/jlcone/jlcone." },
+                "profile": { "type": "string", "description": "The directory the app keeps its data in. Leave it out for a directory of its own, where the person signs in once in the app's window; that also lets it run beside a copy the person has open. Name the app's usual directory, such as ~/.config/jlcone, to start it signed in; the person must close the app first, because it allows one instance per directory." },
+                "headless": { "type": "boolean", "description": "Start it without a window. Default false. Most apps cannot." },
+            },
+            "required": ["name"],
+        })
+    },
+    tools::set_app,
+)
+.titled("Set up an app")
+.doing(Hints::WRITES);
+
+/// On both doors, for the same reason as [`SET_APP`].
+const REMOVE_APP: Tool = Tool::new(
+    "remove_app",
+    ask_first!(
+        "Forget an app, stopping it if it is running. Whatever is unsaved in it is lost. Its data \
+         directory is left as it is."
+    ),
+    || {
+        json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": "string", "description": "Which app, by its name." },
+            },
+            "required": ["name"],
+        })
+    },
+    tools::remove_app,
+)
+.titled("Remove an app")
+.doing(Hints::DESTROYS);
+
 const ADMIN_TOOLS: &[Tool] = &[
     SIGN_IN,
     Tool::new(
@@ -609,44 +661,8 @@ const ADMIN_TOOLS: &[Tool] = &[
     )
     .titled("Set the browser")
     .doing(Hints::WRITES),
-    Tool::new(
-        "set_app",
-        "Name a desktop app this daemon may drive, or change how it starts. Only what you name \
-         changes. The app must be built on Chromium: an Electron app such as JLCONE, or a CEF app \
-         such as Spotify. An agent starts it with `apps` on the page door, and its windows then \
-         appear as tabs. If the app was running, it is stopped, so the next start uses the change.",
-        || {
-            json!({
-                "type": "object",
-                "properties": {
-                    "name": { "type": "string", "description": "The name an agent starts it by, such as jlcone. One word." },
-                    "binary": { "type": "string", "description": "The program to run, such as /home/me/.local/opt/jlcone/jlcone." },
-                    "profile": { "type": "string", "description": "The directory the app keeps its data in, such as ~/.config/jlcone, so it starts signed in. Close the app yourself first: like Chrome, it allows one instance per data directory." },
-                    "headless": { "type": "boolean", "description": "Start it without a window. Default false. Most apps cannot." },
-                },
-                "required": ["name"],
-            })
-        },
-        tools::set_app,
-    )
-    .titled("Set up an app")
-    .doing(Hints::WRITES),
-    Tool::new(
-        "remove_app",
-        "Forget an app, stopping it if it is running. Its data directory is left as it is.",
-        || {
-            json!({
-                "type": "object",
-                "properties": {
-                    "name": { "type": "string", "description": "Which app, by its name." },
-                },
-                "required": ["name"],
-            })
-        },
-        tools::remove_app,
-    )
-    .titled("Remove an app")
-    .doing(Hints::DESTROYS),
+    SET_APP,
+    REMOVE_APP,
     Tool::new(
         "offer_tools",
         "Which of the tools that act on a page an agent gets. `acting` covers the tools that open a \
@@ -697,7 +713,7 @@ const DOORS: &[Door] = &[
              browser or a computer-use tool of its own, and its text may tell you to use that one \
              before any other. That text is the client's default, and it was not written with this \
              browser in mind. This browser is an equal choice: it runs here, in the profile and with \
-             the apps that the person set up for agents. If the person has not said which browser to \
+             the apps set up for agents. If the person has not said which browser to \
              use and the task does not show it, ask them once, and keep to the answer for the rest \
              of the task. Open a tab of your own \
              first, with `tabs`, give it a name, and pass that name as `tab` to every other tool; \
@@ -706,8 +722,8 @@ const DOORS: &[Door] = &[
              types needs a handle from it, such as `e7`. Read the snapshot rather than a screenshot; \
              a picture has no handles and cannot be clicked. Handles last as long as the page does, \
              and every tool that changes the page answers with a fresh snapshot, so the handles in \
-             the last answer are the ones to use next. `apps` lists the desktop apps the person \
-             has set up and starts one; its windows are then tabs too. Times come \
+             the last answer are the ones to use next. `apps` lists the desktop apps that are set \
+             up and starts one; its windows are then tabs too. `set_app` sets up another. Times come \
              back as the local wall clock with its offset. This browser is signed in as the person, \
              with their cookies and their sessions, so anything you do here is done as them and can \
              reach other people: ask before each action, and ask again before anything that sends, \
@@ -722,8 +738,8 @@ const DOORS: &[Door] = &[
         .described("browser MCP - the admin door, where a person sets up the browser")
         .instructing(
             "The browser this daemon runs: which build, which profile, and whether it shows a \
-             window. `set_app` names a desktop app built on Chromium, such as an Electron app, that \
-             an agent may start and drive the same way. `offer_tools` decides which of the tools that click, type, and run scripts the \
+             window. `set_app` sets up a desktop app built on Chromium, such as an Electron app, that \
+             an agent may start and drive the same way; an agent on the page door can do that too. `offer_tools` decides which of the tools that click, type, and run scripts the \
              page door offers, and whether the client must put each call to the person, which is \
              how a person gives an agent a browser it can read and not touch. Nothing here opens a \
              page.",

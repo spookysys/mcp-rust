@@ -536,6 +536,15 @@ pub fn apps(ctx: &Ctx) -> Result<Out, String> {
             .map_err(|_| format!("`{doing}` needs an `app`, by the name this tool lists"))?;
         match doing {
             "launch" => {
+                let binary = config::settings()?.app(name)?.binary.clone();
+                if !binary.exists() {
+                    return Err(format!(
+                        "{name} is set up to run {}, and that is no longer on this machine. Ask the \
+                         person whether to remove it with `remove_app`, or to point it at the \
+                         program's new place with `set_app`.",
+                        binary.display()
+                    ));
+                }
                 let started = config::launch(name)?;
                 out["did"] = json!(if started {
                     format!("Started {name}. Its windows are in `tabs` now, under `app`: {name}.")
@@ -556,10 +565,22 @@ pub fn apps(ctx: &Ctx) -> Result<Out, String> {
         }
     }
     let up = config::running();
+    // Checked on every call, so a program that was uninstalled or moved shows up the next time
+    // anybody looks, and not only when somebody tries to start it.
     let listed: Vec<Value> = config::settings()?
         .apps
-        .keys()
-        .map(|name| json!({ "app": name, "running": up.contains(name) }))
+        .iter()
+        .map(|(name, app)| {
+            let mut listed = json!({
+                "app": name,
+                "binary": app.binary.display().to_string(),
+                "running": up.contains(name),
+            });
+            if !app.binary.exists() {
+                listed["missing"] = json!(true);
+            }
+            listed
+        })
         .collect();
     out["apps"] = json!(listed);
     out["browser_running"] = json!(up.iter().any(|name| name == config::BROWSER));
@@ -634,12 +655,20 @@ pub fn set_browser(ctx: &Ctx) -> Result<Out, String> {
 /// start uses them.
 pub fn set_app(ctx: &Ctx) -> Result<Out, String> {
     let name = ctx.str("name")?.trim().to_owned();
-    if name.is_empty() || name == config::BROWSER {
+    // The name becomes a directory when no profile is given, so it must not be able to climb out.
+    let word = name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if name.is_empty() || !word || name == config::BROWSER {
         return Err(format!(
-            "`name` must be a word of its own, and not `{}`, which is the browser",
+            "`name` must be one word of letters, digits, `-` or `_`, and not `{}`, which is the \
+             browser",
             config::BROWSER
         ));
     }
+    // A directory of its own, so the app starts beside a copy the person has open rather than
+    // handing over to it. It is under data, because the sign-in in it exists nowhere else.
+    let own = mcp::xdg::data("browser")?.join("apps").join(&name);
     let binary = ctx.opt_str("binary").map(PathBuf::from);
     let profile = ctx.opt_str("profile").map(PathBuf::from);
     let headless = ctx.args.get("headless").and_then(Value::as_bool);
@@ -647,6 +676,13 @@ pub fn set_app(ctx: &Ctx) -> Result<Out, String> {
         && !binary.exists()
     {
         return Err(format!("there is no {} on this machine", binary.display()));
+    }
+    // Checked before anything is saved, so a failed call leaves no app behind that cannot start.
+    if binary.is_none() && config::settings()?.app(&name).is_err() {
+        return Err(format!(
+            "`{name}` is a new app, so it needs a `binary`: the program to run, such as \
+             /home/me/.local/opt/jlcone/jlcone."
+        ));
     }
 
     let settings = config::save(|settings| {
@@ -664,23 +700,14 @@ pub fn set_app(ctx: &Ctx) -> Result<Out, String> {
         if let Some(profile) = profile {
             app.profile = profile;
         }
+        if app.profile.as_os_str().is_empty() {
+            app.profile = own;
+        }
         if let Some(headless) = headless {
             app.headless = headless;
         }
     })?;
     let app = settings.app(&name)?;
-    if app.binary.as_os_str().is_empty() {
-        return Err(format!(
-            "`{name}` has no `binary` yet. Name the program to run, such as \
-             /home/me/.local/opt/jlcone/jlcone."
-        ));
-    }
-    if app.profile.as_os_str().is_empty() {
-        return Err(format!(
-            "`{name}` has no `profile` yet. Name the directory the app keeps its data in, such as \
-             ~/.config/jlcone, so it starts signed in."
-        ));
-    }
     mcp::changed(mcp::STATUS);
     Ok(json!({
         "app": name,
