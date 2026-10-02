@@ -62,8 +62,8 @@ Google. You authorise it once, and the token goes to the keyring.
 ### browser
 
 The `browser` server gives your agent a Chrome window this machine owns, driven over the DevTools
-Protocol. Your agent reads a page as a list of what is on it, each thing with a handle, and it can
-click, type, fill a form, choose in a dropdown, press keys, answer a dialog, run a script, and take a
+Protocol. Your agent reads a page as a list of what is on it, each thing with a handle, including
+what is inside its frames, also frames from other sites, and it can click, type, fill a form, choose in a dropdown, press keys, answer a dialog, run a script, and take a
 screenshot. The window is signed into whatever its profile is signed into, so an agent acting there
 acts as you. On the Browser page in Cockpit you decide which of the acting tools an agent gets, and
 whether Claude Code must ask you before each call.
@@ -71,8 +71,10 @@ whether Claude Code must ask you before each call.
 Every agent that connects shares that one window, and each works in a tab of its own. An agent opens a
 tab, gives it a name, and names it on every call, so two agents in two tabs never move each other off
 a page. Beside the browser, your agent can start a desktop app built on Chromium, such as an Electron
-app or Spotify, once you have named it on the Browser page with its data directory. The app starts
-signed in, and each of its windows is a tab like any other.
+app or Spotify. The agent sets the app up with `set_app`, or you do it on the Browser page, and each
+of its windows is a tab like any other. Name the app's own data directory and it starts signed in;
+leave it out and the app gets a directory of its own, where you sign in once. An app whose program
+has gone is marked as missing, so the agent can ask you whether to remove it.
 
 When a site refuses an automated browser, `sign_in` opens a plain window on the same profile, with
 nothing attached, so you sign in by hand and the agent carries on with the session you made.

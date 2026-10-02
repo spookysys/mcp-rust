@@ -80,8 +80,8 @@ connects to a socket directly, with no `ncat`, and by convention to the `admin` 
 - `mcps/teamup/` - calendars on Teamup, addressed by calendar key. Nothing is mirrored either. Teamup
   asks two things of every request: an API key, which is a secret in the keyring, and one calendar key
   per calendar, which is a setting because every tool call is addressed by it.
-- `mcps/browser/` - one Chrome window this machine owns, and beside it the desktop apps a person has
-  named, all driven over the DevTools Protocol. It is the one backend here that runs other programs,
+- `mcps/browser/` - one Chrome window this machine owns, and beside it the desktop apps that are set
+  up, all driven over the DevTools Protocol. It is the one backend here that runs other programs,
   so it also owns their lives: see *A browser is a process* below.
 - `mcps/mediacaption/` - captions for media files: prepared with ffmpeg, asked of a multimodal model
   at a provider, kept in SQLite by content hash, so a client can delete the file once the daemon
