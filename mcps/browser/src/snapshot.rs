@@ -16,10 +16,11 @@
 //! honest answer: the button that handle named is gone.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use mcp::{Value, json};
 
-use crate::cdp::Tab;
+use crate::cdp::{Frame, Tab};
 
 /// What one handle points at.
 #[derive(Clone)]
@@ -29,7 +30,12 @@ pub struct Target {
     /// What the element was, for an error message when it has since gone.
     pub role: String,
     pub name: String,
+    /// The frame that the element is in, or `None` when it is in the page.
+    pub frame: Option<Arc<Frame>>,
 }
+
+/// The frames of a page by their number. The page itself is the first, and is `None`.
+type Frames = Vec<Option<Arc<Frame>>>;
 
 /// The handles the last snapshot handed out.
 pub type Refs = HashMap<String, Target>;
@@ -66,8 +72,8 @@ fn structural(role: &str) -> bool {
 
 /// Read the page and write it out.
 pub fn take(tab: &Tab, depth: Option<usize>) -> Result<Snapshot, String> {
-    let nodes = whole_tree(tab)?;
-    let (text, refs) = render(&nodes, depth)?;
+    let (nodes, frames) = whole_tree(tab)?;
+    let (text, refs) = render(&nodes, depth, &frames)?;
 
     let about = tab.page(
         "Runtime.evaluate",
@@ -112,7 +118,14 @@ pub fn shorten(text: &mut String, limit: usize) -> usize {
 ///
 /// Split from [`take`] because this is the part with the judgment in it and no browser: given the same
 /// nodes it gives the same page, so the rules above can be tested against a tree written out by hand.
-pub fn render(nodes: &[Value], depth: Option<usize>) -> Result<(String, Refs), String> {
+///
+/// `frames` holds the frames by their number. A node whose id carries no frame number is in the
+/// page.
+pub fn render(
+    nodes: &[Value],
+    depth: Option<usize>,
+    frames: &[Option<Arc<Frame>>],
+) -> Result<(String, Refs), String> {
     let by_id: HashMap<&str, &Value> = nodes
         .iter()
         .filter_map(|node| Some((node.get("nodeId")?.as_str()?, node)))
@@ -125,6 +138,7 @@ pub fn render(nodes: &[Value], depth: Option<usize>) -> Result<(String, Refs), S
     let mut out = Writing {
         by_id,
         named: element_names(nodes),
+        frames,
         refs: Refs::new(),
         lines: Vec::new(),
         next: 0,
@@ -167,32 +181,30 @@ fn element_names(nodes: &[Value]) -> std::collections::HashSet<String> {
         .collect()
 }
 
-/// The page's accessibility tree with every frame inside it spliced in.
+/// The page's accessibility tree with every frame inside it spliced in, and the frames by number.
 ///
 /// Chrome answers `getFullAXTree` for one frame at a time. A page built out of iframes would
 /// otherwise come out as a single line reading `Iframe` with nothing under it, which is what Cockpit
-/// looks like, and any other console that puts its real content in a frame.
+/// looks like, and any other console that puts its real content in a frame. A frame from another
+/// site is asked through a session of its own; see [`Frame`]. Chrome gives such a session only for
+/// the frames of the tab itself, so a frame from a third site inside one stays an `Iframe` line.
 ///
 /// Node ids are numbered per frame, so each frame's are renamed with that frame's number before they
 /// are merged. Two frames would otherwise both claim a node called "3", and the walk would follow the
 /// wrong one.
-fn whole_tree(tab: &Tab) -> Result<Vec<Value>, String> {
-    // What is left to fetch: a frame, and the renamed id of the iframe node it belongs under. The
-    // page itself is the first, and belongs under nothing.
-    let mut todo: Vec<(Option<String>, Option<String>)> = vec![(None, None)];
+fn whole_tree(tab: &Tab) -> Result<(Vec<Value>, Frames), String> {
+    // What is left to read: a frame with the renamed id of the iframe node it belongs under. The page
+    // itself is the first, and belongs under nothing.
+    let mut todo: Vec<(Option<Arc<Frame>>, Option<String>, Value)> = vec![(None, None, json!({}))];
     let mut all: Vec<Value> = Vec::new();
-    let mut frames = 0;
+    let mut frames = Frames::new();
 
-    while let Some((frame, under)) = todo.pop() {
+    while let Some((frame, under, params)) = todo.pop() {
         // A page cannot go on nesting for ever, and one that tries is not worth following down.
-        if frames >= 25 {
+        if frames.len() >= 25 {
             break;
         }
-        let mut params = json!({});
-        if let Some(id) = &frame {
-            params["frameId"] = json!(id);
-        }
-        let tree = match tab.page("Accessibility.getFullAXTree", params) {
+        let tree = match tab.inside(frame.as_deref(), "Accessibility.getFullAXTree", params) {
             Ok(tree) => tree,
             // A frame that has gone since we saw it, or one Chrome will not read, costs that frame
             // and not the page. The iframe line stays, with nothing under it.
@@ -203,8 +215,8 @@ fn whole_tree(tab: &Tab) -> Result<Vec<Value>, String> {
             .get("nodes")
             .and_then(Value::as_array)
             .ok_or("Chrome returned no accessibility tree for this page")?;
-        let tag = format!("f{frames}");
-        frames += 1;
+        let tag = format!("f{}", frames.len());
+        frames.push(frame.clone());
 
         for node in nodes {
             let mut node = renamed(node, &tag);
@@ -224,21 +236,23 @@ fn whole_tree(tab: &Tab) -> Result<Vec<Value>, String> {
             // is in the accessibility tree, so the DOM is asked.
             if text(&node, "/role/value").eq_ignore_ascii_case("iframe")
                 && let Some(backend) = node.get("backendDOMNodeId").and_then(Value::as_i64)
-                && let Ok(described) = tab.page(
+                && let Ok(described) = tab.inside(
+                    frame.as_deref(),
                     "DOM.describeNode",
                     json!({ "backendNodeId": backend, "depth": 0 }),
                 )
-                && let Some(inside) = described.pointer("/node/frameId").and_then(Value::as_str)
+                && let Some(id) = described.pointer("/node/frameId").and_then(Value::as_str)
             {
                 todo.push((
-                    Some(inside.to_owned()),
+                    Some(tab.frame(id, frame.clone(), backend)),
                     node["nodeId"].as_str().map(str::to_owned),
+                    json!({ "frameId": id }),
                 ));
             }
             all.push(node);
         }
     }
-    Ok(all)
+    Ok((all, frames))
 }
 
 /// One node with its ids prefixed, so ids from two frames cannot collide.
@@ -261,6 +275,7 @@ fn renamed(node: &Value, tag: &str) -> Value {
 struct Writing<'a> {
     by_id: HashMap<&'a str, &'a Value>,
     named: std::collections::HashSet<String>,
+    frames: &'a [Option<Arc<Frame>>],
     refs: Refs,
     lines: Vec<String>,
     next: u32,
@@ -268,6 +283,18 @@ struct Writing<'a> {
 }
 
 impl Writing<'_> {
+    /// The frame that a node is in. [`whole_tree`] puts the frame's number at the start of each node
+    /// id, as `f2:17`.
+    fn frame_of(&self, node: &Value) -> Option<Arc<Frame>> {
+        let number: usize = text(node, "/nodeId")
+            .strip_prefix('f')?
+            .split(':')
+            .next()?
+            .parse()
+            .ok()?;
+        self.frames.get(number)?.clone()
+    }
+
     /// Write one node and everything under it.
     fn walk(&mut self, node: &Value, indent: usize) {
         let role = text(node, "/role/value");
@@ -308,6 +335,7 @@ impl Writing<'_> {
                         backend_id: id,
                         role: role.clone(),
                         name: name.trim().to_owned(),
+                        frame: self.frame_of(node),
                     },
                 );
             }
@@ -425,7 +453,7 @@ mod tests {
     }
 
     fn page(nodes: &[Value]) -> (String, Refs) {
-        render(nodes, None).expect("a rendering")
+        render(nodes, None, &[]).expect("a rendering")
     }
 
     /// A wrapper with no meaning is left out, and what is inside it moves up to where the wrapper was.
@@ -551,9 +579,9 @@ mod tests {
             node("3", Some("2"), "group", "Details", &["4"]),
             node("4", Some("3"), "textbox", "Email", &[]),
         ];
-        let (deep, _) = render(&nodes, None).expect("the whole page");
+        let (deep, _) = render(&nodes, None, &[]).expect("the whole page");
         assert!(deep.contains("textbox"), "{deep}");
-        let (shallow, _) = render(&nodes, Some(1)).expect("one level");
+        let (shallow, _) = render(&nodes, Some(1), &[]).expect("one level");
         assert!(shallow.contains("form"), "{shallow}");
         assert!(!shallow.contains("textbox"), "{shallow}");
     }

@@ -414,6 +414,8 @@ mod site {
 <button onclick='alert(\"Are you sure?\")'>Ask</button>\
 <a href='/second'>Go to the second page</a>\
 <iframe src='/inner' title='The inner page'></iframe>\
+<iframe id=other title='The other site'></iframe>\
+<script>other.src = 'http://localhost:' + location.port + '/other'</script>\
 <p id=slow></p>\
 <script>setTimeout(() => document.getElementById('slow').textContent = 'Ready now', 300)</script>";
 
@@ -421,8 +423,14 @@ mod site {
 
     /// What the first page puts in an iframe. A console that keeps its real content in a frame is
     /// ordinary - Cockpit is one - and a snapshot that stops at the frame shows none of it.
-    const INNER: &str =
-        "<title>Inner</title><h2>Inside the frame</h2><button>Inner button</button>";
+    const INNER: &str = "<title>Inner</title><h2>Inside the frame</h2>\
+<button onclick='this.textContent=\"Pressed in the frame\"'>Inner button</button>";
+
+    /// What the first page puts in an iframe from another site. The page is on `127.0.0.1` and this
+    /// frame on `localhost`, which Chrome counts as two sites, so it runs the frame in a process of
+    /// its own. Cookie banners, payment fields, and embedded forms are frames like this one.
+    const OTHER: &str = "<title>Other</title><h2>Inside the other site</h2>\
+<button onclick='this.textContent=\"Pressed in the other site\"'>Other button</button>";
 
     /// Start the server and answer with the address to open.
     pub fn start() -> String {
@@ -445,6 +453,7 @@ mod site {
         let (status, body) = match path {
             "/second" => ("200 OK", SECOND),
             "/inner" => ("200 OK", INNER),
+            "/other" => ("200 OK", OTHER),
             // Asked for by the image on the first page, and refused, so there is one request that
             // failed and one that did not.
             "/missing.png" => ("404 Not Found", ""),
@@ -494,6 +503,40 @@ fn the_tools_that_need_a_real_site_work_against_one() {
     assert!(
         framed.contains(r#"- button "Inner button""#),
         "an element inside a frame needs a handle like any other:\n{framed}"
+    );
+    assert!(
+        framed.contains(r#"- button "Other button""#),
+        "a frame from another site is missing from the snapshot:\n{framed}"
+    );
+    // A click in a frame lands on the frame's button. The button's place comes in the frame's own
+    // terms, so a click that was not moved by where the iframe sits would hit the page around it.
+    let pressed = answer(
+        &mut page,
+        "click",
+        json!({ "ref": handle(framed, r#"- button "Inner button""#) }),
+    );
+    assert!(
+        pressed["page"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Pressed in the frame"),
+        "a click in a frame did not reach its button:\n{pressed}"
+    );
+    let framed = pressed["page"].as_str().expect("the page");
+
+    // A click inside it lands on its button. Chrome gives the button's place in the frame's own terms,
+    // so a click that was not moved by where the iframe sits would hit the page around it.
+    let pressed = answer(
+        &mut page,
+        "click",
+        json!({ "ref": handle(framed, r#"- button "Other button""#) }),
+    );
+    assert!(
+        pressed["page"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Pressed in the other site"),
+        "a click in a frame from another site did not reach its button:\n{pressed}"
     );
 
     // `wait_for` returns when the text arrives, rather than after the whole wait.

@@ -15,7 +15,8 @@
 //! does not, which is the whole of the difference. Several tabs can be attached at once, each with its
 //! own session, and an event Chrome sends about a tab carries that session too, so the reader files it
 //! under the tab it belongs to. That is what lets two agents work in two tabs at the same time without
-//! one reading the other's console.
+//! one reading the other's console. A frame from another site inside a tab has a session of its own
+//! too; see [`Frame`].
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -93,6 +94,9 @@ pub struct Events {
     /// The file input behind the chooser the page last opened, by Chrome's id for the element. Only
     /// set while `upload` intercepts the chooser; see [`crate::act::upload`].
     chooser: Mutex<Option<i64>>,
+    /// The session Chrome attached each frame from another site with, by the frame's id. Chrome
+    /// attaches them on its own because [`Cdp::attach`] asks it to, and says so with an event.
+    frames: Mutex<HashMap<String, String>>,
     /// Chrome's id for the page load these records belong to, so one load is cleared for once and
     /// not twice. See [`Events::starting`].
     loader: Mutex<String>,
@@ -196,6 +200,14 @@ impl Events {
                 .to_owned()
         };
         match method {
+            "Target.attachedToTarget" if text("/targetInfo/type") == "iframe" => {
+                hold(&self.frames, "the frames from other sites")
+                    .insert(text("/targetInfo/targetId"), text("/sessionId"));
+            }
+            "Target.detachedFromTarget" => {
+                let session = text("/sessionId");
+                hold(&self.frames, "the frames from other sites").retain(|_, s| *s != session);
+            }
             // Only the main frame counts. A page full of iframes navigates them constantly, and
             // clearing the records for each one would empty them while the person watched.
             "Page.frameNavigated" if params.pointer("/frame/parentId").is_none() => {
@@ -345,6 +357,21 @@ pub struct Tab {
     pub refs: Mutex<Refs>,
 }
 
+/// A frame inside a tab: what an iframe shows.
+///
+/// An element in a frame gives its place in the frame's own terms, so a point inside it is moved by
+/// where its iframe sits in the page before the mouse goes there. A frame from the same site is
+/// reached through the session of the page around it. Chrome runs a frame from another site in a
+/// process of its own, and that one is reached through a session of its own. Chrome makes that
+/// session and ends it, so a handle into a frame that has gone fails with Chrome's words for that.
+pub struct Frame {
+    session: String,
+    /// The frame this one sits in, or `None` when it sits in the page.
+    pub parent: Option<Arc<Frame>>,
+    /// The iframe element that holds this frame, as its parent knows it.
+    pub iframe: i64,
+}
+
 impl Cdp {
     /// Open the connection and start the one thread that reads it.
     pub fn connect(host: &str, port: u16, path: &str) -> Result<Cdp, String> {
@@ -452,17 +479,25 @@ impl Cdp {
         ] {
             tab.page(switch, json!({}))?;
         }
+        // Chrome keeps a frame from another site out of the target list unless the page asks to be
+        // given its frames. Then it attaches each one, and `Events` records the session.
+        tab.page(
+            "Target.setAutoAttach",
+            json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true }),
+        )?;
         Ok(tab)
     }
 
-    fn send(&self, method: &str, params: Value, session: Option<&Tab>) -> Result<Value, String> {
+    /// Send a command, to the browser or through a session of `tab`. A dialog in that tab ends the
+    /// wait, whichever of its sessions the command went to.
+    fn send(&self, method: &str, params: Value, to: Option<(&Tab, &str)>) -> Result<Value, String> {
         if !self.alive() {
             return Err("the browser is not running any more".to_owned());
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let mut message = json!({ "id": id, "method": method, "params": params });
-        if let Some(tab) = session {
-            message["sessionId"] = json!(tab.session);
+        if let Some((_, session)) = to {
+            message["sessionId"] = json!(session);
         }
 
         // The waiter is registered before the command goes out. Registering after would lose the
@@ -486,7 +521,7 @@ impl Cdp {
                 }
                 Err(RecvTimeoutError::Timeout) => {}
             }
-            if method != UNBLOCK && session.is_some_and(|tab| tab.events.dialog().is_some()) {
+            if method != UNBLOCK && to.is_some_and(|(tab, _)| tab.events.dialog().is_some()) {
                 // The command went out and the page put a dialog up in front of it. There is nothing
                 // to report about the command itself, and the dialog is reported by whoever asked.
                 hold(&self.waiting, "the waiting commands").remove(&id);
@@ -520,6 +555,16 @@ impl Tab {
     /// fail with a timeout, which says nothing about what is wrong. So a dialog that is already open
     /// is refused here, at once, with the message that tells a caller what to do about it.
     pub fn page(&self, method: &str, params: Value) -> Result<Value, String> {
+        self.inside(None, method, params)
+    }
+
+    /// Send a command to the page, or to a frame inside it.
+    pub fn inside(
+        &self,
+        frame: Option<&Frame>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, String> {
         if self.gone() {
             return Err(format!(
                 "the tab `{}` has been closed. List the tabs and work in one that is open.",
@@ -535,7 +580,49 @@ impl Tab {
                 waiting.kind, waiting.message
             ));
         }
-        self.cdp.send(method, params, Some(self))
+        let session = frame.map_or(&self.session, |frame| &frame.session);
+        self.cdp.send(method, params, Some((self, session)))
+    }
+
+    /// The frame with Chrome's id `id`, shown by the iframe element `iframe` inside `parent`.
+    pub fn frame(&self, id: &str, parent: Option<Arc<Frame>>, iframe: i64) -> Arc<Frame> {
+        let own = hold(&self.events.frames, "the frames from other sites")
+            .get(id)
+            .cloned();
+        let session = own.unwrap_or_else(|| {
+            parent
+                .as_ref()
+                .map_or(&self.session, |parent| &parent.session)
+                .clone()
+        });
+        Arc::new(Frame {
+            session,
+            parent,
+            iframe,
+        })
+    }
+
+    /// Where the top left corner of a frame is in the page. A point that a frame gives in its own
+    /// terms is moved by this before the mouse goes there.
+    pub fn offset(&self, frame: Option<&Frame>) -> Result<(f64, f64), String> {
+        let Some(frame) = frame else {
+            return Ok((0.0, 0.0));
+        };
+        let parent = frame.parent.as_deref();
+        let model = self.inside(
+            parent,
+            "DOM.getBoxModel",
+            json!({ "backendNodeId": frame.iframe }),
+        )?;
+        // The content box is inside the iframe's border and padding, where the frame's own page starts.
+        let at = |i: usize| {
+            model
+                .pointer(&format!("/model/content/{i}"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0)
+        };
+        let (x, y) = self.offset(parent)?;
+        Ok((x + at(0), y + at(1)))
     }
 
     /// True once Chrome has let go of this tab, which is what closing it does.

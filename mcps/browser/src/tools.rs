@@ -434,7 +434,8 @@ pub fn evaluate(ctx: &Ctx) -> Result<Out, String> {
     let said = match &handle {
         Some(handle) => {
             let target = act::resolve(&tab.refs(), handle)?;
-            let resolved = tab.page(
+            let resolved = tab.inside(
+                target.frame.as_deref(),
                 "DOM.resolveNode",
                 json!({ "backendNodeId": target.backend_id }),
             )?;
@@ -442,7 +443,8 @@ pub fn evaluate(ctx: &Ctx) -> Result<Out, String> {
                 .pointer("/object/objectId")
                 .and_then(Value::as_str)
                 .ok_or("that element is not on the page any more")?;
-            tab.page(
+            tab.inside(
+                target.frame.as_deref(),
                 "Runtime.callFunctionOn",
                 json!({
                     "objectId": object_id,

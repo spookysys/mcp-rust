@@ -70,7 +70,8 @@ pub fn resolve(refs: &Refs, handle: &str) -> Result<Target, String> {
 /// Get hold of the element in the page, so a function can run on it.
 fn object(tab: &Tab, target: &Target) -> Result<String, String> {
     let resolved = tab
-        .page(
+        .inside(
+            target.frame.as_deref(),
             "DOM.resolveNode",
             json!({ "backendNodeId": target.backend_id }),
         )
@@ -96,7 +97,8 @@ fn object(tab: &Tab, target: &Target) -> Result<String, String> {
 fn ready(tab: &Tab, target: &Target, object_id: &str) -> Result<(f64, f64), String> {
     // Asked for once, before the waiting starts: an element below the fold is the ordinary case, not
     // something that will fix itself if we watch it.
-    let _ = tab.page(
+    let _ = tab.inside(
+        target.frame.as_deref(),
         "DOM.scrollIntoViewIfNeeded",
         json!({ "backendNodeId": target.backend_id }),
     );
@@ -104,7 +106,8 @@ fn ready(tab: &Tab, target: &Target, object_id: &str) -> Result<(f64, f64), Stri
     let deadline = Instant::now() + PATIENCE;
     let mut last = "it never became ready".to_owned();
     loop {
-        let said = tab.page(
+        let said = tab.inside(
+            target.frame.as_deref(),
             "Runtime.callFunctionOn",
             json!({
                 "objectId": object_id,
@@ -115,7 +118,9 @@ fn ready(tab: &Tab, target: &Target, object_id: &str) -> Result<(f64, f64), Stri
         let verdict = said.pointer("/result/value").unwrap_or(&Value::Null);
         if verdict.get("ready").and_then(Value::as_bool) == Some(true) {
             let at = |key: &str| verdict.get(key).and_then(Value::as_f64).unwrap_or(0.0);
-            return Ok((at("x"), at("y")));
+            // The page answers in the terms of its own frame, and the mouse goes to the whole page.
+            let (left, top) = tab.offset(target.frame.as_deref())?;
+            return Ok((left + at("x"), top + at("y")));
         }
         // An element that has left the page will not come back, so waiting for it is waiting for
         // nothing. Say so at once, and say what to do about it.
@@ -224,10 +229,15 @@ pub fn upload(tab: &Tab, target: &Target, paths: &[String]) -> Result<(), String
 pub fn fill(tab: &Tab, target: &Target, text: &str, keep: bool) -> Result<(), String> {
     let object_id = object(tab, target)?;
     ready(tab, target, &object_id)?;
-    tab.page("DOM.focus", json!({ "backendNodeId": target.backend_id }))?;
+    tab.inside(
+        target.frame.as_deref(),
+        "DOM.focus",
+        json!({ "backendNodeId": target.backend_id }),
+    )?;
     if !keep {
         // Select everything in the field, so the text about to arrive replaces it.
-        tab.page(
+        tab.inside(
+            target.frame.as_deref(),
             "Runtime.callFunctionOn",
             json!({
                 "objectId": object_id,
@@ -250,7 +260,8 @@ pub fn fill(tab: &Tab, target: &Target, text: &str, keep: bool) -> Result<(), St
 /// listening for that.
 pub fn choose(tab: &Tab, target: &Target, wanted: &[String]) -> Result<Vec<String>, String> {
     let object_id = object(tab, target)?;
-    let said = tab.page(
+    let said = tab.inside(
+            target.frame.as_deref(),
         "Runtime.callFunctionOn",
         json!({
             "objectId": object_id,
