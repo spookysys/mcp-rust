@@ -381,6 +381,7 @@ const ACTS: &[Tool] = &[
             json!({
                 "type": "object",
                 "properties": {
+                    "tab": tab_arg(),
                     "ref": ref_arg(),
                     "paths": {
                         "type": "array",

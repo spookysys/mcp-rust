@@ -37,6 +37,28 @@ fn the_page_door_lists_the_reads_before_the_writes() {
     assert!(names.contains(&"evaluate".to_owned()), "{names:?}");
 }
 
+/// Each tool that works on a page takes `tab`. Other agents share the browser, and a call that names
+/// no tab is refused while several are open, so a tool without the argument fails for every caller.
+/// `upload` was without it once.
+#[test]
+fn every_page_tool_can_name_its_tab() {
+    let daemon = daemon();
+    let mut page = daemon.connect();
+    page.open();
+
+    for tool in page.list_all("tools/list", "tools") {
+        let name = tool["name"].as_str().expect("a name");
+        // These open a tab, start an app, or open a window of their own, so no tab is theirs to name.
+        if matches!(name, "tabs" | "apps" | "sign_in") {
+            continue;
+        }
+        assert!(
+            tool["inputSchema"]["properties"].get("tab").is_some(),
+            "{name} cannot name its tab"
+        );
+    }
+}
+
 /// The admin door serves the browser itself, and nothing that reaches a page.
 #[test]
 fn the_admin_door_sets_up_the_browser_and_reaches_no_page() {
