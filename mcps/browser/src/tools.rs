@@ -30,6 +30,10 @@ use crate::snapshot;
 /// ever, because a page that never finishes loading is common and is still worth reading.
 const SETTLE: Duration = Duration::from_secs(5);
 
+/// The most of the page, in bytes, that one answer carries: about ten thousand tokens. A caller who
+/// needs a part beyond it uses `find`, or `depth` for a shorter outline.
+const PAGE_LIMIT: usize = 40_000;
+
 /// The tab a call is about, by the `tab` argument every page tool takes.
 fn tab(ctx: &Ctx) -> Result<Arc<Tab>, String> {
     config::tab(ctx.opt_str("tab"))
@@ -762,8 +766,9 @@ fn described(tab: &Tab, depth: Option<usize>, did: Option<String>) -> Result<Out
     }
 
     settle(tab);
-    let shot = snapshot::take(tab, depth)?;
+    let mut shot = snapshot::take(tab, depth)?;
     *tab.refs() = shot.refs;
+    let dropped = snapshot::shorten(&mut shot.text, PAGE_LIMIT);
 
     let mut out = json!({
         "tab": tab.target,
@@ -776,6 +781,12 @@ fn described(tab: &Tab, depth: Option<usize>, did: Option<String>) -> Result<Out
     });
     if let Some(did) = did {
         out["did"] = json!(did);
+    }
+    if dropped > 0 {
+        out["cut"] = json!(format!(
+            "The page goes on for {dropped} more lines. Their handles work. `find` searches the \
+             whole page, and `depth` gives a shorter outline."
+        ));
     }
     Ok(out.into())
 }

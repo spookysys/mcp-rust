@@ -89,6 +89,25 @@ pub fn take(tab: &Tab, depth: Option<usize>) -> Result<Snapshot, String> {
     })
 }
 
+/// Cut a written page to at most `limit` bytes, at the end of a line, and say how many lines went.
+///
+/// Every action answers with the page, and a large site writes out to several hundred thousand
+/// bytes, so without a limit each click there costs tens of thousands of tokens. The handles of the
+/// lines that went still work, and `find` still searches them, because only the answer is cut.
+pub fn shorten(text: &mut String, limit: usize) -> usize {
+    if text.len() <= limit {
+        return 0;
+    }
+    let mut end = limit;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let cut = text[..end].rfind('\n').unwrap_or(end);
+    let dropped = text[cut..].matches('\n').count().max(1);
+    text.truncate(cut);
+    dropped
+}
+
 /// Turn Chrome's accessibility nodes into the written page and its handles.
 ///
 /// Split from [`take`] because this is the part with the judgment in it and no browser: given the same
@@ -369,6 +388,23 @@ fn text(node: &Value, path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A long page is cut after the last whole line that fits, and the answer counts what went.
+    #[test]
+    fn a_long_page_is_cut_at_a_line_and_says_how_much_went() {
+        let mut page = "- one\n- two\n- three\n- four".to_owned();
+        assert_eq!(shorten(&mut page, 14), 2);
+        assert_eq!(page, "- one\n- two");
+
+        let mut short = "- one".to_owned();
+        assert_eq!(shorten(&mut short, 100), 0);
+        assert_eq!(short, "- one");
+
+        // A limit inside a character of more than one byte must not split it.
+        let mut wide = "- \u{e6}\u{f8}\u{e5}".to_owned();
+        assert_eq!(shorten(&mut wide, 4), 1);
+        assert_eq!(wide, "- \u{e6}");
+    }
 
     /// One accessibility node, written the short way. Chrome's own shape is deep and repetitive, and a
     /// test that spelled it out in full would be about the shape rather than about the rules.
