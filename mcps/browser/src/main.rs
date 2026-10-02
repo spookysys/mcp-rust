@@ -704,6 +704,11 @@ const ADMIN_TOOLS: &[Tool] = &[
     .confirming(),
 ];
 
+// A tool that changes the work of the agent that calls it goes on the page door. A tool that
+// changes the browser for everyone who shares it goes on the admin door: `set_browser` and
+// `stop_browser` close every agent's tabs, and `offer_tools` decides what every agent gets.
+// `resize` is the exception we accept: it saves the size for the next browser too.
+//
 // `described` is the line systemd shows; `instructing` is what the model is told on connecting.
 const DOORS: &[Door] = &[
     Door::asking(None, page_tools)
