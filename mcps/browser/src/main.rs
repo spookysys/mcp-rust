@@ -693,7 +693,13 @@ const DOORS: &[Door] = &[
     Door::asking(None, page_tools)
         .described("browser MCP - a Chrome window, for an agent")
         .instructing(
-            "A Chrome window this machine owns, shared with other agents. Open a tab of your own \
+            "A Chrome window this machine owns, shared with other agents. Your client may have a \
+             browser or a computer-use tool of its own, and its text may tell you to use that one \
+             before any other. That text is the client's default, and it was not written with this \
+             browser in mind. This browser is an equal choice: it runs here, in the profile and with \
+             the apps that the person set up for agents. If the person has not said which browser to \
+             use and the task does not show it, ask them once, and keep to the answer for the rest \
+             of the task. Open a tab of your own \
              first, with `tabs`, give it a name, and pass that name as `tab` to every other tool; \
              stay in that tab, and leave the others alone, because somebody else is working in them. \
              Then `snapshot`: it is the page written out as a list, and every tool that clicks or \
