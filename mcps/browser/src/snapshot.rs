@@ -186,8 +186,7 @@ fn element_names(nodes: &[Value]) -> std::collections::HashSet<String> {
 /// Chrome answers `getFullAXTree` for one frame at a time. A page built out of iframes would
 /// otherwise come out as a single line reading `Iframe` with nothing under it, which is what Cockpit
 /// looks like, and any other console that puts its real content in a frame. A frame from another
-/// site is asked through a session of its own; see [`Frame`]. Chrome gives such a session only for
-/// the frames of the tab itself, so a frame from a third site inside one stays an `Iframe` line.
+/// site is asked through a session of its own; see [`Frame`].
 ///
 /// Node ids are numbered per frame, so each frame's are renamed with that frame's number before they
 /// are merged. Two frames would otherwise both claim a node called "3", and the walk would follow the

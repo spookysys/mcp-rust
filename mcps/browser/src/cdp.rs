@@ -18,7 +18,7 @@
 //! one reading the other's console. A frame from another site inside a tab has a session of its own
 //! too; see [`Frame`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -97,6 +97,9 @@ pub struct Events {
     /// The session Chrome attached each frame from another site with, by the frame's id. Chrome
     /// attaches them on its own because [`Cdp::attach`] asks it to, and says so with an event.
     frames: Mutex<HashMap<String, String>>,
+    /// The sessions of frames from other sites that have asked Chrome for their own such frames.
+    /// Each asks once, at the first snapshot that reads it.
+    asked: Mutex<HashSet<String>>,
     /// Chrome's id for the page load these records belong to, so one load is cleared for once and
     /// not twice. See [`Events::starting`].
     loader: Mutex<String>,
@@ -207,6 +210,7 @@ impl Events {
             "Target.detachedFromTarget" => {
                 let session = text("/sessionId");
                 hold(&self.frames, "the frames from other sites").retain(|_, s| *s != session);
+                hold(&self.asked, "the frames that asked").remove(&session);
             }
             // Only the main frame counts. A page full of iframes navigates them constantly, and
             // clearing the records for each one would empty them while the person watched.
@@ -404,6 +408,19 @@ impl Cdp {
                     let tab = hold(&tabs, "the attached tabs").get(session).cloned();
                     if let Some(tab) = tab {
                         tab.record(method, params);
+                        // A frame from another site reports on a session of its own: a file
+                        // chooser it opens, and the frames from other sites inside it. What it
+                        // reports belongs to the tab it is in.
+                        let child = params.get("sessionId").and_then(Value::as_str);
+                        match (method, child) {
+                            ("Target.attachedToTarget", Some(child)) => {
+                                hold(&tabs, "the attached tabs").insert(child.to_owned(), tab);
+                            }
+                            ("Target.detachedFromTarget", Some(child)) => {
+                                hold(&tabs, "the attached tabs").remove(child);
+                            }
+                            _ => {}
+                        }
                     }
                 } else if method == "Target.detachedFromTarget"
                     && let Some(session) = params.get("sessionId").and_then(Value::as_str)
@@ -589,6 +606,22 @@ impl Tab {
         let own = hold(&self.events.frames, "the frames from other sites")
             .get(id)
             .cloned();
+        // A frame from another site asks for the frames from other sites inside it, as the tab did
+        // in `Cdp::attach`. Chrome attaches those before it answers, so the next level of the
+        // snapshot finds them. It also turns on its page events, because Chrome reports a file
+        // chooser that the frame opens only there.
+        if let Some(session) = &own
+            && hold(&self.events.asked, "the frames that asked").insert(session.clone())
+        {
+            let _ = self
+                .cdp
+                .send("Page.enable", json!({}), Some((self, session)));
+            let _ = self.cdp.send(
+                "Target.setAutoAttach",
+                json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true }),
+                Some((self, session)),
+            );
+        }
         let session = own.unwrap_or_else(|| {
             parent
                 .as_ref()
@@ -638,9 +671,10 @@ impl Tab {
 
 impl Drop for Tab {
     fn drop(&mut self) {
-        // Nobody holds this tab any more, so its records can go. The tab itself stays open in the
-        // browser; a person may be looking at it.
-        hold(&self.cdp.attached, "the attached tabs").remove(&self.session);
+        // Nobody holds this tab any more, so its records can go, with the sessions of its frames.
+        // The tab itself stays open in the browser; a person may be looking at it.
+        hold(&self.cdp.attached, "the attached tabs")
+            .retain(|_, events| !Arc::ptr_eq(events, &self.events));
     }
 }
 

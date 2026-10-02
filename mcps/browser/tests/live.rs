@@ -430,18 +430,33 @@ mod site {
     /// frame on `localhost`, which Chrome counts as two sites, so it runs the frame in a process of
     /// its own. Cookie banners, payment fields, and embedded forms are frames like this one.
     const OTHER: &str = "<title>Other</title><h2>Inside the other site</h2>\
-<button onclick='this.textContent=\"Pressed in the other site\"'>Other button</button>";
+<button onclick='this.textContent=\"Pressed in the other site\"'>Other button</button>\
+<label>Attachment <input type=file onchange='this.labels[0].firstChild.textContent=\
+\"Attached \"+this.files[0].name'></label>\
+<button onclick='this.textContent=confirm(\"From the other site\")?\"Confirmed\":\"Refused\"'>\
+Other ask</button>\
+<iframe id=third title='The third site'></iframe>\
+<script>third.src = 'http://127.0.0.2:' + location.port + '/third'</script>";
+
+    /// What the frame from another site puts in a frame from a third site, on `127.0.0.2`. Chrome
+    /// runs it in a process of its own too, one more level down.
+    const THIRD: &str = "<title>Third</title><h2>Inside the third site</h2>";
 
     /// Start the server and answer with the address to open.
+    ///
+    /// It also answers on `127.0.0.2` at the same port, which Chrome counts as a third site.
     pub fn start() -> String {
         let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
-        let at = format!("http://{}", listener.local_addr().expect("the address"));
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                std::thread::spawn(move || answer(stream));
-            }
-        });
-        at
+        let port = listener.local_addr().expect("the address").port();
+        let third = TcpListener::bind(("127.0.0.2", port)).expect("the same port on 127.0.0.2");
+        for listener in [listener, third] {
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    std::thread::spawn(move || answer(stream));
+                }
+            });
+        }
+        format!("http://127.0.0.1:{port}")
     }
 
     fn answer(mut stream: TcpStream) {
@@ -454,6 +469,7 @@ mod site {
             "/second" => ("200 OK", SECOND),
             "/inner" => ("200 OK", INNER),
             "/other" => ("200 OK", OTHER),
+            "/third" => ("200 OK", THIRD),
             // Asked for by the image on the first page, and refused, so there is one request that
             // failed and one that did not.
             "/missing.png" => ("404 Not Found", ""),
@@ -537,6 +553,49 @@ fn the_tools_that_need_a_real_site_work_against_one() {
             .unwrap_or("")
             .contains("Pressed in the other site"),
         "a click in a frame from another site did not reach its button:\n{pressed}"
+    );
+    let framed = pressed["page"].as_str().expect("the page");
+
+    // A frame from another site can hold one from a third site, and that one is read too.
+    assert!(
+        framed.contains("Inside the third site"),
+        "a frame from a third site inside one from another site is missing:\n{framed}"
+    );
+
+    // A file chooser in a frame from another site opens in that frame's process, and the file
+    // still reaches its input.
+    let file = std::env::temp_dir().join(format!("mcp-browser-frame-{}.txt", std::process::id()));
+    std::fs::write(&file, "attached").expect("a file to upload");
+    let attached = answer(
+        &mut page,
+        "upload",
+        json!({ "ref": handle(framed, "- button \"Attachment"), "paths": [file.display().to_string()] }),
+    );
+    let _ = std::fs::remove_file(&file);
+    assert!(
+        attached["page"].as_str().unwrap_or("").contains(&format!(
+            "Attached mcp-browser-frame-{}.txt",
+            std::process::id()
+        )),
+        "a file never reached the input in a frame from another site: {}\n{attached}",
+        attached["did"]
+    );
+
+    // A dialog from a frame from another site is reported, and the answer goes back to that frame.
+    let asked = answer(
+        &mut page,
+        "click",
+        json!({ "ref": handle(attached["page"].as_str().expect("the page"), r#"- button "Other ask""#) }),
+    );
+    assert_eq!(asked["dialog"]["message"], "From the other site", "{asked}");
+    answer(&mut page, "handle_dialog", json!({ "accept": true }));
+    let after = answer(&mut page, "snapshot", json!({}));
+    assert!(
+        after["page"]
+            .as_str()
+            .unwrap_or("")
+            .contains(r#"- button "Confirmed""#),
+        "the answer never reached the frame that asked:\n{after}"
     );
 
     // `wait_for` returns when the text arrives, rather than after the whole wait.

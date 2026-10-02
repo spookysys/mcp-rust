@@ -183,7 +183,8 @@ pub fn click(tab: &Tab, target: &Target, button: &str, times: i64) -> Result<(),
 /// and `change` events itself, as it does for a person's choice.
 pub fn upload(tab: &Tab, target: &Target, paths: &[String]) -> Result<(), String> {
     tab.events.chooser_taken();
-    tab.page(
+    tab.inside(
+        target.frame.as_deref(),
         "Page.setInterceptFileChooserDialog",
         json!({ "enabled": true }),
     )?;
@@ -208,13 +209,15 @@ pub fn upload(tab: &Tab, target: &Target, paths: &[String]) -> Result<(), String
     });
     // Switched off again whatever happened, or every later click on such a button would hang the
     // page on a chooser nobody is going to answer.
-    let _ = tab.page(
+    let _ = tab.inside(
+        target.frame.as_deref(),
         "Page.setInterceptFileChooserDialog",
         json!({ "enabled": false }),
     );
     let input = caught?;
     tab.events.chooser_taken();
-    tab.page(
+    tab.inside(
+        target.frame.as_deref(),
         "DOM.setFileInputFiles",
         json!({ "backendNodeId": input, "files": paths }),
     )?;
