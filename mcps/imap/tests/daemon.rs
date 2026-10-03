@@ -483,6 +483,28 @@ fn a_draft_answers_a_message_or_passes_it_on_and_never_both() {
     assert!(said.contains("`reply_to`"), "{said}");
 }
 
+/// Every tool that writes a message can attach files from this machine, by path.
+#[test]
+fn every_tool_that_writes_a_message_takes_attachments() {
+    let daemon = daemon();
+    let mut agent = daemon.connect();
+    agent.open();
+
+    let tools = agent.list_all("tools/list", "tools");
+    for name in ["send", "reply", "forward", "save_draft"] {
+        let tool = tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap_or_else(|| panic!("`{name}` is not listed"));
+        assert!(
+            tool["inputSchema"]["properties"]
+                .get("attachments")
+                .is_some(),
+            "`{name}` takes no `attachments`"
+        );
+    }
+}
+
 /// Every tool that reaches a mail server says so in its hints, and the ones that only read say that
 /// too. A client uses this to decide what to confirm with a person first.
 #[test]

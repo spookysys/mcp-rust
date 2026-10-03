@@ -102,6 +102,7 @@ fn compose_args() -> Value {
         "subject": { "type": "string" },
         "text": { "type": "string", "description": "The message, as plain text." },
         "html": { "type": "string", "description": "The message as HTML. Give `text` as well so a reader without HTML still gets it." },
+        "attachments": { "description": "Files on this machine to attach, each by its absolute path. The file name and the type come from the path.", "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] },
     })
 }
 

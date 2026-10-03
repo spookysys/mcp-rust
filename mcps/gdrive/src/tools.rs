@@ -369,7 +369,7 @@ pub fn upload_file(ctx: &Ctx) -> Result<Out, String> {
             .ok_or_else(|| format!("{} names no file", path.display()))?,
     };
     let folder = ctx.opt_str("folder_id");
-    let mime = guess_type(&name);
+    let mime = net::media::type_of(&name);
 
     let done = config::with_google(|google| google.upload(&name, folder, &bytes, mime))?;
     let said = |key: &str| done.get(key).and_then(Value::as_str).unwrap_or_default();
@@ -387,36 +387,6 @@ pub fn upload_file(ctx: &Ctx) -> Result<Out, String> {
         out["folder_id"] = json!(folder);
     }
     Ok(out.into())
-}
-
-/// The type Drive records for a file, taken from its extension.
-///
-/// Google stores an upload under the type it is given. Sending `application/octet-stream` for a file
-/// whose extension says otherwise makes it awkward to open later, so the common ones are named and
-/// anything else is left to Drive.
-fn guess_type(name: &str) -> &'static str {
-    let extension = name
-        .rsplit_once('.')
-        .map(|(_, extension)| extension.to_ascii_lowercase())
-        .unwrap_or_default();
-    match extension.as_str() {
-        "md" | "markdown" => "text/markdown",
-        "txt" => "text/plain",
-        "csv" => "text/csv",
-        "json" => "application/json",
-        "xml" => "application/xml",
-        "html" | "htm" => "text/html",
-        "ics" => "text/calendar",
-        "pdf" => "application/pdf",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "svg" => "image/svg+xml",
-        "zip" => "application/zip",
-        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        _ => "application/octet-stream",
-    }
 }
 
 // ---- spreadsheets ---------------------------------------------------------------------------------
@@ -729,17 +699,5 @@ mod tests {
     #[test]
     fn a_time_google_writes_differently_is_passed_through_untouched() {
         assert_eq!(google_time("whenever"), "whenever");
-    }
-
-    /// Google records the type an upload is given, so the common extensions are named rather than every
-    /// file arriving as `application/octet-stream`.
-    #[test]
-    fn an_upload_takes_its_type_from_the_extension() {
-        assert_eq!(guess_type("notes.md"), "text/markdown");
-        assert_eq!(guess_type("Report.PDF"), "application/pdf");
-        assert_eq!(guess_type("photo.jpeg"), "image/jpeg");
-        // A name with no extension, or an unknown one, is left to Drive.
-        assert_eq!(guess_type("no-extension"), "application/octet-stream");
-        assert_eq!(guess_type("archive.tar"), "application/octet-stream");
     }
 }

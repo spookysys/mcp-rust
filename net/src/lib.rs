@@ -3,7 +3,7 @@
 //! `mcps/imap` and `mcps/caldav` both reach an account over the network, and neither keeps a copy of
 //! the data. Everything here follows from that: a connection to the far end ([`tls`]), the request
 //! format on it ([`http`]), and the encodings ([`b64`]) and date spellings ([`date`]) the protocols
-//! carry. [`hash`] is the SHA-256 a file is addressed by, here because `ring` is. [`tz`] is here because a time on the wire is a wall clock, and somebody has to know whose.
+//! carry. [`hash`] is the SHA-256 a file is addressed by, here because `ring` is. [`tz`] is here because a time on the wire is a wall clock, and somebody has to know whose. [`media`] names the type a file is sent under, which an upload and an attachment both need.
 //!
 //! What a daemon needs from this machine is not here, and that is the line: the directory its settings
 //! belong in, the file it writes them to, and the keyring it reads a password from are `mcp::xdg`,
@@ -20,6 +20,7 @@ pub mod date;
 pub mod hash;
 #[cfg(feature = "tls")]
 pub mod http;
+pub mod media;
 #[cfg(feature = "tls")]
 pub mod tls;
 pub mod tz;

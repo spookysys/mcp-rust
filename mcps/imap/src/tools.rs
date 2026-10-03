@@ -680,8 +680,43 @@ pub fn delete(ctx: &Ctx) -> Result<Out, String> {
 
 // ---- sending --------------------------------------------------------------------------------------
 
+/// The files the `attachments` argument names, read from this machine.
+///
+/// A path and not the bytes, for the reason `save_attachment` gives. The path must be absolute
+/// because this daemon's working directory is not the caller's. One string is one path, and it is
+/// not split on commas, because a file name can hold one.
+fn files(ctx: &Ctx) -> Result<Vec<smtp::Attachment>, String> {
+    let given: Vec<&str> = match ctx.args.get("attachments") {
+        Some(Value::String(one)) => vec![one.as_str()],
+        Some(Value::Array(many)) => many.iter().filter_map(Value::as_str).collect(),
+        _ => Vec::new(),
+    };
+    given
+        .into_iter()
+        .map(|given| {
+            let path = std::path::Path::new(given);
+            if !path.is_absolute() {
+                return Err(format!(
+                    "`{given}` in `attachments` is not an absolute path. This daemon's own working \
+                     directory is not the one you are in."
+                ));
+            }
+            let filename = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .ok_or_else(|| format!("{given} names no file"))?;
+            let bytes = std::fs::read(path).map_err(|e| format!("cannot read {given}: {e}"))?;
+            Ok(smtp::Attachment {
+                mime: net::media::type_of(&filename).to_owned(),
+                filename,
+                bytes,
+            })
+        })
+        .collect()
+}
+
 /// Build the common parts of an outgoing message from the arguments.
-fn draft_from(ctx: &Ctx, account: &Account) -> Draft {
+fn draft_from(ctx: &Ctx, account: &Account) -> Result<Draft, String> {
     let mut bcc = addresses(ctx, "bcc");
     // The account's own quiet copy list, merged with whatever this call asked for.
     for address in &account.bcc {
@@ -689,7 +724,7 @@ fn draft_from(ctx: &Ctx, account: &Account) -> Draft {
             bcc.push(address.clone());
         }
     }
-    Draft {
+    Ok(Draft {
         from: if account.name.is_empty() {
             account.address.clone()
         } else {
@@ -701,8 +736,9 @@ fn draft_from(ctx: &Ctx, account: &Account) -> Draft {
         subject: ctx.opt_str("subject").unwrap_or_default().to_owned(),
         text: ctx.opt_str("text").map(str::to_owned),
         html: ctx.opt_str("html").map(str::to_owned),
+        attachments: files(ctx)?,
         ..Draft::default()
-    }
+    })
 }
 
 /// Send a message, and keep a copy in the Sent folder.
@@ -722,6 +758,9 @@ fn deliver(account: &Account, draft: &Draft) -> Result<Value, String> {
     // The message is gone by this point. Failing to file a copy is worth reporting and is not worth
     // failing the call over: nothing can unsend it.
     let mut out = json!({ "sent": true, "message_id": message_id, "to": draft.recipients() });
+    if !draft.attachments.is_empty() {
+        out["attachments"] = json!(draft.attachments.len());
+    }
     if !account.save_to_sent {
         out["copy_in_sent"] = json!(false);
         return Ok(out);
@@ -764,7 +803,7 @@ pub fn send(ctx: &Ctx) -> Result<Out, String> {
         return Err("the message has no subject".to_owned());
     }
     let account = account(ctx)?;
-    let draft = draft_from(ctx, &account);
+    let draft = draft_from(ctx, &account)?;
     if draft.to.is_empty() && draft.cc.is_empty() && draft.bcc.is_empty() {
         return Err("the message names nobody to send it to".to_owned());
     }
@@ -786,7 +825,7 @@ fn message_named(ctx: &Ctx, key: &str) -> Result<(Account, mime::Message), Strin
 /// An answer to `original`, shaped as a mail client shapes one: `Re:` in front of the subject, the
 /// threading headers that keep the conversation together, and the sender as the recipient unless
 /// the call names somebody else.
-fn answering(ctx: &Ctx, account: &Account, original: &mime::Message) -> Draft {
+fn answering(ctx: &Ctx, account: &Account, original: &mime::Message) -> Result<Draft, String> {
     let headers = &original.headers;
     let to_all = ctx
         .args
@@ -840,19 +879,19 @@ fn answering(ctx: &Ctx, account: &Account, original: &mime::Message) -> Draft {
         references.push(parent.clone());
     }
 
-    Draft {
+    Ok(Draft {
         to,
         subject,
         in_reply_to: parent,
         references,
-        ..draft_from(ctx, account)
-    }
+        ..draft_from(ctx, account)?
+    })
 }
 
 /// `original` passed on: quoted below whatever the call wrote, with `Fwd:` in front of its subject
 /// and its attachments along. A forwarded invoice without its PDF is not the message the person
-/// asked to pass on.
-fn passing_on(ctx: &Ctx, account: &Account, original: &mime::Message) -> Draft {
+/// asked to pass on. The files the call attaches come after the original's.
+fn passing_on(ctx: &Ctx, account: &Account, original: &mime::Message) -> Result<Draft, String> {
     let headers = &original.headers;
 
     let subject = headers.text("subject").unwrap_or_default();
@@ -876,44 +915,44 @@ fn passing_on(ctx: &Ctx, account: &Account, original: &mime::Message) -> Draft {
 
     let mut draft = Draft {
         subject,
-        attachments: original
-            .attachments()
-            .into_iter()
-            .map(|part| smtp::Attachment {
-                filename: part
-                    .filename
-                    .clone()
-                    .unwrap_or_else(|| "attachment".to_owned()),
-                mime: part.mime.clone(),
-                bytes: part.body.clone(),
-            })
-            .collect(),
-        ..draft_from(ctx, account)
+        ..draft_from(ctx, account)?
     };
+    let added = std::mem::take(&mut draft.attachments);
+    draft.attachments = original
+        .attachments()
+        .into_iter()
+        .map(|part| smtp::Attachment {
+            filename: part
+                .filename
+                .clone()
+                .unwrap_or_else(|| "attachment".to_owned()),
+            mime: part.mime.clone(),
+            bytes: part.body.clone(),
+        })
+        .chain(added)
+        .collect();
     draft.text = Some(format!("{}{quoted}", draft.text.unwrap_or_default()));
     // The forwarded message is quoted as text, so an HTML body from the arguments would show the note
     // and lose the quote.
     draft.html = None;
-    draft
+    Ok(draft)
 }
 
 /// Reply to a message, keeping the thread together.
 pub fn reply(ctx: &Ctx) -> Result<Out, String> {
     let (account, original) = message_named(ctx, "uid")?;
-    let draft = answering(ctx, &account, &original);
+    let draft = answering(ctx, &account, &original)?;
     Ok(deliver(&account, &draft)?.into())
 }
 
 /// Pass a message on to somebody else.
 pub fn forward(ctx: &Ctx) -> Result<Out, String> {
     let (account, original) = message_named(ctx, "uid")?;
-    let draft = passing_on(ctx, &account, &original);
+    let draft = passing_on(ctx, &account, &original)?;
     if draft.to.is_empty() {
         return Err("the message names nobody to forward it to".to_owned());
     }
-    let mut out = deliver(&account, &draft)?;
-    out["attachments"] = json!(draft.attachments.len());
-    Ok(out.into())
+    Ok(deliver(&account, &draft)?.into())
 }
 
 /// Write a message and keep it, without sending it.
@@ -931,17 +970,17 @@ pub fn save_draft(ctx: &Ctx) -> Result<Out, String> {
         }
         (Some(_), None) => {
             let (account, original) = message_named(ctx, "reply_to")?;
-            let draft = answering(ctx, &account, &original);
+            let draft = answering(ctx, &account, &original)?;
             (account, draft)
         }
         (None, Some(_)) => {
             let (account, original) = message_named(ctx, "forward")?;
-            let draft = passing_on(ctx, &account, &original);
+            let draft = passing_on(ctx, &account, &original)?;
             (account, draft)
         }
         (None, None) => {
             let account = account(ctx)?;
-            let draft = draft_from(ctx, &account);
+            let draft = draft_from(ctx, &account)?;
             (account, draft)
         }
     };
