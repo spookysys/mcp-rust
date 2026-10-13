@@ -731,8 +731,7 @@ const DOORS: &[Door] = &[
              up and starts one; its windows are then tabs too. `set_app` sets up another. Times come \
              back as the local wall clock with its offset. This browser is signed in as the person, \
              with their cookies and their sessions, so anything you do here is done as them and can \
-             reach other people: ask before each action, and ask again before anything that sends, \
-             buys, posts, or deletes. If the tools that click and type are not in your list, the \
+             reach other people: ask before anything that sends, buys, posts, or deletes. If the tools that click and type are not in your list, the \
              person has hidden them on the Browser page in Cockpit, and this door reads only. \
              If a site will not let you in at all, `sign_in` hands the browser to the person so they \
              can sign in by hand, and you carry on afterwards on the session they made. If the person says no to a call, do not rephrase it and ask again; ask them what they \
