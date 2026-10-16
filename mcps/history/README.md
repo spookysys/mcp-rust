@@ -25,7 +25,7 @@ It does not write to any of those four stores, and it opens every one of them re
 other programs' files, and one of them is probably running while you read this.
 
 The index in `~/.cache/mcp-history` stores searchable copies of the turns. The original files stay in each client's store.
-Delete the index and call `refresh` to rebuild it.
+Delete the index and call `refresh` to rebuild it. Only its owner can read the index and enter its directory.
 
 ## The tools
 

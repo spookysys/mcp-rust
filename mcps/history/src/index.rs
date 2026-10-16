@@ -30,6 +30,7 @@
 //! never the thing that answers with the words.
 
 use std::collections::HashMap;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -139,8 +140,23 @@ fn with<T>(work: impl FnOnce(&mut Index) -> Result<T, String>) -> Result<T, Stri
 /// Open the file and make sure the schema is there.
 fn connect(at: &Path) -> Result<Connection, String> {
     if let Some(dir) = at.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("cannot protect {}: {e}", dir.display()))?;
     }
+    // The index contains conversation text, even though it can be rebuilt.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(at)
+        .and_then(|file| file.set_permissions(std::fs::Permissions::from_mode(0o600)))
+        .map_err(|e| format!("cannot protect {}: {e}", at.display()))?;
     let conn = Connection::open(at).map_err(|e| format!("cannot open {}: {e}", at.display()))?;
     // A page and a search can want the index at once, and the writer is one transaction at a time.
     let _ = conn.busy_timeout(std::time::Duration::from_secs(10));

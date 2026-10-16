@@ -1224,3 +1224,25 @@ fn a_deleted_agy_transcript_leaves_the_index_even_if_its_summary_remains() {
     indexed(&mut conn);
     assert!(hits(&mut conn, AGY_SAID, json!({})).is_empty());
 }
+
+#[test]
+fn only_the_owner_can_read_the_cached_conversations() {
+    use std::os::unix::fs::PermissionsExt;
+    let alone = daemon();
+    let mut conn = alone.connect();
+    conn.open();
+    indexed(&mut conn);
+    let directory = scratch().join("cache/mcp-history");
+    assert_eq!(
+        std::fs::metadata(&directory).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::metadata(directory.join("index.sqlite"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+}
