@@ -1,0 +1,57 @@
+"""Claude hooks bind only approved channel sessions and preserve native tool decisions."""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+spec = importlib.util.spec_from_file_location("claude_hook", Path(__file__).with_name("claude.py"))
+claude = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(claude)
+
+
+class Hooks(unittest.TestCase):
+    def test_channel_flag_rejects_headless_and_accepts_native_lists(self):
+        flag = b"--dangerously-load-development-channels"
+        self.assertTrue(claude.channel_enabled([b"claude", flag, b"server:other", b"server:botparty"]))
+        self.assertTrue(claude.channel_enabled([b"claude", flag + b"=server:botparty"]))
+        self.assertFalse(claude.channel_enabled([b"claude", flag, b"server:botparty", b"-p"]))
+        self.assertFalse(claude.channel_enabled([b"claude", flag, b"server:botparty", b"--print"]))
+        self.assertFalse(claude.channel_enabled([b"claude", flag, b"server:other"]))
+
+    def test_disabled_channel_does_not_create_presence(self):
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, XDG_RUNTIME_DIR=root), \
+                patch.object(claude, "parent_session", return_value=(123, "99", False)):
+            self.assertEqual(claude.run({"session_id": "test", "hook_event_name": "SessionStart"}), {})
+            self.assertFalse((Path(root) / "botparty-claude/123.json").exists())
+
+    def test_session_lifecycle_and_safe_urgent_boundaries(self):
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, XDG_RUNTIME_DIR=root), \
+                patch.object(claude, "parent_session", return_value=(123, "99", True)), \
+                patch.object(claude, "urgent", return_value="synthetic urgent"):
+            event = {"session_id": "test", "hook_event_name": "SessionStart"}
+            self.assertEqual(claude.run(event), {})
+            marker = Path(root) / "botparty-claude/123.json"
+            self.assertFalse(json.loads(marker.read_text())["busy"])
+            event["hook_event_name"] = "PostToolUse"
+            self.assertEqual(claude.run(event), {"hookSpecificOutput": {
+                "hookEventName": "PostToolUse", "additionalContext": "synthetic urgent"}})
+            event["hook_event_name"] = "Stop"
+            self.assertEqual(claude.run(event), {"decision": "block", "reason": "synthetic urgent"})
+            self.assertTrue(json.loads(marker.read_text())["busy"])
+            event["hook_event_name"] = "SessionEnd"
+            self.assertEqual(claude.run(event), {})
+            self.assertFalse(marker.exists())
+
+    def test_delivery_failure_does_not_leave_a_stopped_session_busy(self):
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, XDG_RUNTIME_DIR=root), \
+                patch.object(claude, "parent_session", return_value=(123, "99", True)), \
+                patch.object(claude, "urgent", side_effect=OSError("synthetic unavailable")):
+            self.assertEqual(claude.run({"session_id": "test", "hook_event_name": "Stop"}), {})
+            self.assertFalse(json.loads((Path(root) / "botparty-claude/123.json").read_text())["busy"])
+
+
+if __name__ == "__main__":
+    unittest.main()

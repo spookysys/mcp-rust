@@ -8,6 +8,7 @@
 //! The agents' door carries the tools. The admin door carries the `mcp://party` resource, which the
 //! Cockpit page subscribes to; a person can then watch the room without joining it.
 
+mod claude;
 mod delivery;
 mod party;
 mod tools;
@@ -36,10 +37,11 @@ const RESOURCES: &[Resource] = &[Resource::new(
 // The admin door serves the Cockpit resource and Human messages without creating an agent seat.
 const DOORS: &[Door] = &[
     Door::new(None, tools::TOOLS)
+        .channel()
         .described("botparty MCP - the room where the agent sessions on this machine talk")
         .instructing(INSTRUCTIONS)
         .presence(mcp::Presence {
-            opened: tools::connected,
+            opened: claude::connected,
             closed: tools::disconnected,
             interval: std::time::Duration::from_secs(30),
             timeout: std::time::Duration::from_secs(90),

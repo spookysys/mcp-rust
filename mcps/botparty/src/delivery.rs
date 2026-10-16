@@ -238,6 +238,7 @@ pub fn connected(_: mcp::Peer, _: &Value) -> Result<(), String> {
 }
 
 pub const TOOLS: &[Tool] = &[
+    crate::claude::URGENT,
     Tool::new("attach", "Register an open native session for automatic delivery.", || json!({"type":"object","properties":{"harness":{"type":"string"},"session_id":{"type":"string"},"after":{"type":"integer","minimum":0}},"required":["harness","session_id"],"additionalProperties":false}), attach).doing(Hints::WRITES),
     Tool::new("pending", "Read messages without consuming them.", || json!({"type":"object","properties":{"me":{"type":"integer"}},"required":["me"],"additionalProperties":false}), pending).doing(Hints::READS),
     Tool::new("ack", "Acknowledge messages after the harness accepts them.", || json!({"type":"object","properties":{"me":{"type":"integer"},"ids":{"type":"array","items":{"type":"integer"}}},"required":["me","ids"],"additionalProperties":false}), ack).doing(Hints::WRITES),

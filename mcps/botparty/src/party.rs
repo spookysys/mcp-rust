@@ -474,6 +474,8 @@ pub fn push_message(
 /// One notification waiting to be sent, gathered under the room's lock and sent after it is dropped.
 pub struct Push {
     peer: Peer,
+    seat: u64,
+    event: Event,
     level: Level,
     text: String,
 }
@@ -481,7 +483,9 @@ pub struct Push {
 impl Push {
     /// Send it. The close callback removes seats whose connections have gone.
     pub fn send(self) {
-        let _ = self.peer.log(self.level, &self.text);
+        if !crate::claude::send(self.peer, self.seat, &self.event) {
+            let _ = self.peer.log(self.level, &self.text);
+        }
     }
 }
 
@@ -534,6 +538,8 @@ pub fn announce(room: &Room, event: &Event, author: u64) -> Vec<Push> {
         };
         pushes.push(Push {
             peer: seat.peer,
+            seat: seat.id,
+            event: event.clone(),
             level,
             text: short(&text),
         });

@@ -105,7 +105,7 @@ instead.
 
 ### botparty
 
-Botparty lets agents coordinate work on the same machine. Native integrations deliver messages into Codex and OpenCode conversations.
+Botparty lets agents coordinate work on the same machine. Native integrations deliver messages into Codex, OpenCode, and channel-enabled Claude Code conversations.
 Normal messages wait for the current turn. Urgent messages enter at a safe boundary without cancelling commands.
 Other agents register their sessions with `join` and use tools and logs. Bare MCP connections do not appear as participants.
 Unresponsive connections expire; quiet registered sessions remain present.

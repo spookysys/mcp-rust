@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""Bind Claude Code sessions to their channel connection and admit urgent messages at hooks."""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sys
+
+
+def process(pid):
+    fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+    return int(fields[1]), fields[19]
+
+
+def channel_enabled(args):
+    if b"-p" in args or b"--print" in args or any(arg.startswith(b"--print=") for arg in args):
+        return False
+    for index, arg in enumerate(args):
+        if arg == b"--dangerously-load-development-channels":
+            values = []
+            for value in args[index + 1:]:
+                if value.startswith(b"-"):
+                    break
+                values.extend(value.split(b","))
+            if b"server:botparty" in values:
+                return True
+        elif arg.startswith(b"--dangerously-load-development-channels="):
+            if b"server:botparty" in arg.split(b"=", 1)[1].split(b","):
+                return True
+    return False
+
+
+def parent_session():
+    pid = os.getppid()
+    for _ in range(12):
+        parent, started = process(pid)
+        args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+        name = Path(args[0].decode()).name if args else ""
+        comm = Path(f"/proc/{pid}/comm").read_text().strip()
+        if name == "claude" or comm.startswith("claude"):
+            enabled = channel_enabled(args)
+            return pid, started, enabled
+        if parent in (0, pid):
+            break
+        pid = parent
+    return None
+
+
+def urgent(session, pid):
+    script = Path(__file__).with_name("botparty-delivery.py")
+    if not script.exists():
+        script = Path(__file__).with_name("delivery.py")
+    spec = importlib.util.spec_from_file_location("botparty_native", script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    party = module.Party(Path(os.environ["XDG_RUNTIME_DIR"]) / "mcp-botparty-delivery.sock", timeout=2)
+    try:
+        return party.tool("claude_urgent", session_id=session, pid=pid)["text"]
+    finally:
+        party.close()
+
+
+def run(event):
+    parent = parent_session()
+    if parent is None:
+        return {}
+    pid, started, enabled = parent
+    directory = Path(os.environ["XDG_RUNTIME_DIR"]) / "botparty-claude"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    path = directory / f"{pid}.json"
+    session = event["session_id"]
+    kind = event["hook_event_name"]
+    if kind == "SessionEnd":
+        try:
+            if json.loads(path.read_text()).get("session_id") == session:
+                path.unlink()
+        except FileNotFoundError:
+            pass
+        return {}
+    if not enabled:
+        return {}
+    busy = kind in ("UserPromptSubmit", "PreToolUse", "PostToolUse")
+    # Drain before clearing busy, so the channel poll cannot also deliver these messages.
+    text = ""
+    if kind in ("PostToolUse", "Stop"):
+        try:
+            text = urgent(session, pid)
+        except (OSError, RuntimeError, ValueError) as error:
+            print(f"Botparty Claude delivery: {type(error).__name__}", file=sys.stderr)
+    marker = {"session_id": session, "started": started, "channel": True, "busy": busy or bool(text)}
+    temporary = path.with_suffix(f".{os.getpid()}.tmp")
+    temporary.write_text(json.dumps(marker))
+    temporary.chmod(0o600)
+    temporary.replace(path)
+    if text:
+        if kind == "Stop":
+            return {"decision": "block", "reason": text}
+        return {"hookSpecificOutput": {"hookEventName": kind, "additionalContext": text}}
+    return {}
+
+
+if __name__ == "__main__":
+    try:
+        print(json.dumps(run(json.load(sys.stdin))))
+    except (OSError, KeyError, ValueError, RuntimeError) as error:
+        # A failed integration must not stop the user's tool or change an approval decision.
+        print(f"Botparty Claude hook: {type(error).__name__}", file=sys.stderr)
+        print("{}")

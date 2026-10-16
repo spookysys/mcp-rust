@@ -311,14 +311,19 @@ fn install(chosen: &[String], ui: bool, modern: bool) -> Result<(), String> {
         let daemon = format!("{name}d");
         place(&target.join(&daemon), &libexec().join(&daemon), 0o755)?;
         if name == "botparty" {
-            place(
-                &crate_dir(name).join("integrations/delivery.py"),
-                &libexec().join("botparty-delivery.py"),
-                0o644,
-            )?;
+            for (source, installed) in [
+                ("delivery.py", "botparty-delivery.py"),
+                ("claude.py", "botparty-claude.py"),
+            ] {
+                place(
+                    &crate_dir(name).join("integrations").join(source),
+                    &libexec().join(installed),
+                    0o644,
+                )?;
+            }
             let plugin = libexec().join("botparty-opencode");
             fs::create_dir_all(&plugin).map_err(|error| error.to_string())?;
-            for file in ["index.mjs", "package.json"] {
+            for file in ["index.mjs", "tui.mjs", "package.json"] {
                 place(
                     &crate_dir(name).join("integrations/opencode").join(file),
                     &plugin.join(file),
@@ -811,6 +816,7 @@ fn uninstall(chosen: &[String]) -> Result<(), String> {
         remove(&libexec().join(format!("{name}d")));
         if name == "botparty" {
             remove(&libexec().join("botparty-delivery.py"));
+            remove(&libexec().join("botparty-claude.py"));
             remove(&libexec().join("botparty-opencode"));
         }
         remove(&cockpit().join(name));

@@ -149,7 +149,7 @@ fn join(ctx: &Ctx) -> Result<Out, String> {
     join_peer(ctx.peer(), harness, session_id, name)
 }
 
-fn join_peer(
+pub(crate) fn join_peer(
     peer: mcp::Peer,
     harness: String,
     session_id: Option<String>,
@@ -709,12 +709,7 @@ pub const ADMIN_TOOLS: &[Tool] = &[Tool::new(
     human_say,
 ).titled("Chat as Human").doing(Hints::WRITES).confirming()];
 
-/// A live connection does not identify a session. Native attachment or explicit join creates a seat.
-pub fn connected(_: mcp::Peer, _: &Value) -> Result<(), String> {
-    Ok(())
-}
-
-/// The registry has already removed this peer. Announce departures without waiting for a tool call.
+/// The registry has removed this peer. Announce departures without waiting for another tool call.
 pub fn disconnected(_: mcp::Peer) {
     let mut room = party::room();
     let pushes = party::sweep(&mut room);

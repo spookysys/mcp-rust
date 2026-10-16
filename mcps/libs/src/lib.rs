@@ -189,6 +189,8 @@ pub struct Door {
     pub templates: &'static [Template],
     pub prompts: Serves<Prompt>,
     pub presence: Option<Presence>,
+    /// Whether this door can deliver Claude Code channel events.
+    pub channel: bool,
 }
 
 impl Door {
@@ -202,6 +204,15 @@ impl Door {
             templates: &[],
             prompts: Serves::Fixed(&[]),
             presence: None,
+            channel: false,
+        }
+    }
+
+    /// Offer Claude Code channel events. Native channel approval remains the client's responsibility.
+    pub const fn channel(self) -> Door {
+        Door {
+            channel: true,
+            ..self
         }
     }
 
@@ -901,6 +912,31 @@ pub struct Peer {
 }
 
 impl Peer {
+    /// The local process which opened the socket, when the operating system supplies it.
+    /// A relay's process ID identifies the relay, not its parent session.
+    pub fn process_id(&self) -> Option<u32> {
+        subs::process_id(self.conn)
+    }
+
+    /// Send a Claude Code channel event on a door which declares that capability.
+    /// Success means the connection accepted the notification, not that the model read it.
+    pub fn channel(
+        &self,
+        content: &str,
+        meta: &std::collections::BTreeMap<String, String>,
+    ) -> bool {
+        if !subs::channel(self.conn) {
+            return false;
+        }
+        subs::notify_to(
+            self.conn,
+            subs::notification(
+                "notifications/claude/channel",
+                json!({"content": content, "meta": meta}),
+            ),
+        )
+    }
+
     /// Send this connection a log record, if it listens at this level or worse.
     ///
     /// This is [`Ctx::log`] for a call that has already ended. A client that shows log records shows

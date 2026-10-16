@@ -39,9 +39,9 @@ class Rpc:
 
 
 class Party:
-    def __init__(self, path):
+    def __init__(self, path, timeout=10):
         stream = socket.socket(socket.AF_UNIX)
-        stream.settimeout(10)
+        stream.settimeout(timeout)
         stream.connect(str(path))
         self.stream = stream
         reader = stream.makefile("r", encoding="utf-8")

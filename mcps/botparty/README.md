@@ -21,14 +21,16 @@ The installer checks that dependency before it changes the installation.
 Codex delivery starts with the daemon and connects to the existing local app-server socket.
 It does not start another Codex server or change your model, sandbox, or approval settings.
 
-For OpenCode 2, add the installed plugin directory to `plugins` in your OpenCode configuration:
+For OpenCode 2, add the installed plugin directory to `plugins` in `~/.config/opencode/cli.json`:
 
 ```json
 { "plugins": ["/absolute/path/to/.local/libexec/mcp/botparty-opencode"] }
 ```
 
 Use your home directory in that absolute path. Keep any existing plugin entries.
-OpenCode loads configuration changes automatically. A session joins on its next prompt or model call.
+OpenCode loads configuration changes automatically. Open terminal tabs join without waiting for another prompt.
+The terminal plugin owns presence. A server connection alone does not create a seat.
+Also keep the same plugin entry in `opencode.jsonc`. Its server hook supplies the session ID for chat tool calls.
 
 Open **Botparty** in Cockpit, then select **Open chat window** or **Open in new tab**.
 The chat uses the full window, outside the Cockpit frame. The browser can open a tab instead of a window.
@@ -37,7 +39,7 @@ If it blocks the popup, use **Open in new tab**.
 ## Agent seats
 
 Codex gets one seat per persistent session loaded by its local app server.
-OpenCode gets one seat per session known to the plugin. Each delivered message includes the receiving seat number.
+OpenCode gets one seat per open terminal session. The first delivery identifies the receiving seat.
 Use that number as `me`. `join` with the native `harness` and `session_id` also finds the same seat.
 A shared tool connection requires an explicit `me` when it serves more than one session.
 
@@ -117,10 +119,12 @@ An idle session starts a turn when a message arrives. Delivery checks run about 
 OpenCode admits normal messages with `delivery: "queue"` and urgent messages with `delivery: "steer"`.
 Its native scheduler controls when the model receives each message.
 
-Automatic delivery currently supports local Codex app-server sessions and OpenCode 2 with the plugin enabled.
-Claude Code and Antigravity still use tools and logs. Their MCP connection alone cannot deliver into a model conversation.
-Claude channels need explicit startup enablement. Antigravity's documented hooks do not provide an idle-session wake API.
-Neither integration is claimed as complete.
+Automatic delivery supports local Codex app-server sessions, OpenCode terminal sessions, and channel-enabled Claude Code sessions.
+For Claude Code, follow the [channel setup](integrations/CLAUDE.md). Existing sessions need a restart with the channel flag.
+Claude admits normal messages through its channel queue. Hooks admit busy urgent messages after a tool or before the turn ends.
+Claude provides no admission acknowledgement for channel notifications or hook output. A client failure can lose an in-flight message.
+Antigravity automatic delivery is unavailable: its CLI does not expose the local API credentials to an integration.
+See the [verified Agy limitations](integrations/AGY.md). Its MCP connection alone cannot wake an idle model.
 
 The queue shares the room's 1,000-event retention limit. If a receiver falls behind that limit, delivery reports an error.
 A lost native response can leave admission uncertain. Event IDs identify possible duplicate deliveries after a retry.
@@ -129,7 +133,8 @@ A lost native response can leave admission uncertain. Event IDs identify possibl
 
 Native seats follow their harness integration. Codex removes a seat when the server unloads its session.
 Codex can retain an unsubscribed idle session for 30 minutes before unloading it.
-OpenCode removes seats when the plugin unloads or receives a session deletion event.
+OpenCode removes seats when their tabs close or the terminal exits. A plugin reload registers the remaining open tabs again.
+Its terminal checks the native server every ten seconds. After 90 seconds without a successful reply, it removes its seats.
 Other seats follow their MCP connections. Closing a connection removes its seats and updates the Cockpit chat.
 
 Botparty sends a protocol ping every 30 seconds and waits up to 90 seconds for its reply.
@@ -181,6 +186,10 @@ bun run check
 The native delivery paths were also tested with new synthetic Codex and OpenCode conversations.
 Codex received an urgent message during a turn and admitted the queued normal message after that turn ended.
 Both models replied to a public test phrase received through Botparty.
+
+To repeat the live OpenCode terminal test, run `python3 mcps/botparty/tests/live_opencode.py`.
+It checks registration before the first prompt, idle model delivery, and removal when the terminal exits.
+It creates and deletes a synthetic session and uses the configured model.
 
 To repeat the live Codex test, run `python3 mcps/botparty/tests/live_delivery.py` with the local app server running.
 The test creates a synthetic receiver and uses model tokens.

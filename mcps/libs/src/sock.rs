@@ -395,12 +395,49 @@ fn fatal<T: Mcp>(msg: &str, code: i32) -> ! {
     process::exit(code)
 }
 
-// Access is settled before the daemon sees a peer. `$XDG_RUNTIME_DIR` is this user's and is 0700, so
-// the kernel has already turned away every other user, and no Unix socket has a network route in. A
-// SO_PEERCRED check would only prove that again, so it is left out. `UnixStream::peer_cred` is still
-// unstable (rust-lang/rust#42839), and adding `libc` - a dependency the tree otherwise does without -
-// to re-derive a guarantee the daemon already holds is a poor trade. If it stabilises, it is a
-// three-line change worth revisiting.
+// Peer credentials identify the relay's parent session. Socket permissions still control access.
+#[cfg(target_os = "linux")]
+fn peer_process(conn: &UnixStream) -> Option<u32> {
+    use std::os::fd::AsRawFd;
+    #[repr(C)]
+    struct Credentials {
+        pid: i32,
+        uid: u32,
+        gid: u32,
+    }
+    unsafe extern "C" {
+        fn getsockopt(
+            fd: i32,
+            level: i32,
+            option: i32,
+            value: *mut std::ffi::c_void,
+            len: *mut u32,
+        ) -> i32;
+    }
+    let mut credentials = Credentials {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<Credentials>() as u32;
+    // Linux SO_PEERCRED fills this fixed structure. The buffer and length remain valid during the call.
+    let result = unsafe {
+        getsockopt(
+            conn.as_raw_fd(),
+            1,
+            17,
+            (&mut credentials as *mut Credentials).cast(),
+            &mut len,
+        )
+    };
+    (result == 0 && len as usize == std::mem::size_of::<Credentials>() && credentials.pid > 0)
+        .then_some(credentials.pid as u32)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn peer_process(_: &UnixStream) -> Option<u32> {
+    None
+}
 
 /// Runs one connection to its end. A reader loop hands each request to its own thread, and one
 /// writer drains every reply in order.
@@ -423,6 +460,7 @@ fn session<T: Mcp>(conn: UnixStream, door: &'static Door) {
     });
 
     subs::register(id, tx.clone(), door);
+    subs::set_process_id(id, peer_process(&conn));
 
     let mut heartbeat_tx = None;
     let mut opened = false;

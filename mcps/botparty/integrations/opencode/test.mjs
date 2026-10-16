@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { setup } from "./index.mjs";
 
 test("native admission uses queue and steer and retries an acknowledgement", async () => {
-  const hooks = {};
   const prompts = [];
   let pending = [
     { id: 1, priority: "normal", line: "normal test" },
@@ -26,18 +25,13 @@ test("native admission uses queue and steer and retries an acknowledgement", asy
     },
   };
   const ctx = {
+    openSessions: () => ["synthetic"],
     session: {
-      async hook(name, callback) { hooks[name] = callback; return { dispose: async () => {} }; },
       async prompt(args) { prompts.push(args); },
     },
-    event: { async *subscribe() {} },
   };
   const cleanup = await setup(ctx, () => party);
   try {
-    await hooks.prompt({ sessionID: "synthetic" });
-    const event = { sessionID: "synthetic", system: [] };
-    await hooks.context(event);
-    assert.match(event.system[0].text, /me=7/);
     const end = Date.now() + 5000;
     while (pending.length && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 50));
     assert.equal(pending.length, 0);
@@ -55,4 +49,104 @@ test("native admission uses queue and steer and retries an acknowledgement", asy
     assert.equal(pending.length, 0);
     assert.match(prompts[2].text, /Use me=8/);
   } finally { await cleanup(); }
+});
+
+test("idle terminal tabs join without a prompt and leave when closed", async () => {
+  const { setup: setupTerminal } = await import("./tui.mjs");
+  let tabs = ["idle-session"];
+  const attached = [];
+  const detached = [];
+  const party = {
+    socket: { destroyed: false }, open: async () => {}, close() {},
+    async tool(name, args) {
+      if (name === "attach") { attached.push(args.session_id); return { seat: 11, after: 0 }; }
+      if (name === "detach") { detached.push(args.me); return {}; }
+      if (name === "ack") return { after: 0 };
+      if (name === "pending") return { events: [] };
+      throw new Error(name);
+    },
+  };
+  const ctx = {
+    ui: { tabs: { enabled: () => true, list: () => tabs }, router: { current: () => ({ type: "home" }) } },
+    client: { server: { info: async () => ({}) }, session: { prompt: async () => { throw new Error("No message expected"); } } },
+  };
+  const waitFor = async (condition) => {
+    const end = Date.now() + 3000;
+    while (!condition() && Date.now() < end) await new Promise(resolve => setTimeout(resolve, 20));
+    assert.ok(condition());
+  };
+  let stop = await setupTerminal(ctx, () => party);
+  try {
+    await waitFor(() => attached.length === 1);
+    await stop();
+    stop = await setupTerminal(ctx, () => party);
+    await waitFor(() => attached.length === 2);
+    tabs = [];
+    await waitFor(() => detached.length === 1);
+    assert.deepEqual(attached, ["idle-session", "idle-session"]);
+    assert.deepEqual(detached, [11]);
+  } finally { await stop(); }
+});
+
+test("a session owned by another terminal does not block later tabs", async () => {
+  const attached = [];
+  const party = {
+    socket: { destroyed: false }, open: async () => {}, close() {},
+    async tool(name, args) {
+      if (name === "attach") {
+        if (args.session_id === "shared") throw new Error("another connection owns this session");
+        attached.push(args.session_id);
+        return { seat: 12, after: 0 };
+      }
+      if (name === "ack") return { after: 0 };
+      if (name === "pending") return { events: [] };
+      throw new Error(name);
+    },
+  };
+  const cleanup = await setup({
+    openSessions: () => ["shared", "another"],
+    session: { async hook() { return { dispose() {} }; } },
+  }, () => party);
+  try {
+    const end = Date.now() + 3000;
+    while (!attached.length && Date.now() < end) await new Promise(resolve => setTimeout(resolve, 20));
+    assert.deepEqual(attached, ["another"]);
+  } finally { await cleanup(); }
+});
+
+test("the server hook supplies identity without creating presence", async () => {
+  const { default: plugin } = await import("./index.mjs");
+  let callback;
+  let disposed = false;
+  const cleanup = await plugin.setup({ session: {
+    async hook(name, handler) {
+      assert.equal(name, "context");
+      callback = handler;
+      return { dispose() { disposed = true; } };
+    },
+  } });
+  const event = { sessionID: "synthetic-session", system: [] };
+  await callback(event);
+  assert.match(event.system[0].text, /session_id is synthetic-session/);
+  await cleanup();
+  assert.ok(disposed);
+});
+
+test("an unresponsive native server expires idle presence and recovery restores it", async () => {
+  const { sessionReader } = await import("./tui.mjs");
+  let time = 0;
+  let responding = true;
+  const read = sessionReader({
+    ui: { tabs: { enabled: () => false }, router: { current: () => ({ type: "session", sessionID: "idle" }) } },
+    client: { server: { async info() { if (!responding) throw new Error("unresponsive"); } } },
+  }, () => time);
+  assert.deepEqual(await read(), ["idle"]);
+  responding = false;
+  time = 10000;
+  assert.deepEqual(await read(), ["idle"]);
+  time = 100000;
+  assert.deepEqual(await read(), []);
+  responding = true;
+  time = 110000;
+  assert.deepEqual(await read(), ["idle"]);
 });

@@ -103,6 +103,9 @@ fn titled(mut entry: Value, title: Option<&'static str>) -> Value {
 /// will never be told. That is why the promise is made per list and per door rather than once.
 pub(crate) fn capabilities(door: &Door) -> Value {
     let mut caps = json!({ "tools": {}, "resources": { "subscribe": true }, "logging": {} });
+    if door.channel {
+        caps["experimental"] = json!({"claude/channel": {}});
+    }
     if door.tools.is_asked() {
         caps["tools"]["listChanged"] = json!(true);
     }

@@ -825,3 +825,92 @@ fn shared_tool_connections_must_name_the_native_session_seat() {
     );
     assert!(agent.text("roster", json!({"me":a})).contains("First task"));
 }
+
+#[test]
+fn claude_channels_require_a_live_session_marker_and_deliver_at_hook_boundaries() {
+    let daemon = daemon();
+    let mut claude = daemon.connect();
+    #[cfg(not(feature = "modern"))]
+    claude.send(&json!({"jsonrpc":"2.0","id":-1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"claude-code","version":"test"}}}));
+    #[cfg(feature = "modern")]
+    claude.send(&json!({"jsonrpc":"2.0","id":-1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"claude-code","version":"test"},"io.modelcontextprotocol/clientCapabilities":{}}}}));
+    let opened = claude.recv();
+    assert_eq!(
+        opened["result"]["capabilities"]["experimental"]["claude/channel"],
+        json!({})
+    );
+    assert!(
+        opened["result"]["capabilities"]["experimental"]["claude/channel/permission"].is_null()
+    );
+    #[cfg(not(feature = "modern"))]
+    claude.send(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    let pid = std::process::id();
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let started = stat
+        .rsplit_once(')')
+        .unwrap()
+        .1
+        .split_whitespace()
+        .nth(19)
+        .unwrap();
+    let dir = daemon.dir.join("botparty-claude");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{pid}.json"));
+    let marker = |busy: bool, started: &str| {
+        std::fs::write(
+            &path,
+            json!({"session_id":"synthetic-claude", "channel":true,"started":started,"busy":busy})
+                .to_string(),
+        )
+        .unwrap();
+    };
+    marker(false, "wrong-start-time");
+    std::thread::sleep(Duration::from_millis(300));
+    let mut admin = daemon.door("admin");
+    admin.open();
+    let room = |admin: &mut Conn| -> serde_json::Value {
+        let response = admin.call("resources/read", json!({"uri":"mcp://party"}));
+        serde_json::from_str(response["result"]["contents"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    assert_eq!(room(&mut admin)["here"].as_array().unwrap().len(), 0);
+    marker(false, started);
+    std::thread::sleep(Duration::from_millis(350));
+    let roster = room(&mut admin);
+    let seat = roster["here"][0]["seat"].as_u64().unwrap();
+    admin.tool("human_say", json!({"text":"synthetic normal"}));
+    claude.tool("roster", json!({"me":seat}));
+    let first = claude.seen("notifications/claude/channel");
+    assert_eq!(first.len(), 1);
+    assert!(
+        first[0]["params"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Botparty seat")
+    );
+    marker(true, started);
+    admin.tool(
+        "human_say",
+        json!({"text":"synthetic urgent", "priority":"urgent"}),
+    );
+    claude.tool("roster", json!({"me":seat}));
+    assert_eq!(claude.seen("notifications/claude/channel").len(), 1);
+    let mut hook = daemon.door("delivery");
+    hook.open();
+    let drained = hook.tool(
+        "claude_urgent",
+        json!({"session_id":"synthetic-claude","pid":pid}),
+    );
+    let text = drained["result"]["structuredContent"]["text"]
+        .as_str()
+        .unwrap();
+    assert!(text.contains("synthetic urgent"));
+    assert!(!text.contains("Botparty seat"));
+    let again = hook.tool(
+        "claude_urgent",
+        json!({"session_id":"synthetic-claude","pid":pid}),
+    );
+    assert_eq!(again["result"]["structuredContent"]["text"], "");
+    std::fs::remove_file(path).unwrap();
+    std::thread::sleep(Duration::from_millis(350));
+    assert_eq!(room(&mut admin)["here"].as_array().unwrap().len(), 0);
+}

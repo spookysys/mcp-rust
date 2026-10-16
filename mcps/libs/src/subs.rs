@@ -71,6 +71,7 @@ struct Running {
 /// One live connection.
 struct Conn {
     id: u64,
+    process_id: Option<u32>,
     /// The door this connection arrived on, fixed by the socket that accepted it. A list change is
     /// announced only to the connections that could see it, which is what keeps the daemon's
     /// notifications inside the capabilities each door reported at its handshake.
@@ -111,12 +112,33 @@ pub(crate) fn next_id() -> u64 {
 pub(crate) fn register(id: u64, tx: Sender<Vec<u8>>, door: &'static Door) {
     conns().push(Conn {
         id,
+        process_id: None,
         door,
         tx,
         listens: Vec::new(),
         running: Vec::new(),
         logging: None,
     });
+}
+
+/// Store the operating system's peer identity before the first request arrives.
+pub(crate) fn set_process_id(id: u64, process_id: Option<u32>) {
+    if let Some(conn) = conns().iter_mut().find(|conn| conn.id == id) {
+        conn.process_id = process_id;
+    }
+}
+
+pub(crate) fn process_id(id: u64) -> Option<u32> {
+    conns()
+        .iter()
+        .find(|conn| conn.id == id)
+        .and_then(|conn| conn.process_id)
+}
+
+pub(crate) fn channel(id: u64) -> bool {
+    conns()
+        .iter()
+        .any(|conn| conn.id == id && conn.door.channel)
 }
 
 /// Drop a connection and everything recorded against it.
