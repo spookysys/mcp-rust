@@ -193,8 +193,7 @@ pub struct Seat {
     pub session_id: Option<String>,
     /// What the session is working on, in its own words. A phrase, not a nickname.
     pub name: Option<String>,
-    /// The connection this seat last called from. Every push goes here, and a connection that has
-    /// gone is how a seat that died without saying so is found.
+    /// The connection that owns this seat. Its close callback removes the seat and announces departure.
     pub peer: Peer,
     pub joined: String,
     /// The newest event id this seat has seen.
@@ -428,8 +427,7 @@ pub struct Push {
 }
 
 impl Push {
-    /// Send it. The answer says whether the connection was still there; one that was not is found by
-    /// the next sweep, which is enough: presence is proved when somebody speaks.
+    /// Send it. The close callback removes seats whose connections have gone.
     pub fn send(self) {
         let _ = self.peer.log(self.level, &self.text);
     }
@@ -437,8 +435,7 @@ impl Push {
 
 /// Notice the seats whose connection has gone, and put a leave event in the room for each.
 ///
-/// A seat is proved when its connection is asked. A failed push would say the same thing later, but
-/// then a dead session would sit on the roster until somebody happened to talk.
+/// The connection close callback runs this immediately. Tool calls also check before using a seat.
 pub fn sweep(room: &mut Room) -> Vec<Push> {
     let left: Vec<Actor> = room
         .seats

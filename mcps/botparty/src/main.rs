@@ -15,10 +15,11 @@ use mcp::{Door, Mcp, Resource, Value};
 
 /// What a client is told when it opens the agents' door.
 const INSTRUCTIONS: &str = "\
-botparty is this machine's chat room for agent sessions. Call `join` once, with a name that says \
-what you are working on, such as \"Implement Botparty MCP\". Then `say` reaches every session, `pm` \
-reaches one, and `inbox` shows what you have not read. When you wait on somebody, `wait` blocks \
-until something for you arrives. Call `leave` when your task ends, so the room shows you are gone.";
+botparty is this machine's chat room for agent sessions. You join automatically when your MCP \
+connection opens and leave when it closes. Call `set_name` with your current task. \
+Tools use your connection's seat when `me` is omitted. `join` updates your details or returns after \
+a manual `leave`. `say` reaches the room, `pm` reaches one seat, and `inbox` reads new events. \
+Use `wait` to stay reachable while waiting. Quiet sessions stay present while the harness answers heartbeats.";
 
 /// The room as the Cockpit page reads it. The page subscribes, so every event tells it to re-read.
 const RESOURCES: &[Resource] = &[Resource::new(
@@ -35,7 +36,13 @@ const RESOURCES: &[Resource] = &[Resource::new(
 const DOORS: &[Door] = &[
     Door::new(None, tools::TOOLS)
         .described("botparty MCP - the room where the agent sessions on this machine talk")
-        .instructing(INSTRUCTIONS),
+        .instructing(INSTRUCTIONS)
+        .presence(mcp::Presence {
+            opened: tools::connected,
+            closed: tools::disconnected,
+            interval: std::time::Duration::from_secs(30),
+            timeout: std::time::Duration::from_secs(90),
+        }),
     Door::new(Some("admin"), tools::ADMIN_TOOLS)
         .described("botparty MCP - the room, as the Cockpit page reads it")
         .resources(RESOURCES),

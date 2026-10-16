@@ -34,6 +34,12 @@
 //! None of the three costs a dependency. `store` uses the `serde_json` already here, and the other two
 //! use only `std` and the `secret-tool` command the desktop ships.
 //!
+//! # Connection presence
+//!
+//! A door can use [`Door::presence`] to follow identified connections. The callbacks receive a [`Peer`]
+//! and the client identity. The library checks heartbeats and reports disconnects outside the registry lock.
+//! Other doors have no heartbeat thread. Connection identity does not establish a conversation identity.
+//!
 //! # Two protocols, one API
 //!
 //! The daemon is built for one of two MCP protocols and serves that one. The types and methods here
@@ -151,6 +157,17 @@ impl<T: 'static> Serves<T> {
     }
 }
 
+/// Optional connection callbacks. The library calls them outside its registry lock.
+/// `opened` runs once after client identification. `closed` runs when input closes or a heartbeat fails.
+pub struct Presence {
+    pub opened: fn(Peer, &Value) -> Result<(), String>,
+    pub closed: fn(Peer),
+    /// Time between heartbeat requests. Quiet clients stay connected while they answer.
+    pub interval: std::time::Duration,
+    /// Maximum time to wait for each heartbeat reply.
+    pub timeout: std::time::Duration,
+}
+
 pub struct Door {
     pub suffix: Option<&'static str>,
     /// What this door is for, in one line a person reads. `cargo xtask install` writes it into the
@@ -171,6 +188,7 @@ pub struct Door {
     /// list that could change would have no way to say so.
     pub templates: &'static [Template],
     pub prompts: Serves<Prompt>,
+    pub presence: Option<Presence>,
 }
 
 impl Door {
@@ -183,6 +201,15 @@ impl Door {
             resources: Serves::Fixed(&[]),
             templates: &[],
             prompts: Serves::Fixed(&[]),
+            presence: None,
+        }
+    }
+
+    /// Follow identified connections and check that their clients still respond.
+    pub const fn presence(self, presence: Presence) -> Door {
+        Door {
+            presence: Some(presence),
+            ..self
         }
     }
 
@@ -867,7 +894,7 @@ impl Ctx<'_> {
 /// A backend gets one from [`Ctx::peer`] and stores it with whatever belongs to that caller. It is
 /// small and `Copy`, and it holds no channel: it does not keep the connection open, and a connection
 /// that has gone is simply no longer found.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Peer {
     /// The registry id of the connection this handle names.
     conn: u64,

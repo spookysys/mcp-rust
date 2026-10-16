@@ -424,6 +424,8 @@ fn session<T: Mcp>(conn: UnixStream, door: &'static Door) {
 
     subs::register(id, tx.clone(), door);
 
+    let mut heartbeat_tx = None;
+    let mut opened = false;
     let inflight = Arc::new(AtomicUsize::new(0));
     let mut reader = BufReader::new(conn);
     let session = Session {
@@ -475,6 +477,40 @@ fn session<T: Mcp>(conn: UnixStream, door: &'static Door) {
             }
         };
 
+        // Responses belong to server requests. They must never enter the request dispatcher.
+        if req.get("method").is_none() && req.get("id").is_some() {
+            if req.get("result").is_some()
+                && let Some(sender) = &heartbeat_tx
+            {
+                let _ = mpsc::Sender::send(sender, req["id"].clone());
+            }
+            continue;
+        }
+        if !opened
+            && let Some(presence) = &door.presence
+            && let Some(info) = rpc::client_info(&req, &session)
+        {
+            let peer = crate::Peer { conn: id };
+            let result = std::panic::catch_unwind(|| (presence.opened)(peer, &info))
+                .unwrap_or_else(|_| Err("connection callback panicked".to_owned()));
+            if let Err(why) = result {
+                let _ = tx.send(line(feature::fault(req["id"].clone(), -32603, &why)));
+                break;
+            }
+            opened = true;
+            match reader.get_ref().try_clone() {
+                Ok(socket) => {
+                    heartbeat_tx = Some(heartbeat(
+                        socket,
+                        tx.clone(),
+                        presence.interval,
+                        presence.timeout,
+                    ))
+                }
+                Err(_) => break,
+            }
+        }
+
         // A notification has no id and gets no reply. It still reaches the dispatcher, because one
         // notification ends a subscription. It runs on the reader thread, not its own: the one
         // handler edits the registry, so it is cheap and takes no in-flight slot.
@@ -510,14 +546,103 @@ fn session<T: Mcp>(conn: UnixStream, door: &'static Door) {
     // `tx` and the one inside `session`. The writer lives until the last sender is gone, so an in-flight
     // request's cloned sender keeps it alive until that reply is written, even after the peer has left.
     subs::forget(id);
+    drop(heartbeat_tx);
+    if opened
+        && let Some(presence) = &door.presence
+        && std::panic::catch_unwind(|| (presence.closed)(crate::Peer { conn: id })).is_err()
+    {
+        eprintln!("{}: connection close callback panicked", T::NAME);
+    }
     drop(session);
     drop(tx);
+}
+
+/// Stop a connection only when its client fails to answer a ping. Chat activity is irrelevant.
+fn heartbeat(
+    socket: UnixStream,
+    tx: mpsc::Sender<Vec<u8>>,
+    interval: Duration,
+    timeout: Duration,
+) -> mpsc::Sender<Value> {
+    let (reply, replies) = mpsc::channel();
+    thread::spawn(move || {
+        let mut sequence = 0u64;
+        loop {
+            let next = std::time::Instant::now() + interval;
+            loop {
+                match replies
+                    .recv_timeout(next.saturating_duration_since(std::time::Instant::now()))
+                {
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    Err(mpsc::RecvTimeoutError::Timeout) => break,
+                    Ok(_) => {}
+                }
+            }
+            sequence += 1;
+            let id = serde_json::json!(format!("mcp-heartbeat-{sequence}"));
+            if tx
+                .send(line(
+                    serde_json::json!({"jsonrpc":"2.0", "id":id, "method":"ping"}),
+                ))
+                .is_err()
+            {
+                return;
+            }
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                match replies
+                    .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                {
+                    Ok(received) if received == id => break,
+                    Ok(_) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        let _ = socket.shutdown(std::net::Shutdown::Both);
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    reply
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Tool;
+
+    #[test]
+    fn heartbeats_keep_quiet_clients_and_close_unresponsive_clients() {
+        let (server, mut client) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let (tx, sent) = mpsc::channel();
+        let replies = heartbeat(
+            server,
+            tx,
+            Duration::from_millis(10),
+            Duration::from_millis(100),
+        );
+        for _ in 0..3 {
+            let bytes = sent.recv_timeout(Duration::from_secs(2)).unwrap();
+            let ping: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(ping["method"], "ping");
+            replies.send(ping["id"].clone()).unwrap();
+        }
+        let bytes = sent.recv_timeout(Duration::from_secs(2)).unwrap();
+        let ping: Value = serde_json::from_slice(&bytes).unwrap();
+        // A different response does not satisfy the outstanding heartbeat.
+        replies.send(serde_json::json!("wrong-id")).unwrap();
+        let mut byte = [0];
+        assert_eq!(
+            client.read(&mut byte).unwrap(),
+            0,
+            "missing reply to {}",
+            ping["id"]
+        );
+    }
 
     const NONE: &[Tool] = &[];
     const DOORS: &[Door] = &[

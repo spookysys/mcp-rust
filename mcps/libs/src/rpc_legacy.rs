@@ -165,3 +165,12 @@ fn with_uri(params: &Value, f: impl FnOnce(&str) -> Value) -> Result<Value, Faul
         None => Err(Fault::new(INVALID_PARAMS, "`uri` is required".to_owned())),
     }
 }
+
+/// Identify a client before dispatch, so its first tool call can use connection state.
+pub(crate) fn client_info(req: &Value, _: &Session) -> Option<Value> {
+    if req.get("id").is_some() && req["method"] == "initialize" {
+        Some(req["params"]["clientInfo"].clone())
+    } else {
+        None
+    }
+}

@@ -259,3 +259,15 @@ fn ttl(method: &str) -> Option<u64> {
         _ => None,
     }
 }
+
+/// The modern protocol carries client identity on each request instead of a handshake.
+pub(crate) fn client_info(req: &Value, session: &Session) -> Option<Value> {
+    if req.get("id").is_some()
+        && req["method"] != "initialize"
+        && declared(req.get("params").unwrap_or(&Value::Null), session).is_ok()
+    {
+        Some(req["params"]["_meta"]["io.modelcontextprotocol/clientInfo"].clone())
+    } else {
+        None
+    }
+}

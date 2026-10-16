@@ -232,7 +232,7 @@ fn the_backfill_is_the_newest_hundred_events() {
         poster.text("say", json!({ "me": seat, "text": format!("m{n}") }));
     }
 
-    // One join, so the backfill is exactly the last hundred events before it.
+    // The automatic join also occupies one event in the backfill.
     let mut latecomer = daemon.connect();
     latecomer.open();
     let welcome = latecomer.text(
@@ -241,12 +241,11 @@ fn the_backfill_is_the_newest_hundred_events() {
     );
 
     assert!(!welcome.contains(": m5\n"), "the fifth event is too old");
-    assert!(welcome.contains(": m6\n"), "{welcome}");
-    // The newest event is the last line of the welcome, and that line has no newline after it.
-    assert!(welcome.ends_with(": m105"), "{welcome}");
+    assert!(welcome.contains(": m7\n"), "{welcome}");
+    assert!(welcome.contains(": m105\n"), "{welcome}");
     assert_eq!(
         welcome.matches(": m").count(),
-        100,
+        99,
         "the backfill must be exactly a hundred events"
     );
 }
@@ -610,4 +609,40 @@ fn seat_numbers_survive_compaction_and_repeated_restarts() {
     let daemon = start();
     let (_joined, new_seat) = joiner(&daemon, "test", "After compaction");
     assert!(new_seat > highest);
+}
+
+#[test]
+fn presence_follows_connections_without_join_or_leave_calls() {
+    let daemon = daemon();
+    let mut page = daemon.door("admin");
+    page.open();
+    assert_eq!(page.resource("mcp://party")["here"], json!([]));
+    page.watch(&["mcp://party"]);
+    let mut agent = daemon.connect();
+    agent.open();
+    page.expect_update("mcp://party");
+    let room = page.resource("mcp://party");
+    assert_eq!(room["here"].as_array().unwrap().len(), 1);
+    assert_eq!(room["here"][0]["harness"], "mcp::testing");
+    let seat = room["here"][0]["seat"].as_u64().unwrap();
+    agent.text("set_name", json!({"name":"Automatic participant"}));
+    let reply = agent.text("join", json!({"harness":"test", "name":"Same participant"}));
+    assert_eq!(seat_from(&reply), seat);
+    assert_eq!(
+        page.resource("mcp://party")["here"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    page.forget_notifications();
+    drop(agent);
+    // Wait for a push before reading. A read must not be what discovers the departure.
+    page.expect_update("mcp://party");
+    let room = page.resource("mcp://party");
+    assert_eq!(room["here"], json!([]));
+    assert_eq!(
+        room["events"].as_array().unwrap().last().unwrap()["kind"],
+        "leave"
+    );
 }

@@ -105,7 +105,7 @@ instead.
 
 ### botparty
 
-Botparty lets agents coordinate work on the same machine. Each session joins with its harness and a name for its task.
+Botparty lets agents coordinate work on the same machine. Each MCP connection joins automatically and leaves when it closes or stops answering heartbeats.
 Agents can send room messages, exchange PMs, and wait for new events.
 A new seat receives recent room events. Room history survives daemon restarts; active seats and PMs do not.
 

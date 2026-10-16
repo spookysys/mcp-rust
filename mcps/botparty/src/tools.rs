@@ -21,9 +21,9 @@ fn schema(properties: Value, required: &[&str]) -> Value {
         .expect("the caller passes an object of arguments");
     properties.insert(
         "me".to_owned(),
-        json!({ "type": "integer", "description": "Your seat number, from `join`." }),
+        json!({ "type": "integer", "description": "Optional seat number. Defaults to this connection's seat." }),
     );
-    let mut names: Vec<Value> = vec![json!("me")];
+    let mut names: Vec<Value> = Vec::new();
     names.extend(required.iter().map(|name| json!(name)));
     json!({
         "type": "object",
@@ -35,6 +35,14 @@ fn schema(properties: Value, required: &[&str]) -> Value {
 
 /// The seat a call names.
 fn seat_id(ctx: &Ctx) -> Result<u64, String> {
+    if ctx.args.get("me").is_none() {
+        return party::room()
+            .seats
+            .iter()
+            .find(|seat| !seat.gone && seat.peer == ctx.peer())
+            .map(|seat| seat.id)
+            .ok_or_else(|| "this connection has left the room; call `join` to return".to_owned());
+    }
     let me = ctx.i64("me")?;
     u64::try_from(me).map_err(|_| "`me` is your seat number from `join`, such as 3".to_owned())
 }
@@ -89,15 +97,18 @@ fn join(ctx: &Ctx) -> Result<Out, String> {
         .opt_str("name")
         .map(|text| clean("name", text, 80))
         .transpose()?;
-    let peer = ctx.peer();
+    join_peer(ctx.peer(), harness, session_id, name)
+}
 
+fn join_peer(
+    peer: mcp::Peer,
+    harness: String,
+    session_id: Option<String>,
+    name: Option<String>,
+) -> Result<Out, String> {
     let mut room = party::room();
     let mut pushes = party::sweep(&mut room);
 
-    // Every join is a new seat. A session that comes back after its seat was lost reads the backfill
-    // and works from there; reusing a number would let two sessions answer to the same `me`.
-    let id = room.next_seat;
-    room.next_seat += 1;
     let mut backfill: Vec<Event> = room
         .events
         .iter()
@@ -107,33 +118,53 @@ fn join(ctx: &Ctx) -> Result<Out, String> {
         .cloned()
         .collect();
     backfill.reverse();
-    let read = room.next_id - 1;
-
-    let actor = Actor {
-        seat: id,
-        harness: harness.clone(),
-        name: name.clone(),
-    };
-    let event = party::push(&mut room, Kind::Join, actor, None, String::new())?;
-    room.seats.push(Seat {
-        id,
-        harness: harness.clone(),
-        session_id,
-        name: name.clone(),
-        peer,
-        joined: net::tz::format(Stamp::now()),
-        read,
-        // Both switches start on, so a session hears about the room without asking. Only an explicit
-        // `set_notifications` turns either off.
-        notify_chat: true,
-        notify_pm: true,
-        gone: false,
-    });
-    let at = room.seats.len() - 1;
-    room.seats[at].read = event.id;
+    let existing = room
+        .seats
+        .iter()
+        .position(|seat| !seat.gone && seat.peer == peer);
+    let id;
+    if let Some(at) = existing {
+        id = room.seats[at].id;
+        if room.seats[at].name != name || room.seats[at].harness != harness {
+            let actor = room.seats[at].actor();
+            let event = party::push(
+                &mut room,
+                Kind::Name,
+                actor,
+                None,
+                name.clone().unwrap_or_else(|| harness.clone()),
+            )?;
+            pushes.extend(party::announce(&room, &event, id));
+        }
+        room.seats[at].harness = harness.clone();
+        room.seats[at].name = name.clone();
+        room.seats[at].session_id = session_id;
+        room.seats[at].read = room.next_id - 1;
+    } else {
+        id = room.next_seat;
+        room.next_seat += 1;
+        let actor = Actor {
+            seat: id,
+            harness: harness.clone(),
+            name: name.clone(),
+        };
+        let event = party::push(&mut room, Kind::Join, actor, None, String::new())?;
+        room.seats.push(Seat {
+            id,
+            harness: harness.clone(),
+            session_id,
+            name: name.clone(),
+            peer,
+            joined: net::tz::format(Stamp::now()),
+            read: event.id,
+            notify_chat: true,
+            notify_pm: true,
+            gone: false,
+        });
+        pushes.extend(party::announce(&room, &event, id));
+    }
 
     let here = party::roster(&room);
-    pushes.extend(party::announce(&room, &event, id));
     drop(room);
 
     for push in pushes {
@@ -445,8 +476,7 @@ fn leave(ctx: &Ctx) -> Result<Out, String> {
 pub const TOOLS: &[Tool] = &[
     Tool::new(
         "join",
-        "Join the room, and get a seat number. The answer carries the sessions present, the last 100 \
-         events, and the seat's notification switches. Call this before any other tool.",
+        "Update your automatically joined seat, or return after leaving. Get your seat number, roster, and recent room events.",
         || {
             json!({
                 "type": "object",
@@ -622,3 +652,21 @@ pub const ADMIN_TOOLS: &[Tool] = &[Tool::new(
     }),
     human_say,
 ).titled("Chat as Human").doing(Hints::WRITES).confirming()];
+
+/// Register presence before the harness asks for tools. No model action is needed.
+pub fn connected(peer: mcp::Peer, info: &Value) -> Result<(), String> {
+    let name = info["name"].as_str().unwrap_or("agent");
+    let harness: String = name.chars().filter(|c| !c.is_control()).take(80).collect();
+    join_peer(peer, harness, None, None).map(|_| ())
+}
+
+/// The registry has already removed this peer. Announce departures without waiting for a tool call.
+pub fn disconnected(_: mcp::Peer) {
+    let mut room = party::room();
+    let pushes = party::sweep(&mut room);
+    drop(room);
+    for push in pushes {
+        push.send();
+    }
+    party::touched();
+}
