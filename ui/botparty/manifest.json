@@ -1,0 +1,11 @@
+{
+  "version": "0.1.0",
+  "dashboard": {
+    "index": {
+      "label": "Botparty",
+      "order": 48,
+      "path": "index.html",
+      "keywords": [{ "matches": ["mcp", "botparty", "chat", "agents", "coordination"] }]
+    }
+  }
+}
