@@ -257,7 +257,8 @@ pub(crate) fn join_files(files: impl IntoIterator<Item = String>) -> String {
 }
 
 /// Keep the head of something too long to keep whole, and say that it was cut.
-pub(crate) fn capped(text: String) -> String {    if text.len() <= LONGEST_TURN {
+pub(crate) fn capped(text: String) -> String {
+    if text.len() <= LONGEST_TURN {
         return text;
     }
     // Cut on a character boundary, so the result is still text a reader can show.
@@ -353,7 +354,11 @@ pub(crate) fn as_a_person(text: &str) -> Option<String> {
     {
         rest = rest[..start].trim_end();
     }
-    if rest.is_empty() || HARNESS_OPENERS.iter().any(|opener| rest.starts_with(opener)) {
+    if rest.is_empty()
+        || HARNESS_OPENERS
+            .iter()
+            .any(|opener| rest.starts_with(opener))
+    {
         return None;
     }
     Some(rest.to_owned())
@@ -393,6 +398,14 @@ pub(crate) fn unix_at(text: &str) -> Option<i64> {
     match net::date::parse_iso(text) {
         Ok(when) => Some(when.instant().unix()),
         Err(_) => None,
+    }
+}
+
+/// File changes can occur within one second and leave the byte count unchanged.
+pub(crate) fn file_stamp(path: &Path) -> String {
+    match std::fs::metadata(path) {
+        Ok(meta) => format!("{}:{:?}", meta.len(), meta.modified().ok()),
+        Err(_) => "missing".to_owned(),
     }
 }
 

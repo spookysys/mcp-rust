@@ -130,6 +130,8 @@ fn walk(report: &mut dyn FnMut(&str), cancelled: &dyn Fn() -> bool) -> Result<St
             now.saying = why.clone();
             now.trouble = vec![why.clone()];
             now.summary = why.clone();
+            drop(now);
+            mcp::changed(mcp::STATUS);
             return Err(why);
         }
     };
@@ -142,6 +144,8 @@ fn walk(report: &mut dyn FnMut(&str), cancelled: &dyn Fn() -> bool) -> Result<St
         said.push_str(&format!("\n  {why}"));
     }
     now.summary = said.clone();
+    drop(now);
+    mcp::changed(mcp::STATUS);
     Ok(said)
 }
 
@@ -226,7 +230,7 @@ pub fn find_chats(ctx: &Ctx) -> Result<Out, String> {
     let mut wanted = wanted(ctx)?;
     // Every match is needed to count them, and the grouping below cuts the answer down anyway. What
     // is capped is the answer, not the reading.
-    wanted.limit = MOST_HITS;
+    wanted.limit = 0;
     let hits = index::search(query, &wanted)?;
 
     let mut order: Vec<(String, String)> = Vec::new();
@@ -318,14 +322,18 @@ pub fn read_chat(ctx: &Ctx) -> Result<Out, String> {
         said.push_str("There is nothing in this conversation that reads as a turn.\n");
         return Ok(said.into());
     }
-    let last = (from + count - 1).min(total);
+    let last = from.saturating_add(count - 1).min(total);
     for (at, message) in messages.iter().enumerate().skip(from - 1).take(count) {
         said.push_str(&format!(
             "[{}] {} {}{}\n",
             at + 1,
             message.role.name(),
             stamp(message.at),
-            if message.sub { " (an agent inside the conversation)" } else { "" }
+            if message.sub {
+                " (an agent inside the conversation)"
+            } else {
+                ""
+            }
         ));
         said.push_str(&trimmed(&message.text, chars));
         said.push_str("\n\n");
@@ -348,7 +356,11 @@ pub fn list_chats(ctx: &Ctx) -> Result<Out, String> {
         Some(name) => Some(client_named(name)?.name().to_owned()),
         None => None,
     };
-    let sub = ctx.args.get("sub").and_then(Value::as_bool).unwrap_or(false);
+    let sub = ctx
+        .args
+        .get("sub")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let asked = limit(ctx, 20, MOST_HITS);
     let chats = index::sessions(client.as_deref(), sub, asked)?;
     if chats.is_empty() {
@@ -373,6 +385,12 @@ pub fn continue_command(ctx: &Ctx) -> Result<Out, String> {
 /// leaving it to finish with nobody watching. Calling again is always safe, and a call that arrives
 /// while the startup walk is still going waits for that one rather than starting a second.
 pub fn refresh_now(ctx: &Ctx) -> Result<Out, String> {
+    let wait = ctx.args.get("wait").and_then(Value::as_f64).unwrap_or(60.0);
+    if !wait.is_finite() || !(0.0..=60.0).contains(&wait) {
+        return Err("`wait` must be between 0 and 60 seconds".to_owned());
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f64(wait);
+
     // Claim the walk, or wait for the one the daemon started. Either way a walk is in progress before
     // the wait below begins, so a caller can never be told there was nothing to do about an index
     // that is about to be filled.
@@ -383,8 +401,6 @@ pub fn refresh_now(ctx: &Ctx) -> Result<Out, String> {
         });
     }
 
-    let wait = ctx.args.get("wait").and_then(Value::as_f64).unwrap_or(60.0);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f64(wait.max(0.0));
     while progress().running {
         if ctx.cancelled() || std::time::Instant::now() > deadline {
             let saying = progress().saying.clone();
@@ -403,11 +419,15 @@ pub fn refresh_now(ctx: &Ctx) -> Result<Out, String> {
     let tally = index::counts()?;
     Ok(format!(
         "{}\n{}",
-        if summary.is_empty() { "the index is as it was; nothing had changed" } else { &summary },
+        if summary.is_empty() {
+            "the index is as it was; nothing had changed"
+        } else {
+            &summary
+        },
         match tally["turns"].as_i64().unwrap_or(0) {
             0 => "Nothing is indexed, which means no client's history could be read. Check the \
                   paths on the history page."
-                    .to_owned(),
+                .to_owned(),
             turns => format!("{turns} turns are searchable."),
         }
     )
@@ -434,11 +454,17 @@ fn wanted(ctx: &Ctx) -> Result<Wanted, String> {
         dir: ctx.opt_str("directory").map(str::to_owned),
         since: when("since")?,
         until: when("until")?,
-        sub: ctx.args.get("sub").and_then(Value::as_bool).unwrap_or(false),
+        sub: ctx
+            .args
+            .get("sub")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         role: match ctx.opt_str("role") {
             Some(name) => Some(
                 Role::named(name)
-                    .ok_or_else(|| format!("`{name}` is not a role; they are user, assistant, tool"))?
+                    .ok_or_else(|| {
+                        format!("`{name}` is not a role; they are user, assistant, tool")
+                    })?
                     .name()
                     .to_owned(),
             ),
@@ -477,10 +503,7 @@ fn client_named(name: &str) -> Result<Client, String> {
 
 /// One conversation, as its own client's store has it right now.
 ///
-/// The index is asked first, because it is what knows the title, the directory and how to open the
-/// thing; when it has never heard of the conversation, its own client is asked directly, so a
-/// conversation from the last five minutes - which no walk has read yet - can still be read and
-/// continued.
+/// Read current source metadata so new continuation files and changed paths take effect immediately.
 fn open(client: Client, id: &str) -> Result<(Found, Vec<crate::source::Message>), String> {
     let (found, at) = locate(client, id)?;
     let messages = client.messages(&at, &found)?;
@@ -498,33 +521,17 @@ fn locate(client: Client, id: &str) -> Result<(Found, PathBuf), String> {
     }
     let at = PathBuf::from(&setting.path);
 
-    let known = index::one(client.name(), id)?;
-    let mut found = Found {
-        id: id.to_owned(),
-        title: known.as_ref().map_or(String::new(), |one| text(one, "title")),
-        dir: known.as_ref().map_or(String::new(), |one| text(one, "directory")),
-        sub: known.as_ref().is_some_and(|one| one["sub"] == true),
-        started: known.as_ref().map_or(0, |one| one["started"].as_i64().unwrap_or(0)),
-        updated: known.as_ref().map_or(0, |one| one["updated"].as_i64().unwrap_or(0)),
-        stamp: String::new(),
-        key: known.as_ref().map_or(String::new(), |one| text(one, "file")),
-    };
-    // Two clients keep a conversation in a file named after it, so the index's memory of the
-    // conversation is not enough to open one: the file has to be asked for by name.
-    let needs_a_file = matches!(client, Client::Claude | Client::Codex);
-    if known.is_none() || (found.key.is_empty() && needs_a_file) {
-        match client.sessions(&at)?.into_iter().find(|s| s.id == id) {
-            Some(live) => found = live,
-            None if known.is_none() => {
-                return Err(format!(
-                    "there is no conversation {id} in {}'s {}",
-                    client.label(),
-                    short(&at)
-                ));
-            }
-            None => {}
-        }
-    }
+    let found = client
+        .sessions(&at)?
+        .into_iter()
+        .find(|session| session.id == id)
+        .ok_or_else(|| {
+            format!(
+                "there is no conversation {id} in {}'s {}",
+                client.label(),
+                short(&at)
+            )
+        })?;
     Ok((found, at))
 }
 
@@ -543,17 +550,12 @@ fn short(path: &Path) -> String {
     }
 }
 
-/// One field of a JSON row, as text.
-fn text(row: &Value, key: &str) -> String {
-    row[key].as_str().unwrap_or_default().to_owned()
-}
-
 /// The lines that carry on with a conversation: where it ran, and what opens it there.
 fn resume_line(client: Client, found: &Found, id: &str) -> String {
-    let command = client.resume().replace("{id}", id);
+    let command = client.resume().replace("{id}", &shell_word(id));
     match found.dir.trim() {
         "" => command,
-        dir => format!("cd {dir} && {command}"),
+        dir => format!("cd -- {} && {command}", shell_word(dir)),
     }
 }
 
@@ -582,12 +584,16 @@ fn stamp(unix: i64) -> String {
 /// What to say when a search found nothing, which is very often because there is nothing to search.
 fn empty_note() -> Result<String, String> {
     Ok(match index::empty()? {
-        true => "Nothing has been indexed yet. Call `refresh` and wait for it, or set the clients' \
+        true => {
+            "Nothing has been indexed yet. Call `refresh` and wait for it, or set the clients' \
                  paths on the history page first."
-            .to_owned(),
-        false => "Nothing matched. Fewer words match more than more words do: this looks for turns \
+                .to_owned()
+        }
+        false => {
+            "Nothing matched. Fewer words match more than more words do: this looks for turns \
                   holding all of them, with the last one allowed to be unfinished."
-            .to_owned(),
+                .to_owned()
+        }
     })
 }
 
@@ -597,5 +603,21 @@ fn trimmed(text: &str, chars: usize) -> String {
         return text.to_owned();
     }
     let head: String = text.chars().take(chars).collect();
-    format!("{head}\n[... {} characters more; raise `chars` to see them]", text.chars().count() - chars)
+    format!(
+        "{head}\n[... {} characters more; raise `chars` to see them]",
+        text.chars().count() - chars
+    )
+}
+
+/// Quote text that the shell could split or execute.
+fn shell_word(text: &str) -> String {
+    if !text.is_empty()
+        && text
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_./-".contains(&c))
+    {
+        text.to_owned()
+    } else {
+        format!("'{}'", text.replace('\'', "'\"'\"'"))
+    }
 }

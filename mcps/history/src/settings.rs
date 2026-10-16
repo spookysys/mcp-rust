@@ -35,6 +35,9 @@ pub struct Setting {
 /// pointed at yet.
 pub fn all() -> Result<Vec<(Client, Setting)>, String> {
     let file = mcp::store::load(&directory()?, FILE)?;
+    if let Some(value) = &file {
+        validate(value)?;
+    }
     let nothing = Value::Null;
     let root = file.as_ref().unwrap_or(&nothing);
     Ok(Client::ALL
@@ -71,9 +74,10 @@ pub fn set(client: Client, path: Option<&str>, autodetect: Option<bool>) -> Resu
     let dir = directory()?;
     let name = client.name();
     let (path, autodetect) = mcp::store::update(&dir, FILE, |file| {
-        if !file.is_object() {
+        if file.is_null() {
             *file = json!({ "clients": {} });
         }
+        validate(file)?;
         let record = &mut file["clients"][name];
         if !record.is_object() {
             *record = json!({});
@@ -125,9 +129,10 @@ pub fn seed() -> Result<Vec<(Client, Option<String>)>, String> {
         written.push((finding.client, finding.path.clone()));
     }
     mcp::store::update(&dir, FILE, |file| {
-        if !file.is_object() {
+        if file.is_null() {
             *file = json!({ "clients": {} });
         }
+        validate(file)?;
         for finding in &seeded {
             let record = &mut file["clients"][finding.client.name()];
             if !record.is_object() {
@@ -173,7 +178,11 @@ pub fn detect(which: &[Client]) -> Vec<Finding> {
                 match client.sessions(&candidate) {
                     Ok(found) if !found.is_empty() => {
                         let last = found.iter().map(|f| f.updated).max();
-                        tried.push(format!("{}: {} conversations", candidate.display(), found.len()));
+                        tried.push(format!(
+                            "{}: {} conversations",
+                            candidate.display(),
+                            found.len()
+                        ));
                         if best.as_ref().is_none_or(|(_, most, _)| found.len() > *most) {
                             best = Some((candidate, found.len(), last));
                         }
@@ -209,4 +218,20 @@ pub fn detect(which: &[Client]) -> Vec<Finding> {
 /// The settings this daemon keeps.
 pub fn directory() -> Result<PathBuf, String> {
     mcp::xdg::config("history")
+}
+
+/// Refuse malformed settings before a refresh treats them as disabled clients.
+fn validate(value: &Value) -> Result<(), String> {
+    let clients = value["clients"]
+        .as_object()
+        .ok_or("clients.json must contain a `clients` object")?;
+    for record in clients.values() {
+        if !record.is_object()
+            || record.get("path").is_some_and(|v| !v.is_string())
+            || record.get("autodetect").is_some_and(|v| !v.is_boolean())
+        {
+            return Err("clients.json contains an invalid client setting".to_owned());
+        }
+    }
+    Ok(())
 }

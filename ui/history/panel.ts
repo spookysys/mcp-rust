@@ -107,7 +107,7 @@ export function clientsPanel(mcp: Mcp, status: Record<string, unknown>): HTMLEle
     const answer = el("p", { class: "answer" });
 
     const rows: PanelRow[] = clients().map((client) => {
-        const path = el("input", { type: "text", value: client.path, size: 58 });
+        const path = el("input", { id: `history-path-${client.client}`, type: "text", value: client.path, size: 58 });
         const autodetect = el("input", { type: "checkbox", checked: client.autodetect });
         return { client, path, autodetect, found: el("p", { class: "hint" }, describe(client)) };
     });
@@ -187,6 +187,8 @@ export function clientsPanel(mcp: Mcp, status: Record<string, unknown>): HTMLEle
                 for (const row of rows) {
                     const fresh = clients().find((client) => client.client === row.client.client);
                     if (!fresh) continue;
+                    if (row.path.value === row.client.path) row.path.value = fresh.path;
+                    if (row.autodetect.checked === row.client.autodetect) row.autodetect.checked = fresh.autodetect;
                     row.client = fresh;
                     fill(row.found, describe(fresh));
                 }
@@ -209,7 +211,7 @@ export function clientsPanel(mcp: Mcp, status: Record<string, unknown>): HTMLEle
             el(
                 "div",
                 { class: "field" },
-                el("span", {}, row.client.label),
+                el("label", { for: row.path.id }, row.client.label),
                 // The path and its checkbox share a line: the box goes at the right of the thing it
                 // governs, not on a line of its own under it. `.row` is the app's horizontal line,
                 // the same one a form's buttons sit on, so this needs no styling of its own.
@@ -240,6 +242,7 @@ export function indexPanel(mcp: Mcp, reading: Mcp, status: Record<string, unknow
     const answer = el("p", { class: "answer" });
     const reading_line = el("p", { class: "hint" });
     const held = el("div");
+    const trouble = el("p", { class: "answer failed", role: "status" });
     const forget = button(mcp, "forget_index", {}, "Throwing the index away", "Throw the index away");
 
     const draw = () => {
@@ -269,6 +272,7 @@ export function indexPanel(mcp: Mcp, reading: Mcp, status: Record<string, unknow
                   ? `Last read ${String(index.at)}.`
                   : "Nothing has been read yet.",
         );
+        fill(trouble, [index.problem, ...(Array.isArray(index.trouble) ? index.trouble : [])].filter(Boolean).join("\n"));
         // Throwing the index away is refused while something is reading it, so the button is not
         // offered then. A button that can only answer "no" is worse than one that says why it is off.
         forget.disabled = Boolean(index.reading);
@@ -353,6 +357,7 @@ export function indexPanel(mcp: Mcp, reading: Mcp, status: Record<string, unknow
         ),
         held,
         reading_line,
+        trouble,
         el(
             "div",
             { class: "row" },

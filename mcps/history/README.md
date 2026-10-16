@@ -24,9 +24,8 @@ person --> the page --> mcp-history-admin.sock  --> where each history is
 It does not write to any of those four stores, and it opens every one of them read-only. Those are
 other programs' files, and one of them is probably running while you read this.
 
-It does not copy them either. The index in `~/.cache/mcp-history` holds the turns in a form that can
-be searched by term and ranked; everything it describes is still where its client put it. Delete the
-index and you lose a rebuild, and nothing else.
+The index in `~/.cache/mcp-history` stores searchable copies of the turns. The original files stay in each client's store.
+Delete the index and call `refresh` to rebuild it.
 
 ## The tools
 
@@ -42,8 +41,9 @@ On the reading door, which is what an agent uses:
 - **`list_chats`** - the conversations that changed most recently, for when you remember when rather
   than what.
 - **`continue_command`** - the two lines that carry one on: `cd <where it ran> && <the agent>
-  --resume <id>`, spelled for whichever client it was.
-- **`refresh`** - read what has changed since the last time.
+  --resume <id>`, spelled for whichever client it was. Paths and session IDs are quoted for the shell.
+- **`refresh`** - read what has changed since the last time. The optional `wait` accepts 0 to 60 seconds.
+  The read continues after that wait ends.
 
 On the admin door, which is what the page uses: `who`, `detect`, `set_client`, `forget_index`.
 
@@ -63,7 +63,7 @@ on another disk is a reasonable thing to have, and a wrong path is usually a typ
 
 One SQLite file with an FTS5 table in it, in `~/.cache/mcp-history`. It is a cache in the strict
 sense: every row can be built again from the stores it describes, so it is safe to delete at any
-moment, and `forget_index` is just that.
+moment when no refresh is running. `forget_index` refuses deletion during a refresh.
 
 A walk reads the conversations whose source has changed since the last time, one at a time, and only
 holds the index for the length of one conversation's write. So a search that arrives while the index
@@ -71,9 +71,11 @@ is being built waits for at most one conversation and answers from what is alrea
 over years of history takes about two minutes on the machine this was written on, and it happens in
 the background while the daemon answers.
 
-A conversation is read again whole when its source changes, which is what makes a half-written file
-impossible to half-index. The change marker is each source's own: a row's updated time, or a file's
-size and modification time.
+A refresh replaces each changed conversation in one transaction. Readers see either the old turns or the new turns.
+The change marker includes the source path, file list, and source timestamps. SQLite file markers also include the WAL for Agy.
+An unreadable store keeps its previous search results and reports an error. An empty path removes that client's results on the next refresh.
+`read_chat` reads the current source files, including new continuation files that have not been indexed.
+Each turn is limited to 64 KiB. A marker shows where longer text was cut.
 
 ## What is left out
 

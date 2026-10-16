@@ -80,9 +80,16 @@ pub(super) fn sessions(dir: &Path) -> Result<Vec<Found>, String> {
             if id.is_empty() {
                 continue;
             }
-            let changed = unix_at(&modified)
-                .map(|t| t.to_string())
-                .unwrap_or_else(|| modified.clone());
+            let transcript = dir.join(format!("{id}.db"));
+            match std::fs::metadata(&transcript) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("cannot read {}: {e}", transcript.display())),
+            }
+            let changed = format!(
+                "{modified}:{}",
+                database_stamp(&dir.join(format!("{id}.db")))
+            );
             listed.push(id.clone());
             found.push(Found {
                 id,
@@ -132,7 +139,7 @@ pub(super) fn sessions(dir: &Path) -> Result<Vec<Found>, String> {
             sub: false,
             started: when,
             updated: when,
-            stamp: format!("file:{when}"),
+            stamp: database_stamp(&path),
             key: String::new(),
         });
     }
@@ -168,17 +175,13 @@ pub(super) fn messages(dir: &Path, session: &Found) -> Result<Vec<Message>, Stri
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let rows = query
         .query_map([], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, Option<Vec<u8>>>(1)?,
-            ))
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<Vec<u8>>>(1)?))
         })
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
 
     let mut messages = Vec::new();
     for row in rows {
-        let (kind, payload) =
-            row.map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let (kind, payload) = row.map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         // A step with no payload is one Agy wrote a row for and never filled in.
         let Some(payload) = payload else { continue };
         let wire = Wire(&payload);
@@ -195,7 +198,11 @@ pub(super) fn messages(dir: &Path, session: &Found) -> Result<Vec<Message>, Stri
         // error wants the command.
         let mut said: Vec<(Role, String)> = Vec::new();
         match kind {
-            14 => push(&mut said, Role::User, wire.sub(19).and_then(|body| body.text(2))),
+            14 => push(
+                &mut said,
+                Role::User,
+                wire.sub(19).and_then(|body| body.text(2)),
+            ),
             // `20.1` is what the model said. `20.8` is the same text written again, and is read only
             // when the first is empty, which happens on the turns where it said nothing at all.
             15 => {
@@ -249,4 +256,13 @@ fn open(db: &Path) -> Result<Connection, String> {
         .map_err(|e| format!("cannot read {}: {e}", db.display()))?;
     let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
     Ok(conn)
+}
+
+/// SQLite can append new turns to its WAL before it changes the database file.
+fn database_stamp(path: &Path) -> String {
+    format!(
+        "{}:{}",
+        super::file_stamp(path),
+        super::file_stamp(&PathBuf::from(format!("{}-wal", path.display())))
+    )
 }

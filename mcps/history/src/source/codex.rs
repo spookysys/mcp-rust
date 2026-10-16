@@ -48,11 +48,13 @@ pub(super) fn sessions(root: &Path) -> Result<Vec<Found>, String> {
         return Err(format!("{} is not there", root.display()));
     }
     let mut files = Vec::new();
-    for year in dirs(root) {
-        for month in dirs(&year) {
-            for day in dirs(&month) {
-                for entry in fs::read_dir(&day).into_iter().flatten().flatten() {
-                    let path = entry.path();
+    for year in dirs(root)? {
+        for month in dirs(&year)? {
+            for day in dirs(&month)? {
+                for entry in
+                    fs::read_dir(&day).map_err(|e| format!("cannot read {}: {e}", day.display()))?
+                {
+                    let path = entry.map_err(|e| e.to_string())?.path();
                     if path.extension().is_some_and(|e| e == "jsonl") {
                         files.push(path);
                     }
@@ -90,7 +92,11 @@ pub(super) fn sessions(root: &Path) -> Result<Vec<Found>, String> {
             started: when,
             updated: parts.iter().map(|part| part.modified).max().unwrap_or(when),
             stamp: parts.iter().map(Part::stamp).collect::<Vec<_>>().join(","),
-            key: join_files(parts.iter().map(|part| part.path.to_string_lossy().into_owned())),
+            key: join_files(
+                parts
+                    .iter()
+                    .map(|part| part.path.to_string_lossy().into_owned()),
+            ),
         });
     }
     Ok(found)
@@ -106,7 +112,6 @@ struct Part {
     when: i64,
     /// When the file was last written, and how big it is. Together, what says it has changed.
     modified: i64,
-    len: u64,
     /// Whether this file belongs to an agent that was started inside another conversation.
     sub: bool,
     /// The opening words of the first thing somebody asked, which is what a Codex conversation is
@@ -125,7 +130,10 @@ impl Part {
         let file = fs::File::open(path).ok()?;
         let mut meta: Option<Value> = None;
         let mut asked = String::new();
-        for line in BufReader::new(file.take(HEAD)).lines().map_while(Result::ok) {
+        for line in BufReader::new(file.take(HEAD))
+            .lines()
+            .map_while(Result::ok)
+        {
             let Ok(value) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
@@ -176,7 +184,6 @@ impl Part {
             cwd: payload["cwd"].as_str().unwrap_or_default().to_owned(),
             when,
             modified,
-            len: written.len(),
             sub: payload["parent_thread_id"].as_str().is_some(),
             asked,
         })
@@ -185,19 +192,17 @@ impl Part {
     /// What this file looks like now, for the change marker of the conversation it belongs to. Every
     /// file of the conversation contributes, so a change to any of them is a change to all of it.
     fn stamp(&self) -> String {
-        format!("{}-{}", self.len, self.modified)
+        super::file_stamp(&self.path)
     }
 }
 
 /// The directories directly inside one, unsorted: the order a year's months are read in does not
 /// matter to anything here.
-fn dirs(at: &Path) -> Vec<PathBuf> {
+fn dirs(at: &Path) -> Result<Vec<PathBuf>, String> {
     fs::read_dir(at)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
+        .map_err(|e| format!("cannot read {}: {e}", at.display()))?
+        .map(|entry| entry.map(|entry| entry.path()).map_err(|e| e.to_string()))
+        .filter(|entry| entry.as_ref().map_or(true, |path| path.is_dir()))
         .collect()
 }
 

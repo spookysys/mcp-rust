@@ -64,16 +64,7 @@ fn spawn(wipe: bool, before: impl FnOnce()) -> Alone {
         let _ = std::fs::remove_dir_all(&root);
         // SAFETY: the lock above means no other thread of this binary is running a test, so none is
         // spawning a process or reading the environment. `Once` means this runs exactly once.
-        unsafe { std::env::set_var("HOME", root.join("home")) };
-        unsafe { std::env::set_var("XDG_DATA_HOME", root.join("home/.local/share")) };
-        unsafe { std::env::set_var("XDG_CACHE_HOME", root.join("cache")) };
-        unsafe { std::env::set_var("XDG_CONFIG_HOME", root.join("config")) };
     });
-    // `CLAUDE_CONFIG_DIR` and `CODEX_HOME` would otherwise move two of the stores out of the home
-    // directory this test built, and the daemon would look where the developer put theirs.
-    unsafe { std::env::remove_var("CLAUDE_CONFIG_DIR") };
-    unsafe { std::env::remove_var("CODEX_HOME") };
-    unsafe { std::env::remove_var("ANTIGRAVITY_HOME") };
 
     if wipe {
         let _ = std::fs::remove_dir_all(root.join("config"));
@@ -82,7 +73,22 @@ fn spawn(wipe: bool, before: impl FnOnce()) -> Alone {
     before();
 
     let stores = Stores::build(&root.join("home"));
-    let daemon = Daemon::start(env!("CARGO_BIN_EXE_historyd"), "history");
+    let daemon = Daemon::with_env(
+        env!("CARGO_BIN_EXE_historyd"),
+        "history",
+        &[
+            ("HOME", &root.join("home")),
+            ("XDG_DATA_HOME", &root.join("home/.local/share")),
+            ("XDG_CACHE_HOME", &root.join("cache")),
+            ("XDG_CONFIG_HOME", &root.join("config")),
+            ("CLAUDE_CONFIG_DIR", &root.join("home/.claude")),
+            ("CODEX_HOME", &root.join("home/.codex")),
+            (
+                "ANTIGRAVITY_HOME",
+                &root.join("home/.gemini/antigravity-cli"),
+            ),
+        ],
+    );
     Alone {
         daemon,
         stores,
@@ -209,10 +215,8 @@ fn the_paths_it_found_are_the_ones_it_saved() {
     conn.open();
 
     let saved: Value = serde_json::from_str(
-        &std::fs::read_to_string(
-            std::env::var("XDG_CONFIG_HOME").expect("the test set it") + "/mcp-history/clients.json",
-        )
-        .expect("the settings file"),
+        &std::fs::read_to_string(scratch().join("config/mcp-history/clients.json"))
+            .expect("the settings file"),
     )
     .expect("JSON");
     assert_eq!(
@@ -232,24 +236,23 @@ fn autodetect_proposes_and_saving_is_a_separate_step() {
     let alone = daemon();
     let mut conn = alone.door("admin");
     conn.open();
-    let before = std::fs::read_to_string(
-        std::env::var("XDG_CONFIG_HOME").expect("the test set it") + "/mcp-history/clients.json",
-    )
-    .expect("the settings file");
+    let before = std::fs::read_to_string(scratch().join("config/mcp-history/clients.json"))
+        .expect("the settings file");
 
     let found = data(&conn.tool("detect", json!({})));
 
-    let after = std::fs::read_to_string(
-        std::env::var("XDG_CONFIG_HOME").expect("the test set it") + "/mcp-history/clients.json",
-    )
-    .expect("the settings file");
+    let after = std::fs::read_to_string(scratch().join("config/mcp-history/clients.json"))
+        .expect("the settings file");
     assert_eq!(before, after, "detect wrote to the settings file");
 
     let findings = found["found"].as_array().expect("findings");
     assert_eq!(findings.len(), 4);
     for finding in findings {
         assert_eq!(finding["found"], true, "{finding}");
-        assert!(finding["sessions"].as_i64().expect("a count") > 0, "{finding}");
+        assert!(
+            finding["sessions"].as_i64().expect("a count") > 0,
+            "{finding}"
+        );
     }
 }
 
@@ -337,7 +340,9 @@ fn what_the_model_answered_is_found_as_well() {
     ] {
         let found = hits(&mut conn, answered, json!({}));
         assert!(
-            found.iter().any(|hit| hit["client"] == client && hit["who"] == "assistant"),
+            found
+                .iter()
+                .any(|hit| hit["client"] == client && hit["who"] == "assistant"),
             "`{answered}` was not found in {client}: {found:?}"
         );
     }
@@ -365,7 +370,10 @@ fn a_hit_says_which_conversation_and_where_it_ran() {
         "a time on the wire carries its offset: {hit}"
     );
     assert!(
-        hit["said"].as_str().expect("what was said").contains("socket"),
+        hit["said"]
+            .as_str()
+            .expect("what was said")
+            .contains("socket"),
         "{hit}"
     );
 }
@@ -381,7 +389,9 @@ fn what_a_command_printed_is_searchable() {
 
     let found = hits(&mut conn, "Recv-Q", json!({}));
     assert!(
-        found.iter().any(|hit| hit["client"] == "opencode" && hit["who"] == "tool"),
+        found
+            .iter()
+            .any(|hit| hit["client"] == "opencode" && hit["who"] == "tool"),
         "{found:?}"
     );
 }
@@ -459,14 +469,30 @@ fn a_search_can_be_narrowed() {
     assert!(!claude_only.is_empty());
     assert!(claude_only.iter().all(|hit| hit["client"] == "claude"));
 
-    let elsewhere = hits(&mut conn, OPENCODE_SAID, json!({ "directory": "/home/you/work/other" }));
+    let elsewhere = hits(
+        &mut conn,
+        OPENCODE_SAID,
+        json!({ "directory": "/home/you/work/other" }),
+    );
     assert!(elsewhere.is_empty(), "{elsewhere:?}");
-    let here = hits(&mut conn, OPENCODE_SAID, json!({ "directory": "/home/you/work/app" }));
+    let here = hits(
+        &mut conn,
+        OPENCODE_SAID,
+        json!({ "directory": "/home/you/work/app" }),
+    );
     assert_eq!(here.len(), 1, "{here:?}");
 
     // Codex's conversation is from the third of October, and Claude's from the first.
-    let later = hits(&mut conn, "the", json!({ "since": "2026-10-03", "client": "codex" }));
-    let earlier = hits(&mut conn, "the", json!({ "until": "2026-10-02", "client": "codex" }));
+    let later = hits(
+        &mut conn,
+        "the",
+        json!({ "since": "2026-10-03", "client": "codex" }),
+    );
+    let earlier = hits(
+        &mut conn,
+        "the",
+        json!({ "until": "2026-10-02", "client": "codex" }),
+    );
     assert!(!later.is_empty(), "the codex turns are from the third");
     assert!(earlier.is_empty(), "{earlier:?}");
 }
@@ -482,7 +508,11 @@ fn every_word_must_be_there_and_the_last_one_may_be_unfinished() {
 
     assert_eq!(hits(&mut conn, "socket quieter", json!({})).len(), 1);
     assert!(hits(&mut conn, "socket quieter nonsense", json!({})).is_empty());
-    assert_eq!(hits(&mut conn, "quie", json!({})).len(), 1, "a word being typed");
+    assert_eq!(
+        hits(&mut conn, "quie", json!({})).len(),
+        1,
+        "a word being typed"
+    );
 }
 
 /// A search with no words in it is answered with a sentence rather than a fault from FTS5's own
@@ -541,7 +571,10 @@ fn a_conversation_continued_into_another_file_is_one_conversation() {
     for said in [CODEX_SAID, CODEX_CONTINUED] {
         let found = hits(&mut conn, said, json!({ "client": "codex" }));
         assert_eq!(found.len(), 1, "`{said}`: {found:?}");
-        assert_eq!(found[0]["session"], "01a00000-fixture", "`{said}`: {found:?}");
+        assert_eq!(
+            found[0]["session"], "01a00000-fixture",
+            "`{said}`: {found:?}"
+        );
     }
 
     let read = conn.text(
@@ -609,16 +642,30 @@ fn list_chats_is_newest_first_and_leaves_the_empty_out() {
 
     let answer = data(&conn.tool("list_chats", json!({})));
     let chats = answer["chats"].as_array().expect("chats");
-    assert_eq!(chats.len(), 6, "six conversations across the four clients: {chats:#?}");
+    assert_eq!(
+        chats.len(),
+        6,
+        "six conversations across the four clients: {chats:#?}"
+    );
 
-    let times: Vec<i64> = chats.iter().filter_map(|chat| chat["updated"].as_i64()).collect();
+    let times: Vec<i64> = chats
+        .iter()
+        .map(|chat| {
+            net::tz::parse(chat["updated"].as_str().expect("a wall clock with offset"))
+                .unwrap()
+                .instant()
+                .unix()
+        })
+        .collect();
     let mut sorted = times.clone();
     sorted.sort_unstable_by(|a, b| b.cmp(a));
     assert_eq!(times, sorted, "not newest first");
 
     // The subagent's file is a conversation of its own in Codex, and it is not in this list.
     assert!(
-        !chats.iter().any(|chat| chat["session"] == "01a00001-fixture"),
+        !chats
+            .iter()
+            .any(|chat| chat["session"] == "01a00001-fixture"),
         "{chats:#?}"
     );
 }
@@ -641,7 +688,7 @@ fn read_chat_gives_the_turns_in_order_and_the_lines_that_continue_it() {
     assert!(said.contains("OpenCode - Socket tuning"), "{said}");
     assert!(said.contains("/home/you/work/app"), "{said}");
     assert!(
-        said.contains("cd /home/you/work/app && opencode --session ses_fixture_main"),
+        said.contains("cd -- /home/you/work/app && opencode --session ses_fixture_main"),
         "{said}"
     );
     let asked = said.find(OPENCODE_SAID).expect("the question");
@@ -742,22 +789,22 @@ fn every_client_is_carried_on_with_its_own_command() {
         (
             "opencode",
             "ses_fixture_main",
-            "cd /home/you/work/app && opencode --session ses_fixture_main",
+            "cd -- /home/you/work/app && opencode --session ses_fixture_main",
         ),
         (
             "claude",
             "claude-fixture",
-            "cd /home/you/work/app && claude --resume claude-fixture",
+            "cd -- /home/you/work/app && claude --resume claude-fixture",
         ),
         (
             "codex",
             "01a00000-fixture",
-            "cd /home/you/work/cart && codex resume 01a00000-fixture",
+            "cd -- /home/you/work/cart && codex resume 01a00000-fixture",
         ),
         (
             "agy",
             "agy-fixture",
-            "cd /home/you/work/level && agy --conversation agy-fixture",
+            "cd -- /home/you/work/level && agy --conversation agy-fixture",
         ),
     ] {
         let said = conn.text(
@@ -779,7 +826,10 @@ fn a_conversation_no_walk_has_read_can_still_be_carried_on_with() {
 
     // A conversation written now, which no walk has indexed: the index is emptied and only the
     // store knows about it.
-    let deeper = alone.stores.root.join(".claude/projects/-home-you-work-app");
+    let deeper = alone
+        .stores
+        .root
+        .join(".claude/projects/-home-you-work-app");
     std::fs::write(
         deeper.join("brand-new-fixture.jsonl"),
         json!({
@@ -797,7 +847,7 @@ fn a_conversation_no_walk_has_read_can_still_be_carried_on_with() {
     );
     assert_eq!(
         said,
-        "cd /home/you/work/app && claude --resume brand-new-fixture"
+        "cd -- /home/you/work/app && claude --resume brand-new-fixture"
     );
 }
 
@@ -821,7 +871,10 @@ fn throwing_the_index_away_while_a_read_is_running_is_refused() {
     let started = reading.text("refresh", json!({ "wait": 0 }));
     let reply = admin.tool("forget_index", json!({}));
 
-    assert_eq!(reply["result"]["isError"], true, "answered `{started}`, then {reply}");
+    assert_eq!(
+        reply["result"]["isError"], true,
+        "answered `{started}`, then {reply}"
+    );
     let said = reply["result"]["content"][0]["text"]
         .as_str()
         .expect("a message");
@@ -843,7 +896,7 @@ fn the_index_can_be_thrown_away_and_built_again() {
     assert!(!hits(&mut conn, OPENCODE_SAID, json!({})).is_empty());
 
     let said = admin.text("forget_index", json!({}));
-    assert!(said.contains("the next search builds it again"), "{said}");
+    assert!(said.contains("refresh"), "{said}");
     assert!(hits(&mut conn, OPENCODE_SAID, json!({})).is_empty());
 
     indexed(&mut conn);
@@ -873,7 +926,10 @@ fn a_conversation_that_changed_is_read_again() {
     conn.open();
     indexed(&mut conn);
 
-    let file = alone.stores.claude_dir().join("-home-you-work-app/claude-fixture.jsonl");
+    let file = alone
+        .stores
+        .claude_dir()
+        .join("-home-you-work-app/claude-fixture.jsonl");
     let mut text = std::fs::read_to_string(&file).expect("the transcript");
     text.push('\n');
     text.push_str(
@@ -903,8 +959,13 @@ fn a_conversation_that_is_gone_is_dropped() {
     indexed(&mut conn);
     assert!(!hits(&mut conn, CLAUDE_SAID, json!({})).is_empty());
 
-    std::fs::remove_file(alone.stores.claude_dir().join("-home-you-work-app/claude-fixture.jsonl"))
-        .expect("removing the transcript");
+    std::fs::remove_file(
+        alone
+            .stores
+            .claude_dir()
+            .join("-home-you-work-app/claude-fixture.jsonl"),
+    )
+    .expect("removing the transcript");
     let again = conn.text("refresh", json!({ "wait": 60 }));
 
     assert!(again.contains("1 carried away"), "{again}");
@@ -932,7 +993,7 @@ fn one_client_that_cannot_be_read_does_not_stop_the_others() {
     assert!(said.contains("Codex"), "{said}");
 
     assert!(!hits(&mut conn, OPENCODE_SAID, json!({})).is_empty());
-    assert!(hits(&mut conn, CODEX_SAID, json!({})).is_empty());
+    assert!(!hits(&mut conn, CODEX_SAID, json!({})).is_empty());
 
     let card = conn.resource("mcp://status");
     let codex = card["clients"]
@@ -969,7 +1030,10 @@ fn a_client_name_that_is_not_one_of_the_four_is_refused_with_the_four() {
     let mut conn = alone.connect();
     conn.open();
 
-    let reply = conn.tool("search", json!({ "query": "anything", "client": "antigravity" }));
+    let reply = conn.tool(
+        "search",
+        json!({ "query": "anything", "client": "antigravity" }),
+    );
     assert_eq!(reply["result"]["isError"], true);
     let said = reply["result"]["content"][0]["text"]
         .as_str()
@@ -990,4 +1054,173 @@ impl Alone {
         };
         path.to_string_lossy().into_owned()
     }
+}
+
+#[test]
+fn grouped_search_counts_every_matching_turn() {
+    let alone = daemon();
+    let mut conn = alone.connect();
+    conn.open();
+    indexed(&mut conn);
+    let db = rusqlite::Connection::open(alone.stores.opencode_db()).unwrap();
+    for n in 0..220 {
+        db.execute(
+            "insert into session_message values (?1, 'ses_fixture_main', 'user', ?2, 1, 1, ?3)",
+            rusqlite::params![
+                format!("extra-{n}"),
+                100 + n,
+                json!({"text":"unlimitedmatch"}).to_string()
+            ],
+        )
+        .unwrap();
+    }
+    db.execute("update session_v2 set time_updated = time_updated + 1", [])
+        .unwrap();
+    indexed(&mut conn);
+    let answer = data(&conn.tool("find_chats", json!({"query":"unlimitedmatch"})));
+    assert_eq!(answer["matched"], 220);
+    assert_eq!(answer["chats"][0]["matches"], 220);
+}
+
+#[test]
+fn resume_commands_quote_shell_characters() {
+    let alone = daemon();
+    let mut conn = alone.connect();
+    conn.open();
+    indexed(&mut conn);
+    let db = rusqlite::Connection::open(alone.stores.opencode_db()).unwrap();
+    db.execute(
+        "update session_v2 set directory = ?1 where id = 'ses_fixture_main'",
+        ["/tmp/a b's $(echo wrong)"],
+    )
+    .unwrap();
+    let command = conn.text(
+        "continue_command",
+        json!({"client":"opencode", "session":"ses_fixture_main"}),
+    );
+    assert_eq!(
+        command,
+        "cd -- '/tmp/a b'\"'\"'s $(echo wrong)' && opencode --session ses_fixture_main"
+    );
+}
+
+#[test]
+fn a_new_continuation_is_read_before_refresh() {
+    let alone = daemon();
+    let mut conn = alone.connect();
+    conn.open();
+    indexed(&mut conn);
+    let path = alone
+        .stores
+        .codex_dir()
+        .join("2026/10/03/rollout-2026-10-03T10-00-00-extra.jsonl");
+    std::fs::write(path, format!("{}\n{}\n",
+        json!({"type":"session_meta","payload":{"id":"01a00000-fixture","cwd":"/tmp/new"}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"text":"fresh continuation"}]}}))).unwrap();
+    let text = conn.text(
+        "read_chat",
+        json!({"client":"codex","session":"01a00000-fixture"}),
+    );
+    assert!(text.contains("fresh continuation"), "{text}");
+}
+
+#[test]
+fn invalid_settings_preserve_the_index_and_report_the_problem() {
+    let alone = daemon();
+    let mut conn = alone.connect();
+    conn.open();
+    indexed(&mut conn);
+    std::fs::write(scratch().join("config/mcp-history/clients.json"), "{}").unwrap();
+    let answer = indexed(&mut conn);
+    assert!(answer.contains("clients.json"), "{answer}");
+    assert!(!hits(&mut conn, CODEX_SAID, json!({})).is_empty());
+    assert!(
+        conn.resource("mcp://status")["problem"]
+            .as_str()
+            .unwrap()
+            .contains("clients.json")
+    );
+}
+
+#[test]
+fn plain_assistant_turns_keep_their_role() {
+    let alone = daemon();
+    let mut conn = alone.connect();
+    conn.open();
+    indexed(&mut conn);
+    let path = alone
+        .stores
+        .claude_dir()
+        .join("-home-you-work-app/plain.jsonl");
+    std::fs::write(
+        path,
+        format!(
+            "{}\n",
+            json!({"type":"assistant","message":{"content":"plainassistantturn"}})
+        ),
+    )
+    .unwrap();
+    indexed(&mut conn);
+    assert_eq!(
+        hits(&mut conn, "plainassistantturn", json!({"role":"assistant"})).len(),
+        1
+    );
+    assert!(hits(&mut conn, "plainassistantturn", json!({"role":"user"})).is_empty());
+}
+
+#[test]
+fn same_size_rewrites_within_a_second_are_indexed() {
+    let alone = daemon();
+    let mut conn = alone.connect();
+    conn.open();
+    indexed(&mut conn);
+    let path = alone
+        .stores
+        .claude_dir()
+        .join("-home-you-work-app/precision.jsonl");
+    let write = |text: &str, nanos| {
+        std::fs::write(
+            &path,
+            format!("{}\n", json!({"type":"user","message":{"content":text}})),
+        )
+        .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::new(1_700_000_000, nanos))
+            .unwrap();
+    };
+    write("oldprecision", 100);
+    indexed(&mut conn);
+    assert_eq!(hits(&mut conn, "oldprecision", json!({})).len(), 1);
+    write("newprecision", 200);
+    indexed(&mut conn);
+    assert!(hits(&mut conn, "oldprecision", json!({})).is_empty());
+    assert_eq!(hits(&mut conn, "newprecision", json!({})).len(), 1);
+}
+
+#[test]
+fn refresh_rejects_unbounded_waits_without_panicking() {
+    let alone = daemon();
+    let mut conn = alone.connect();
+    conn.open();
+    indexed(&mut conn);
+    for wait in [-1.0, 61.0, 1e100] {
+        let reply = conn.tool("refresh", json!({"wait":wait}));
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+    }
+    assert!(!hits(&mut conn, CODEX_SAID, json!({})).is_empty());
+}
+
+#[test]
+fn a_deleted_agy_transcript_leaves_the_index_even_if_its_summary_remains() {
+    let alone = daemon();
+    let mut conn = alone.connect();
+    conn.open();
+    indexed(&mut conn);
+    assert!(!hits(&mut conn, AGY_SAID, json!({})).is_empty());
+    std::fs::remove_file(alone.stores.agy_dir().join("agy-fixture.db")).unwrap();
+    indexed(&mut conn);
+    assert!(hits(&mut conn, AGY_SAID, json!({})).is_empty());
 }

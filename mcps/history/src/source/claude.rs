@@ -44,7 +44,8 @@ pub(super) fn sessions(root: &Path) -> Result<Vec<Found>, String> {
         return Err(format!("{} is not there", root.display()));
     }
     let mut files = Vec::new();
-    let projects = fs::read_dir(root).map_err(|e| format!("cannot read {}: {e}", root.display()))?;
+    let projects =
+        fs::read_dir(root).map_err(|e| format!("cannot read {}: {e}", root.display()))?;
     for project in projects {
         let project = project.map_err(|e| format!("cannot read {}: {e}", root.display()))?;
         if !project.path().is_dir() {
@@ -53,10 +54,10 @@ pub(super) fn sessions(root: &Path) -> Result<Vec<Found>, String> {
         }
         let inside = match fs::read_dir(project.path()) {
             Ok(inside) => inside,
-            Err(_) => continue,
+            Err(e) => return Err(format!("cannot read {}: {e}", project.path().display())),
         };
-        for entry in inside.flatten() {
-            let path = entry.path();
+        for entry in inside {
+            let path = entry.map_err(|e| e.to_string())?.path();
             if path.extension().is_some_and(|e| e == "jsonl") {
                 files.push(path);
             }
@@ -88,18 +89,18 @@ pub(super) fn sessions(root: &Path) -> Result<Vec<Found>, String> {
     for (id, mut parts) in held {
         // The file written last is the one the client is still writing into, so it is the one whose
         // name and directory are current.
-        parts.sort_by_key(|part| part.modified);
+        parts.sort_by(|a, b| (a.modified, &a.path).cmp(&(b.modified, &b.path)));
         let newest = parts.last().expect("a conversation has a file");
         let (title, dir) = describe(&newest.path, newest.len);
         let title = match title.is_empty() {
             // A conversation the newest file never named may have been named in the file before it.
-            false => parts
+            true => parts
                 .iter()
                 .rev()
                 .map(|part| describe(&part.path, part.len).0)
                 .find(|name| !name.is_empty())
                 .unwrap_or_default(),
-            true => title,
+            false => title,
         };
         found.push(Found {
             id,
@@ -111,7 +112,11 @@ pub(super) fn sessions(root: &Path) -> Result<Vec<Found>, String> {
             started: parts.iter().map(|part| part.modified).min().unwrap_or(0),
             updated: newest.modified,
             stamp: parts.iter().map(Part::stamp).collect::<Vec<_>>().join(","),
-            key: join_files(parts.iter().map(|part| part.path.to_string_lossy().into_owned())),
+            key: join_files(
+                parts
+                    .iter()
+                    .map(|part| part.path.to_string_lossy().into_owned()),
+            ),
         });
     }
     Ok(found)
@@ -129,7 +134,7 @@ impl Part {
     /// subagent transcripts beside it are part of the same file's contribution, because a subagent's
     /// turns are turns of this conversation.
     fn stamp(&self) -> String {
-        format!("{}-{}-{}", self.len, self.modified, under_it(&self.path))
+        format!("{}:{}", super::file_stamp(&self.path), under_it(&self.path))
     }
 }
 
@@ -161,18 +166,7 @@ fn subagent_files(file: &Path) -> Vec<PathBuf> {
 fn under_it(file: &Path) -> String {
     subagent_files(file)
         .iter()
-        .map(|sub| match fs::metadata(sub) {
-            Ok(meta) => {
-                let when = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                format!("{}-{}", meta.len(), when)
-            }
-            Err(_) => "-".to_owned(),
-        })
+        .map(|sub| format!("{}:{}", sub.display(), super::file_stamp(sub)))
         .collect::<Vec<_>>()
         .join(",")
 }
@@ -263,7 +257,11 @@ fn dir_from_any_line(path: &Path) -> String {
     let Ok(file) = fs::File::open(path) else {
         return String::new();
     };
-    for line in BufReader::new(file).take(HEAD).lines().map_while(Result::ok) {
+    for line in BufReader::new(file)
+        .take(HEAD)
+        .lines()
+        .map_while(Result::ok)
+    {
         if let Ok(value) = serde_json::from_str::<Value>(&line)
             && let Some(cwd) = value["cwd"].as_str()
         {
@@ -278,7 +276,11 @@ fn first_words(path: &Path) -> String {
     let Ok(file) = fs::File::open(path) else {
         return String::new();
     };
-    for line in BufReader::new(file).take(HEAD).lines().map_while(Result::ok) {
+    for line in BufReader::new(file)
+        .take(HEAD)
+        .lines()
+        .map_while(Result::ok)
+    {
         let Ok(value) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -311,8 +313,11 @@ fn read_chunk(path: &Path, size: u64, from_end: bool) -> Option<String> {
     // bytes are read lossily and the first line is dropped: a half line is not a line.
     let text = String::from_utf8_lossy(&bytes).into_owned();
     Some(match from_end {
-        true => text.split_once('\n').map(|(_, rest)| rest.to_owned()).unwrap_or(text),
-        false => text,
+        true if size > TAIL => text
+            .split_once('\n')
+            .map(|(_, rest)| rest.to_owned())
+            .unwrap_or(text),
+        _ => text,
     })
 }
 
@@ -397,7 +402,14 @@ fn blocks_of(kind: &str, blocks: &Value) -> Vec<(Role, String)> {
     for block in items {
         if let Some(text) = block.as_str() {
             if let Some(text) = words(kind, text) {
-                out.push((Role::User, text));
+                out.push((
+                    if kind == "user" {
+                        Role::User
+                    } else {
+                        Role::Assistant
+                    },
+                    text,
+                ));
             }
             continue;
         }

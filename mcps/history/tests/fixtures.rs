@@ -92,8 +92,18 @@ impl Stores {
 
         // Two conversations, so a test can tell the list apart from one row.
         for (id, title, directory, at) in [
-            ("ses_fixture_main", "Socket tuning", "/home/you/work/app", 1_760_000_000_000i64),
-            ("ses_fixture_other", "Release checklist", "/home/you/work/other", 1_760_100_000_000),
+            (
+                "ses_fixture_main",
+                "Socket tuning",
+                "/home/you/work/app",
+                1_760_000_000_000i64,
+            ),
+            (
+                "ses_fixture_other",
+                "Release checklist",
+                "/home/you/work/other",
+                1_760_100_000_000,
+            ),
         ] {
             conn.execute(
                 "insert into session_v2 (id, directory, title, time_created, time_updated)
@@ -381,7 +391,8 @@ impl Stores {
             },
         }))];
         for turn in 0..40 {
-            let text = format!("turn {turn}: ") + &"the same long line again and again ".repeat(3000);
+            let text =
+                format!("turn {turn}: ") + &"the same long line again and again ".repeat(3000);
             lines.push(json_line(&json!({
                 "timestamp": format!("2026-10-05T08:00:{turn:02}.000Z"),
                 "type": "response_item",
@@ -404,8 +415,12 @@ impl Stores {
         let at = self.agy_dir();
         fs::create_dir_all(&at).expect("a directory");
 
-        let index = Connection::open(at.parent().expect("a directory").join("conversation_summaries.db"))
-            .expect("a database");
+        let index = Connection::open(
+            at.parent()
+                .expect("a directory")
+                .join("conversation_summaries.db"),
+        )
+        .expect("a database");
         index
             .execute_batch(
                 "create table conversation_summaries (
@@ -462,7 +477,11 @@ fn user_step(said: &str, at: u64) -> (i64, Vec<u8>) {
 /// same answer written again. The reasoning is deliberately distinctive, so a test can prove it was
 /// left out.
 fn model_step(said: &str, at: u64) -> (i64, Vec<u8>) {
-    let call = [length(2, b"read_file"), length(3, b"/home/you/work/level/palette.rs")].concat();
+    let call = [
+        length(2, b"read_file"),
+        length(3, b"/home/you/work/level/palette.rs"),
+    ]
+    .concat();
     let body = [
         length(1, said.as_bytes()),
         length(3, b"the model thinking out loud"),
@@ -513,4 +532,3 @@ fn varint_bytes(mut value: u64) -> Vec<u8> {
 fn json_line(value: &serde_json::Value) -> String {
     value.to_string()
 }
-

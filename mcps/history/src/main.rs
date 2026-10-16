@@ -207,7 +207,7 @@ const MAIN_TOOLS: &[Tool] = &[
             json!({
                 "type": "object",
                 "properties": {
-                    "wait": { "type": "number", "minimum": 0,
+                    "wait": { "type": "number", "minimum": 0, "maximum": 60,
                               "description": "Seconds to wait before answering `still reading`. 60 \
                                               by default." },
                 },
@@ -281,12 +281,13 @@ const ADMIN_TOOLS: &[Tool] = &[
         "Throw the search index away. It is a cache in this daemon's own cache directory, so nothing \
          of anybody's history is lost: the next read builds it again out of the clients' own stores, \
          which takes a minute the first time. Do this when a search has gone wrong in a way you think \
-         the index is responsible for.",
+         the index is responsible for. Ask the person before deleting the index.",
         || json!({ "type": "object", "additionalProperties": false }),
         admin::forget_index,
     )
     .titled("Throw the index away")
-    .doing(Hints::DESTROYS),
+    .doing(Hints::DESTROYS)
+    .confirming(),
 ];
 
 /// The `client` argument, shared by every tool that takes one.
@@ -354,6 +355,9 @@ impl Mcp for History {
     fn status() -> Value {
         let mut out = json!({ "clients": clients_card(), "index": work::card() });
         let mut trouble: Vec<String> = Vec::new();
+        if let Err(why) = settings::all() {
+            trouble.push(why);
+        }
         if let Some(problem) = out["index"]["problem"].as_str() {
             trouble.push(problem.to_owned());
         }

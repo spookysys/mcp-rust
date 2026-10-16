@@ -152,19 +152,22 @@ fn connect(at: &Path) -> Result<Connection, String> {
 /// Throw the index away and start again. The next use makes a new one.
 pub fn forget() -> Result<String, String> {
     let at = path()?;
-    *mcp::lock(&INDEX, "the search index") = None;
+    let mut slot = mcp::lock(&INDEX, "the search index");
+    *slot = None;
     let mut removed = 0;
     // SQLite's write-ahead log and shared memory sit beside the file. A read-only index has neither,
     // and one left over from a version that used WAL would be a file nobody looked at again.
     for extra in ["", "-wal", "-shm"] {
         let one = PathBuf::from(format!("{}{extra}", at.display()));
-        if std::fs::remove_file(&one).is_ok() {
-            removed += 1;
+        match std::fs::remove_file(&one) {
+            Ok(()) => removed += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("cannot remove {}: {e}", one.display())),
         }
     }
     Ok(match removed {
         0 => format!("there was no index at {} to remove", at.display()),
-        _ => format!("removed {}; the next search builds it again", at.display()),
+        _ => format!("removed {}; call `refresh` to build it again", at.display()),
     })
 }
 
@@ -193,12 +196,11 @@ pub fn refresh(
 ) -> Result<Tally, String> {
     let mut tally = Tally::default();
     let mut stamps = known_stamps()?;
-    let mut seen: Vec<(String, String)> = Vec::new();
 
     for (client, setting) in settings::all()? {
         if cancelled() {
             report("stopped at your request");
-            break;
+            return Ok(tally);
         }
         if setting.path.trim().is_empty() {
             continue;
@@ -208,18 +210,24 @@ pub fn refresh(
             Ok(found) => found,
             Err(why) => {
                 tally.trouble.push(format!("{}: {why}", client.label()));
+                // An unreadable store is not evidence that its conversations were deleted.
+                stamps.retain(|(name, _), _| name != client.name());
                 continue;
             }
         };
-        report(&format!("{}: {} conversations", client.label(), found.len()));
+        report(&format!(
+            "{}: {} conversations",
+            client.label(),
+            found.len()
+        ));
 
-        for session in &found {
+        for mut session in found {
             if cancelled() {
                 report("stopped at your request");
                 return Ok(tally);
             }
             let key = (client.name().to_owned(), session.id.clone());
-            seen.push(key.clone());
+            session.stamp = format!("{}:{}:{}", at.display(), session.key, session.stamp);
             match stamps.remove(&key) {
                 Some(stamp) if stamp == session.stamp => {
                     tally.current += 1;
@@ -228,7 +236,7 @@ pub fn refresh(
                 _ => {}
             }
 
-            let messages = match client.messages(&at, session) {
+            let messages = match client.messages(&at, &session) {
                 Ok(messages) => messages,
                 Err(why) => {
                     // One conversation that cannot be read is not the end of the refresh. The others
@@ -237,7 +245,7 @@ pub fn refresh(
                     continue;
                 }
             };
-            write(client, session, &messages)?;
+            write(client, &session, &messages)?;
             tally.read += 1;
             report(&format!(
                 "{}: {} - {} turns",
@@ -366,7 +374,13 @@ fn default_title(messages: &[crate::source::Message]) -> String {
     messages
         .iter()
         .find(|m| m.role == crate::source::Role::User && !m.sub)
-        .map(|m| m.text.chars().take(80).collect::<String>().replace('\n', " "))
+        .map(|m| {
+            m.text
+                .chars()
+                .take(80)
+                .collect::<String>()
+                .replace('\n', " ")
+        })
         .unwrap_or_default()
 }
 
@@ -455,7 +469,11 @@ pub fn search(query: &str, wanted: &Wanted) -> Result<Vec<Hit>, String> {
                     wanted.until,
                     wanted.sub as i64,
                     wanted.role,
-                    wanted.limit as i64
+                    if wanted.limit == 0 {
+                        -1
+                    } else {
+                        wanted.limit as i64
+                    }
                 ],
                 |row| {
                     Ok(Hit {
@@ -504,8 +522,8 @@ pub fn sessions(client: Option<&str>, sub: bool, limit: usize) -> Result<Vec<Val
                     "title": row.get::<_, String>(2)?,
                     "directory": row.get::<_, String>(3)?,
                     "sub": row.get::<_, i64>(4)? != 0,
-                    "started": row.get::<_, i64>(5)?,
-                    "updated": row.get::<_, i64>(6)?,
+                    "started": net::tz::format(net::Stamp::from_unix(row.get::<_, i64>(5)?)),
+                    "updated": net::tz::format(net::Stamp::from_unix(row.get::<_, i64>(6)?)),
                     "turns": row.get::<_, i64>(7)?,
                 }))
             })
@@ -515,37 +533,6 @@ pub fn sessions(client: Option<&str>, sub: bool, limit: usize) -> Result<Vec<Val
             out.push(row.map_err(|e| e.to_string())?);
         }
         Ok(out)
-    })
-}
-
-/// One conversation's row, as a search hit needs it.
-pub fn one(client: &str, session: &str) -> Result<Option<Value>, String> {
-    let (client, session) = (client.to_owned(), session.to_owned());
-    with(move |index| {
-        let mut query = index
-            .conn
-            .prepare(
-                "select title, dir, sub, started, updated, turns, key from session
-                 where client = ?1 and id = ?2",
-            )
-            .map_err(|e| e.to_string())?;
-        let mut rows = query
-            .query_map(params![client, session], |row| {
-                Ok(json!({
-                    "title": row.get::<_, String>(0)?,
-                    "directory": row.get::<_, String>(1)?,
-                    "sub": row.get::<_, i64>(2)? != 0,
-                    "started": row.get::<_, i64>(3)?,
-                    "updated": row.get::<_, i64>(4)?,
-                    "turns": row.get::<_, i64>(5)?,
-                    "file": row.get::<_, String>(6)?,
-                }))
-            })
-            .map_err(|e| e.to_string())?;
-        match rows.next() {
-            Some(row) => Ok(Some(row.map_err(|e| e.to_string())?)),
-            None => Ok(None),
-        }
     })
 }
 
@@ -620,7 +607,8 @@ fn expression(query: &str) -> Result<String, String> {
         .collect();
     if words.is_empty() {
         return Err(
-            "that search has no words in it. Give at least one word or number to look for".to_owned(),
+            "that search has no words in it. Give at least one word or number to look for"
+                .to_owned(),
         );
     }
     let last = words.len() - 1;
@@ -669,10 +657,7 @@ mod tests {
     /// a hyphen, a quote and a lone operator all have to come through as words.
     #[test]
     fn punctuation_somebody_typed_is_a_word_and_not_syntax() {
-        assert_eq!(
-            expression("mcp-rust").expect("a search"),
-            "\"mcp-rust\"*"
-        );
+        assert_eq!(expression("mcp-rust").expect("a search"), "\"mcp-rust\"*");
         assert_eq!(
             expression("say \"hi\"").expect("a search"),
             "\"say\" AND \"hi\"*"

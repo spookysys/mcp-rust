@@ -38,10 +38,7 @@ pub fn detect(ctx: &Ctx) -> Result<Out, String> {
                     .as_str()
                     .ok_or_else(|| "every entry of `clients` must be a client name".to_owned())?;
                 chosen.push(Client::named(name).ok_or_else(|| {
-                    format!(
-                        "`{name}` is not a client. The four are {}",
-                        names_of_all()
-                    )
+                    format!("`{name}` is not a client. The four are {}", names_of_all())
                 })?);
             }
             chosen
@@ -92,26 +89,28 @@ pub fn detect(ctx: &Ctx) -> Result<Out, String> {
 /// Point one client at its history.
 pub fn set_client(ctx: &Ctx) -> Result<Out, String> {
     let name = ctx.str("client")?;
-    let client = Client::named(name).ok_or_else(|| {
-        format!(
-            "`{name}` is not a client. The four are {}",
-            names_of_all()
-        )
-    })?;
+    let client = Client::named(name)
+        .ok_or_else(|| format!("`{name}` is not a client. The four are {}", names_of_all()))?;
     if ctx.opt_str("path").is_none() && ctx.args.get("autodetect").is_none() {
-        return Err("give a `path`, or `autodetect`, or both; there is nothing else to change".to_owned());
+        return Err(
+            "give a `path`, or `autodetect`, or both; there is nothing else to change".to_owned(),
+        );
     }
     let path = ctx.opt_str("path").map(str::to_owned);
     if let Some(path) = &path
         && path.trim().starts_with('~')
     {
         return Err(
-                "a path starting with `~` is not one this daemon can open: it is a shell's shorthand \
+            "a path starting with `~` is not one this daemon can open: it is a shell's shorthand \
              and nothing expands it here. Give the whole path, such as /home/you/.claude/projects"
                 .to_owned(),
         );
     }
-    let said = settings::set(client, path.as_deref(), ctx.args.get("autodetect").and_then(Value::as_bool))?;
+    let said = settings::set(
+        client,
+        path.as_deref(),
+        ctx.args.get("autodetect").and_then(Value::as_bool),
+    )?;
     mcp::changed(mcp::STATUS);
     Ok(said.into())
 }

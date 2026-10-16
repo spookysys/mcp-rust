@@ -137,7 +137,6 @@ impl<'a> Wire<'a> {
     pub fn sub(&self, number: u32) -> Option<Wire<'a>> {
         Some(Wire(self.bytes(number)?))
     }
-
 }
 
 /// Read one varint, and give back the bytes after it.
@@ -194,8 +193,16 @@ mod tests {
         // A length-delimited field claiming ten bytes with only three behind it.
         let message = [0x08, 0x01, 0x12, 0x0A, b'a', b'b', b'c'];
         let wire = Wire(&message);
-        assert_eq!(wire.varint(1), Some(1), "the field before the damage is read");
-        assert_eq!(wire.bytes(2), None, "the damaged field is refused, not guessed at");
+        assert_eq!(
+            wire.varint(1),
+            Some(1),
+            "the field before the damage is read"
+        );
+        assert_eq!(
+            wire.bytes(2),
+            None,
+            "the damaged field is refused, not guessed at"
+        );
     }
 
     /// Not this format at all answers nothing rather than reading the bytes as one long varint.
@@ -209,7 +216,9 @@ mod tests {
     /// A varint longer than a u64 can hold ends the walk instead of shifting past the end of it.
     #[test]
     fn a_run_of_continuation_bytes_terminates() {
-        let message = [0x08, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+        let message = [
+            0x08, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        ];
         assert_eq!(Wire(&message).varint(1), None);
     }
 }
