@@ -58,6 +58,7 @@ pub(crate) fn answer<T: Mcp>(req: &Value, session: &Session) -> Option<Value> {
     // registry here. `feature.rs` never learns which of the two protocols set it.
     let wire = Wire {
         tx: session.tx.clone(),
+        conn: session.id,
         progress: params
             .get("_meta")
             .and_then(|m| m.get(PROGRESS_TOKEN))
