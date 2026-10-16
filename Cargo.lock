@@ -125,6 +125,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "history"
+version = "0.1.1"
+dependencies = [
+ "mcp",
+ "net",
+ "rusqlite",
+ "serde_json",
+]
+
+[[package]]
 name = "imap"
 version = "0.1.1"
 dependencies = [

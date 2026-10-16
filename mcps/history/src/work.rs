@@ -1,0 +1,571 @@
+//! What the reading door serves: find where something was said, read it back, and say how to carry on.
+//!
+//! Nothing on this door writes anywhere. The one exception to that is [`refresh`], which fills the
+//! search index - and the index is a cache in this daemon's own cache directory, so a call to it
+//! changes nothing that anybody else owns and nothing that cannot be built again.
+//!
+//! ```text
+//! search          -> the turns that match, each with the conversation it is in
+//! find_chats      -> the same matches, rolled up per conversation, which is the question
+//!                    "where did we talk about this" rather than "what was said"
+//! read_chat       -> the turns of one conversation, a window at a time, and how to continue it
+//! list_chats      -> the conversations that changed most recently
+//! continue_command-> the two lines that open one of them again
+//! ```
+//!
+//! The shape every one of them answers in is the shape the rest of this workspace uses: a time is a
+//! wall clock with the offset it happened at, so nobody has to know which zone this machine is in.
+
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+use std::sync::Mutex;
+
+use mcp::{Ctx, Out, Value, json};
+use net::Stamp;
+
+use crate::index::{self, Wanted};
+use crate::settings;
+use crate::source::{Client, Found, Role};
+
+/// How many hits one search answers with when nobody says.
+const DEFAULT_HITS: usize = 25;
+/// How many hits a search will answer with at most, however many somebody asks for.
+const MOST_HITS: usize = 200;
+/// How many turns of a conversation one read answers with, and how much of each.
+const DEFAULT_TURNS: usize = 30;
+const DEFAULT_CHARS: usize = 4000;
+
+// ---- the index, and what it is doing ---------------------------------------------------------------
+
+/// What the index is doing right now, for a page that is watching it.
+#[derive(Debug, Default, Clone)]
+struct Progress {
+    running: bool,
+    /// The last thing the walk said, which is the conversation it is on.
+    saying: String,
+    /// Conversations read again by this walk, so far.
+    read: usize,
+    /// The last thing that went wrong, kept until the next walk starts.
+    trouble: Vec<String>,
+    /// When this walk started or finished.
+    at: i64,
+    /// What a finished walk has to say, so that a caller who waited for somebody else's walk can be
+    /// told how it went rather than being told to look for itself.
+    summary: String,
+}
+
+static PROGRESS: LazyLock<Mutex<Progress>> = LazyLock::new(|| Mutex::new(Progress::default()));
+
+fn progress() -> std::sync::MutexGuard<'static, Progress> {
+    mcp::lock(&PROGRESS, "the index progress")
+}
+
+/// Read what has changed since the last time, on a thread of its own.
+///
+/// This is what makes the first search after a fresh install useful rather than empty: the daemon
+/// starts, the walk begins, and by the time anybody asks a question there is something to answer
+/// from. It is not a timer and it does not repeat: a walk happens because the daemon started or
+/// because somebody called `refresh`, and then it is done.
+///
+/// The claim on the walk is taken here rather than in the thread, so a `refresh` that arrives in the
+/// first moments sees a walk in progress and waits for it. A walk that had been claimed only once its
+/// thread got going would let a caller be told "nothing had changed" about an index that was about to
+/// be filled.
+pub fn start_background() {
+    if begin().is_err() {
+        return;
+    }
+    std::thread::spawn(|| {
+        let mut said = |line: &str| eprintln!("history: {line}");
+        match walk(&mut said, &|| false) {
+            Ok(tally) => eprintln!("history: {tally}"),
+            Err(why) => eprintln!("history: the index could not be read: {why}"),
+        }
+    });
+}
+
+/// Claim the one walk. A second caller is told so rather than starting another, because two walks
+/// over the same stores would read everything twice and write the same rows in turn.
+fn begin() -> Result<(), String> {
+    let mut now = progress();
+    if now.running {
+        return Err("the index is already being read; wait for that one to finish".to_owned());
+    }
+    now.running = true;
+    now.saying.clear();
+    now.read = 0;
+    now.summary.clear();
+    now.trouble.clear();
+    now.at = index::now();
+    Ok(())
+}
+
+/// Read what has changed, and say how it went. The walk has already been claimed by [`begin`].
+fn walk(report: &mut dyn FnMut(&str), cancelled: &dyn Fn() -> bool) -> Result<String, String> {
+    let mut count = 0usize;
+    let outcome = index::refresh(
+        &mut |line| {
+            count += 1;
+            let mut now = progress();
+            now.saying = line.to_owned();
+            now.read = count;
+            drop(now);
+            report(line);
+            // A page watching the card redraws on this, so it can show the walk moving rather than
+            // an index that appears to be finished the moment it is asked about.
+            mcp::changed(mcp::STATUS);
+        },
+        cancelled,
+    );
+
+    let mut now = progress();
+    now.running = false;
+    now.at = index::now();
+    let tally = match outcome {
+        Ok(tally) => {
+            now.trouble = tally.trouble.clone();
+            tally
+        }
+        Err(why) => {
+            now.saying = why.clone();
+            now.trouble = vec![why.clone()];
+            now.summary = why.clone();
+            return Err(why);
+        }
+    };
+
+    let mut said = format!(
+        "{} conversations read again, {} already current, {} carried away; {} turns in the index.",
+        tally.read, tally.current, tally.dropped, tally.turns
+    );
+    for why in &tally.trouble {
+        said.push_str(&format!("\n  {why}"));
+    }
+    now.summary = said.clone();
+    Ok(said)
+}
+
+/// The index, as a status card shows it.
+pub fn card() -> Value {
+    let now = progress();
+    let mut out = json!({
+        "reading": now.running,
+        "saying": now.saying,
+        "done": now.read,
+        "at": if now.at == 0 { Value::Null } else { json!(stamp(now.at)) },
+    });
+    if !now.trouble.is_empty() {
+        out["trouble"] = json!(now.trouble);
+    }
+    drop(now);
+    match index::counts() {
+        Ok(counts) => {
+            out["turns"] = counts["turns"].clone();
+            out["by_client"] = counts["by_client"].clone();
+        }
+        Err(why) => {
+            out["problem"] = json!(why);
+        }
+    }
+    out
+}
+
+// ---- the tools -------------------------------------------------------------------------------------
+
+/// Look for something, and say which conversations it was said in.
+pub fn search(ctx: &Ctx) -> Result<Out, String> {
+    let wanted = wanted(ctx)?;
+    let query = ctx.str("query")?;
+    let hits = index::search(query, &wanted)?;
+    let shown = hits.iter().map(hit_json).collect::<Vec<Value>>();
+
+    let mut out = json!({
+        "query": query,
+        "hits": shown,
+        "shown": hits.len(),
+    });
+    if hits.is_empty() {
+        out["note"] = json!(empty_note()?);
+    }
+    Ok(Out::Data(out))
+}
+
+/// Roll the same matches up per conversation: the answer to "where did we talk about this".
+pub fn find_chats(ctx: &Ctx) -> Result<Out, String> {
+    let query = ctx.str("query")?;
+    let mut wanted = wanted(ctx)?;
+    // Every match is needed to count them, and the grouping below cuts the answer down anyway. What
+    // is capped is the answer, not the reading.
+    wanted.limit = MOST_HITS;
+    let hits = index::search(query, &wanted)?;
+
+    let mut order: Vec<(String, String)> = Vec::new();
+    let mut grouped: std::collections::HashMap<(String, String), Vec<&index::Hit>> =
+        std::collections::HashMap::new();
+    for hit in &hits {
+        let key = (hit.client.clone(), hit.session.clone());
+        if !grouped.contains_key(&key) {
+            order.push(key.clone());
+        }
+        grouped.entry(key).or_default().push(hit);
+    }
+
+    let chats: Vec<Value> = order
+        .iter()
+        .map(|key| {
+            let hits = &grouped[key];
+            let first = hits[0];
+            json!({
+                "client": first.client,
+                "session": first.session,
+                "title": first.title,
+                "directory": first.dir,
+                "sub": first.sub,
+                "matches": hits.len(),
+                "when": stamp(first.at),
+                "first match": first.snippet,
+            })
+        })
+        .collect();
+    // `wanted.limit` is the number of conversations a caller asked for, and it was overwritten above
+    // to read every match. The cap is applied here, where the thing being capped now exists.
+    let asked = limit(ctx, 15, MOST_HITS);
+    let mut out = json!({
+        "query": query,
+        "chats": chats.iter().take(asked).cloned().collect::<Vec<Value>>(),
+        "matched": hits.len(),
+    });
+    if order.len() > asked {
+        out["note"] = json!(format!(
+            "{} conversations matched and {asked} are shown; narrow the search or raise `limit`.",
+            order.len()
+        ));
+    }
+    if hits.is_empty() {
+        out["note"] = json!(empty_note()?);
+    }
+    Ok(Out::Data(out))
+}
+
+/// One conversation's turns, and what opens it again.
+pub fn read_chat(ctx: &Ctx) -> Result<Out, String> {
+    let client = client(ctx)?;
+    let id = ctx.str("session")?;
+    let (found, messages) = open(client, id)?;
+
+    let count = match ctx.args.get("count").and_then(Value::as_i64) {
+        Some(n) if n > 0 => n as usize,
+        _ => DEFAULT_TURNS,
+    };
+    let chars = match ctx.args.get("chars").and_then(Value::as_i64) {
+        Some(n) if n > 0 => n as usize,
+        _ => DEFAULT_CHARS,
+    };
+    // Where the window starts: a turn somebody asked to be shown around, or the first one.
+    let from = match (
+        ctx.args.get("around").and_then(Value::as_i64),
+        ctx.args.get("first").and_then(Value::as_i64),
+    ) {
+        (Some(around), _) => (around.max(1) as usize).saturating_sub(count / 2).max(1),
+        (None, Some(first)) if first > 0 => first as usize,
+        _ => 1,
+    };
+
+    let title = if found.title.is_empty() {
+        id.to_owned()
+    } else {
+        found.title.clone()
+    };
+    let mut said = format!("{} - {title}\n", client.label());
+    if !found.dir.is_empty() {
+        said.push_str(&format!("{}\n", found.dir));
+    }
+    said.push_str(&format!("{}\n", resume_line(client, &found, id)));
+    said.push('\n');
+
+    let total = messages.len();
+    if total == 0 {
+        said.push_str("There is nothing in this conversation that reads as a turn.\n");
+        return Ok(said.into());
+    }
+    let last = (from + count - 1).min(total);
+    for (at, message) in messages.iter().enumerate().skip(from - 1).take(count) {
+        said.push_str(&format!(
+            "[{}] {} {}{}\n",
+            at + 1,
+            message.role.name(),
+            stamp(message.at),
+            if message.sub { " (an agent inside the conversation)" } else { "" }
+        ));
+        said.push_str(&trimmed(&message.text, chars));
+        said.push_str("\n\n");
+    }
+    if from > 1 {
+        said.push_str(&format!("(turns {} to {last} of {total})\n", from));
+    }
+    if last < total {
+        said.push_str(&format!(
+            "(there are {total} turns; ask again with `first: {}` for the next ones)\n",
+            last + 1
+        ));
+    }
+    Ok(said.into())
+}
+
+/// What changed most recently, which is how somebody finds a conversation they remember the time of.
+pub fn list_chats(ctx: &Ctx) -> Result<Out, String> {
+    let client = match ctx.opt_str("client") {
+        Some(name) => Some(client_named(name)?.name().to_owned()),
+        None => None,
+    };
+    let sub = ctx.args.get("sub").and_then(Value::as_bool).unwrap_or(false);
+    let asked = limit(ctx, 20, MOST_HITS);
+    let chats = index::sessions(client.as_deref(), sub, asked)?;
+    if chats.is_empty() {
+        return Ok(json!({ "chats": [], "note": empty_note()? }).into());
+    }
+    Ok(json!({ "chats": chats }).into())
+}
+
+/// The two lines that open one conversation again, from its own directory.
+pub fn continue_command(ctx: &Ctx) -> Result<Out, String> {
+    let client = client(ctx)?;
+    let id = ctx.str("session")?;
+    let (found, _) = locate(client, id)?;
+    Ok(resume_line(client, &found, id).into())
+}
+
+/// Read what has changed since the last time, now, and wait up to `wait` seconds for it.
+///
+/// A walk over years of history takes a minute, and a client will not hold a call open that long. So
+/// the walk happens on a thread of its own, whether it was the daemon's startup walk or one this
+/// call started: this waits for it up to `wait` seconds and then answers with what it has reached,
+/// leaving it to finish with nobody watching. Calling again is always safe, and a call that arrives
+/// while the startup walk is still going waits for that one rather than starting a second.
+pub fn refresh_now(ctx: &Ctx) -> Result<Out, String> {
+    // Claim the walk, or wait for the one the daemon started. Either way a walk is in progress before
+    // the wait below begins, so a caller can never be told there was nothing to do about an index
+    // that is about to be filled.
+    if begin().is_ok() {
+        std::thread::spawn(|| {
+            let mut nothing = |_line: &str| {};
+            let _ = walk(&mut nothing, &|| false);
+        });
+    }
+
+    let wait = ctx.args.get("wait").and_then(Value::as_f64).unwrap_or(60.0);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f64(wait.max(0.0));
+    while progress().running {
+        if ctx.cancelled() || std::time::Instant::now() > deadline {
+            let saying = progress().saying.clone();
+            return Ok(format!(
+                "still reading: {saying}. It carries on with nobody waiting; call `refresh` again to \
+                 see where it got to, or read the index as it stands."
+            )
+            .into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    // The walk that just finished may not have been this call's, and its summary is the answer
+    // either way: what is in the index now, and what could not be read.
+    let summary = progress().summary.clone();
+    let tally = index::counts()?;
+    Ok(format!(
+        "{}\n{}",
+        if summary.is_empty() { "the index is as it was; nothing had changed" } else { &summary },
+        match tally["turns"].as_i64().unwrap_or(0) {
+            0 => "Nothing is indexed, which means no client's history could be read. Check the \
+                  paths on the history page."
+                    .to_owned(),
+            turns => format!("{turns} turns are searchable."),
+        }
+    )
+    .into())
+}
+
+// ---- the arguments every search shares --------------------------------------------------------------
+
+/// The filters a search was given, read once so both searches agree on what they mean.
+fn wanted(ctx: &Ctx) -> Result<Wanted, String> {
+    let when = |key: &str| -> Result<Option<i64>, String> {
+        match ctx.opt_str(key) {
+            None => Ok(None),
+            Some(text) => net::tz::parse(text)
+                .map(|when| Some(when.instant().unix()))
+                .map_err(|e| format!("`{key}`: {e}")),
+        }
+    };
+    Ok(Wanted {
+        client: match ctx.opt_str("client") {
+            Some(name) => Some(client_named(name)?.name().to_owned()),
+            None => None,
+        },
+        dir: ctx.opt_str("directory").map(str::to_owned),
+        since: when("since")?,
+        until: when("until")?,
+        sub: ctx.args.get("sub").and_then(Value::as_bool).unwrap_or(false),
+        role: match ctx.opt_str("role") {
+            Some(name) => Some(
+                Role::named(name)
+                    .ok_or_else(|| format!("`{name}` is not a role; they are user, assistant, tool"))?
+                    .name()
+                    .to_owned(),
+            ),
+            None => None,
+        },
+        limit: limit(ctx, DEFAULT_HITS, MOST_HITS),
+    })
+}
+
+fn limit(ctx: &Ctx, usual: usize, most: usize) -> usize {
+    match ctx.args.get("limit").and_then(Value::as_i64) {
+        Some(n) if n > 0 => (n as usize).min(most),
+        _ => usual,
+    }
+}
+
+/// A client from the name a caller used, with a sentence naming the four when it is not one.
+fn client(ctx: &Ctx) -> Result<Client, String> {
+    client_named(ctx.str("client")?)
+}
+
+fn client_named(name: &str) -> Result<Client, String> {
+    Client::named(name).ok_or_else(|| {
+        format!(
+            "`{name}` is not a client. The four are {}",
+            Client::ALL
+                .iter()
+                .map(|c| c.name())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    })
+}
+
+// ---- reading one conversation ----------------------------------------------------------------------
+
+/// One conversation, as its own client's store has it right now.
+///
+/// The index is asked first, because it is what knows the title, the directory and how to open the
+/// thing; when it has never heard of the conversation, its own client is asked directly, so a
+/// conversation from the last five minutes - which no walk has read yet - can still be read and
+/// continued.
+fn open(client: Client, id: &str) -> Result<(Found, Vec<crate::source::Message>), String> {
+    let (found, at) = locate(client, id)?;
+    let messages = client.messages(&at, &found)?;
+    Ok((found, messages))
+}
+
+/// One conversation's place in the world: what it is called, where it ran, and where its turns are.
+fn locate(client: Client, id: &str) -> Result<(Found, PathBuf), String> {
+    let setting = settings::get(client)?;
+    if setting.path.trim().is_empty() {
+        return Err(format!(
+            "{} has no path set, so there is nothing to read. Set one on the history page.",
+            client.label()
+        ));
+    }
+    let at = PathBuf::from(&setting.path);
+
+    let known = index::one(client.name(), id)?;
+    let mut found = Found {
+        id: id.to_owned(),
+        title: known.as_ref().map_or(String::new(), |one| text(one, "title")),
+        dir: known.as_ref().map_or(String::new(), |one| text(one, "directory")),
+        sub: known.as_ref().is_some_and(|one| one["sub"] == true),
+        started: known.as_ref().map_or(0, |one| one["started"].as_i64().unwrap_or(0)),
+        updated: known.as_ref().map_or(0, |one| one["updated"].as_i64().unwrap_or(0)),
+        stamp: String::new(),
+        key: known.as_ref().map_or(String::new(), |one| text(one, "file")),
+    };
+    // Two clients keep a conversation in a file named after it, so the index's memory of the
+    // conversation is not enough to open one: the file has to be asked for by name.
+    let needs_a_file = matches!(client, Client::Claude | Client::Codex);
+    if known.is_none() || (found.key.is_empty() && needs_a_file) {
+        match client.sessions(&at)?.into_iter().find(|s| s.id == id) {
+            Some(live) => found = live,
+            None if known.is_none() => {
+                return Err(format!(
+                    "there is no conversation {id} in {}'s {}",
+                    client.label(),
+                    short(&at)
+                ));
+            }
+            None => {}
+        }
+    }
+    Ok((found, at))
+}
+
+/// A settings path as a person would write it, with their home directory folded back to `~`.
+fn short(path: &Path) -> String {
+    let full = path.to_string_lossy();
+    match std::env::var_os("HOME").map(PathBuf::from) {
+        Some(home) => {
+            let home = home.to_string_lossy();
+            match full.strip_prefix(home.as_ref()) {
+                Some(rest) => format!("~{rest}"),
+                None => full.into_owned(),
+            }
+        }
+        None => full.into_owned(),
+    }
+}
+
+/// One field of a JSON row, as text.
+fn text(row: &Value, key: &str) -> String {
+    row[key].as_str().unwrap_or_default().to_owned()
+}
+
+/// The lines that carry on with a conversation: where it ran, and what opens it there.
+fn resume_line(client: Client, found: &Found, id: &str) -> String {
+    let command = client.resume().replace("{id}", id);
+    match found.dir.trim() {
+        "" => command,
+        dir => format!("cd {dir} && {command}"),
+    }
+}
+
+// ---- what a reply looks like -----------------------------------------------------------------------
+
+/// One hit, as it goes on the wire.
+fn hit_json(hit: &index::Hit) -> Value {
+    json!({
+        "client": hit.client,
+        "session": hit.session,
+        "title": hit.title,
+        "directory": hit.dir,
+        "when": stamp(hit.at),
+        "who": hit.role,
+        "turn": hit.ordinal + 1,
+        "sub": hit.sub,
+        "said": hit.snippet,
+    })
+}
+
+/// A time as the wall clock it happened on, which is the form this workspace puts on the wire.
+fn stamp(unix: i64) -> String {
+    net::tz::format(Stamp::from_unix(unix))
+}
+
+/// What to say when a search found nothing, which is very often because there is nothing to search.
+fn empty_note() -> Result<String, String> {
+    Ok(match index::empty()? {
+        true => "Nothing has been indexed yet. Call `refresh` and wait for it, or set the clients' \
+                 paths on the history page first."
+            .to_owned(),
+        false => "Nothing matched. Fewer words match more than more words do: this looks for turns \
+                  holding all of them, with the last one allowed to be unfinished."
+            .to_owned(),
+    })
+}
+
+/// Cut one turn down to what a reader needs, and say that it was cut.
+fn trimmed(text: &str, chars: usize) -> String {
+    if text.chars().count() <= chars {
+        return text.to_owned();
+    }
+    let head: String = text.chars().take(chars).collect();
+    format!("{head}\n[... {} characters more; raise `chars` to see them]", text.chars().count() - chars)
+}

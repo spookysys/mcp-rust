@@ -80,6 +80,7 @@ tables, from `libs/doors.ts`.
 | `libs/doors.ts` | the developers' fold: what each door serves, as tables |
 | `libs/panel.ts` | a panel over a list of records: a picker, the form that applies, the buttons |
 | `imap/` | the free page plus the accounts panel that backend draws itself |
+| `history/` | the free page replaced by two panels: where each client's history is, and what the index holds |
 | `examples/hello/` | one `page()` call and nothing else |
 | `examples/demo/` | the free page plus a view of its own, for when a form is not enough |
 | `<backend>/` | `main.ts`, `index.html`, `manifest.json` - one package each |

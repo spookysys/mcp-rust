@@ -86,6 +86,10 @@ connects to a socket directly, with no `ncat`, and by convention to the `admin` 
 - `mcps/mediacaption/` - captions for media files: prepared with ffmpeg, asked of a multimodal model
   at a provider, kept in SQLite by content hash, so a client can delete the file once the daemon
   holds the caption or the promise of one. Its `README.md` is the specification.
+- `mcps/history/` - the conversations the coding agents on this machine have had, read out of the
+  four stores those agents keep them in and put into one searchable index. Nothing is written back
+  and nothing is mirrored: the index is a cache, and a client's own store stays the only copy. Its
+  `README.md` says which four, where, and what is left out.
 - `mcps/<name>/` - `src/`, `deploy/` (the `.service` + `env.example`), `tests/`. Its views live in
   `ui/<name>/`.
 - `ui/` - one Bun source tree, built into one Cockpit package per MCP. A backend under `mcps/` has
@@ -599,6 +603,13 @@ once a client deletes its file, so it is a database, not a JSON file rewritten o
 keeps the daemon independent of whichever SQLite the distribution ships, and brings no `syn`. `net`
 also names **`ring`** directly, for `hash::sha256`: `rustls` already builds it, so that line adds no
 crate.
+
+`mcps/history` adds **`rusqlite`** for two jobs, and it is the same dependency and the same crate
+version as the one above, so it adds no build. Two of the four histories it reads are SQLite files
+that belong to another program, and the search index is an FTS5 table: term lookup, bm25 ranking and
+snippets come with FTS5, and `bundled` is what builds a SQLite that has it. Writing those three by
+hand would be a worse idea than taking SQLite's word for them. Neither this daemon nor the other reads
+a table the other owns.
 
 Adding any dependency needs a paragraph here saying why, and a lib may never depend on a backend.
 `ui/` is the only directory with `node_modules`, and nothing in Rust may depend on it or need it to

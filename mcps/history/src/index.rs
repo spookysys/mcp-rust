@@ -1,0 +1,649 @@
+//! The search index: what was said, where, and when, in one SQLite file that can be thrown away.
+//!
+//! Every conversation this daemon can read is on this machine already, in the client's own store. So
+//! the index holds no conversation of its own: it holds the turns, in a form that can be searched by
+//! term and ranked, and every row carries enough to point back at the turn it came from. Deleting
+//! this file loses a rebuild and nothing else, which is why it lives in the cache directory and why
+//! the daemon rebuilds it without asking when it is not there.
+//!
+//! ```text
+//! session   one row per conversation: its client, its id, its name, where it ran, when, and the
+//!           stamp of the source it was read from. The stamp is what says whether to read it again.
+//! turn      one row per thing said, in an FTS5 table: the text, and beside it which conversation,
+//!           which turn, who said it and when. FTS5 is why this is a database: it is the term index,
+//!           the ranking, and the snippet, and writing those three by hand is a worse idea than
+//!           taking SQLite's word for them.
+//! ```
+//!
+//! # Reading it while it is being written
+//!
+//! A refresh runs one session at a time and takes the lock around one session's write, never around
+//! the whole walk. So a search that arrives while the index is being built waits for at most one
+//! conversation, and answers from what is already in. A search that arrives before the first
+//! conversation has been read answers with nothing and says so, which is the truth.
+//!
+//! # What is not here
+//!
+//! The turns, not the conversations. A search hit names the conversation and the turn, and reading
+//! the whole of it back is `crate::work::read_chat`, which goes to the client's own store rather than
+//! to this one. That is what keeps the index honest: it can be wrong about nothing, because it is
+//! never the thing that answers with the words.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use mcp::{Value, json};
+use rusqlite::{Connection, params};
+
+use crate::settings;
+use crate::source::{Client, Found};
+
+/// The open index, made on first use. `None` until something asks for it, and `None` again after
+/// [`forget`], which is why it is an `Option` and not a count of anything.
+static INDEX: Mutex<Option<Index>> = Mutex::new(None);
+
+/// The one connection this daemon keeps. One, because SQLite already locks the file and a pool of
+/// connections to a cache buys nothing but a second set of assumptions about it.
+struct Index {
+    conn: Connection,
+}
+
+/// The index file's name, in the cache directory.
+const FILE: &str = "index.sqlite";
+
+/// The schema. Written with `if not exists` so that opening an empty file makes a usable index, which
+/// is the whole of what a rebuild is.
+const SCHEMA: &str = "
+create table if not exists session (
+    client   text not null,
+    id       text not null,
+    title    text not null,
+    dir      text not null,
+    sub      integer not null,
+    started  integer not null,
+    updated  integer not null,
+    turns    integer not null,
+    stamp    text not null,
+    key      text not null,
+    primary key (client, id)
+);
+
+create virtual table if not exists turn using fts5(
+    text,
+    client  unindexed,
+    session unindexed,
+    ordinal unindexed,
+    role    unindexed,
+    at      unindexed,
+    sub     unindexed,
+    tokenize = 'unicode61 remove_diacritics 2'
+);
+";
+
+/// Where the index lives.
+pub fn path() -> Result<PathBuf, String> {
+    Ok(mcp::xdg::cache("history")?.join(FILE))
+}
+
+/// Run something with the index, opening it first if this is the first time.
+///
+/// The lock is taken for the whole of `work`, so keep the work short: one query, or one session's
+/// write. A refresh calls this once per conversation rather than once per walk, which is what lets a
+/// search in while the index is being built.
+fn with<T>(work: impl FnOnce(&mut Index) -> Result<T, String>) -> Result<T, String> {
+    let mut slot = mcp::lock(&INDEX, "the search index");
+    if slot.is_none() {
+        *slot = Some(Index {
+            conn: connect(&path()?)?,
+        });
+    }
+    let index = slot.as_mut().expect("just filled in");
+    let done = work(index)?;
+    // A write is worth waiting for: everything after this one reads it. A read is not, because the
+    // next writer would only wait for the disk anyway.
+    Ok(done)
+}
+
+/// Open the file and make sure the schema is there.
+fn connect(at: &Path) -> Result<Connection, String> {
+    if let Some(dir) = at.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
+    }
+    let conn = Connection::open(at).map_err(|e| format!("cannot open {}: {e}", at.display()))?;
+    // A page and a search can want the index at once, and the writer is one transaction at a time.
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(10));
+    conn.execute_batch(SCHEMA)
+        .map_err(|e| format!("cannot set up {}: {e}", at.display()))?;
+    Ok(conn)
+}
+
+/// Throw the index away and start again. The next use makes a new one.
+pub fn forget() -> Result<String, String> {
+    let at = path()?;
+    *mcp::lock(&INDEX, "the search index") = None;
+    let mut removed = 0;
+    // SQLite's write-ahead log and shared memory sit beside the file. A read-only index has neither,
+    // and one left over from a version that used WAL would be a file nobody looked at again.
+    for extra in ["", "-wal", "-shm"] {
+        let one = PathBuf::from(format!("{}{extra}", at.display()));
+        if std::fs::remove_file(&one).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(match removed {
+        0 => format!("there was no index at {} to remove", at.display()),
+        _ => format!("removed {}; the next search builds it again", at.display()),
+    })
+}
+
+/// What one refresh did, for a caller that has to say something afterwards.
+#[derive(Debug, Default, Clone)]
+pub struct Tally {
+    /// Conversations read again, and conversations that were already current.
+    pub read: usize,
+    pub current: usize,
+    /// Conversations dropped because their source no longer has them.
+    pub dropped: usize,
+    /// Turns in the index now.
+    pub turns: usize,
+    /// One line per client that could not be read, and why.
+    pub trouble: Vec<String>,
+}
+
+/// Read every client's conversations again, as far as they have changed.
+///
+/// `report` is told what is happening while it happens, because a first run over years of history
+/// takes a minute and a caller that can say so should. `cancelled` is asked between conversations, so
+/// a caller that has gone does not keep the daemon reading gigabytes.
+pub fn refresh(
+    report: &mut dyn FnMut(&str),
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Tally, String> {
+    let mut tally = Tally::default();
+    let mut stamps = known_stamps()?;
+    let mut seen: Vec<(String, String)> = Vec::new();
+
+    for (client, setting) in settings::all()? {
+        if cancelled() {
+            report("stopped at your request");
+            break;
+        }
+        if setting.path.trim().is_empty() {
+            continue;
+        }
+        let at = PathBuf::from(&setting.path);
+        let found = match client.sessions(&at) {
+            Ok(found) => found,
+            Err(why) => {
+                tally.trouble.push(format!("{}: {why}", client.label()));
+                continue;
+            }
+        };
+        report(&format!("{}: {} conversations", client.label(), found.len()));
+
+        for session in &found {
+            if cancelled() {
+                report("stopped at your request");
+                return Ok(tally);
+            }
+            let key = (client.name().to_owned(), session.id.clone());
+            seen.push(key.clone());
+            match stamps.remove(&key) {
+                Some(stamp) if stamp == session.stamp => {
+                    tally.current += 1;
+                    continue;
+                }
+                _ => {}
+            }
+
+            let messages = match client.messages(&at, session) {
+                Ok(messages) => messages,
+                Err(why) => {
+                    // One conversation that cannot be read is not the end of the refresh. The others
+                    // are still worth having, and the one that failed says why on the report.
+                    tally.trouble.push(format!("{}: {why}", client.label()));
+                    continue;
+                }
+            };
+            write(client, session, &messages)?;
+            tally.read += 1;
+            report(&format!(
+                "{}: {} - {} turns",
+                client.label(),
+                if session.title.is_empty() {
+                    session.id.as_str()
+                } else {
+                    session.title.as_str()
+                },
+                messages.len()
+            ));
+        }
+    }
+
+    // A conversation the source no longer has is one a person deleted, or a store that was pointed
+    // somewhere else. Either way its turns are not to be found by a search any more.
+    for (client, id) in stamps.into_keys() {
+        forget_one(&client, &id)?;
+        tally.dropped += 1;
+    }
+    tally.turns = total_turns()?;
+    Ok(tally)
+}
+
+/// Every conversation the index already has, and the stamp of the source it was read from.
+fn known_stamps() -> Result<HashMap<(String, String), String>, String> {
+    with(|index| {
+        let mut query = index
+            .conn
+            .prepare("select client, id, stamp from session")
+            .map_err(|e| e.to_string())?;
+        let rows = query
+            .query_map([], |row| {
+                Ok((
+                    (row.get::<_, String>(0)?, row.get::<_, String>(1)?),
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (key, stamp) = row.map_err(|e| e.to_string())?;
+            out.insert(key, stamp);
+        }
+        Ok(out)
+    })
+}
+
+/// Replace one conversation in the index with what was just read out of the source.
+///
+/// One transaction: the old turns go, the new ones arrive, and the row saying when this conversation
+/// was last read arrives with them. A search running at that moment sees the conversation before or
+/// after, never half of it.
+fn write(client: Client, found: &Found, messages: &[crate::source::Message]) -> Result<(), String> {
+    // When the conversation ran, as its own turns say. A source's own metadata is right nearly
+    // always, and the turns are right always, so the turns win when there are any.
+    let times: Vec<i64> = messages.iter().map(|m| m.at).filter(|t| *t > 0).collect();
+    let started = times.iter().copied().min().unwrap_or(found.started);
+    let updated = times.iter().copied().max().unwrap_or(found.updated);
+    let title = if found.title.is_empty() {
+        default_title(messages)
+    } else {
+        found.title.clone()
+    };
+    // Claude Code keeps a subagent's turns in the same file as the conversation that started it, so
+    // a conversation whose every turn is a sidechain is itself one. Nothing else needs asking.
+    let sub = found.sub || (!messages.is_empty() && messages.iter().all(|m| m.sub));
+
+    let client_name = client.name().to_owned();
+    with(move |index| {
+        let tx = index.conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "delete from turn where client = ?1 and session = ?2",
+            params![client_name, found.id],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "insert into session (client, id, title, dir, sub, started, updated, turns, stamp, key)
+             values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             on conflict (client, id) do update set
+                title = excluded.title, dir = excluded.dir, sub = excluded.sub,
+                started = excluded.started, updated = excluded.updated,
+                turns = excluded.turns, stamp = excluded.stamp, key = excluded.key",
+            params![
+                client_name,
+                found.id,
+                title,
+                found.dir,
+                sub as i64,
+                started,
+                updated,
+                messages.len() as i64,
+                found.stamp,
+                found.key
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+
+        let mut insert = tx
+            .prepare(
+                "insert into turn (text, client, session, ordinal, role, at, sub)
+                 values (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )
+            .map_err(|e| e.to_string())?;
+        for (ordinal, message) in messages.iter().enumerate() {
+            insert
+                .execute(params![
+                    message.text,
+                    client_name,
+                    found.id,
+                    ordinal as i64,
+                    message.role.name(),
+                    message.at,
+                    message.sub as i64
+                ])
+                .map_err(|e| e.to_string())?;
+        }
+        drop(insert);
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    })
+}
+
+/// A name for a conversation nobody named: the first thing the person said in it.
+fn default_title(messages: &[crate::source::Message]) -> String {
+    messages
+        .iter()
+        .find(|m| m.role == crate::source::Role::User && !m.sub)
+        .map(|m| m.text.chars().take(80).collect::<String>().replace('\n', " "))
+        .unwrap_or_default()
+}
+
+fn forget_one(client: &str, id: &str) -> Result<(), String> {
+    let (client, id) = (client.to_owned(), id.to_owned());
+    with(move |index| {
+        let tx = index.conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "delete from turn where client = ?1 and session = ?2",
+            params![client, id],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "delete from session where client = ?1 and id = ?2",
+            params![client, id],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    })
+}
+
+/// One search hit: a turn that matched, and where it is.
+#[derive(Debug, Clone)]
+pub struct Hit {
+    pub client: String,
+    pub session: String,
+    pub title: String,
+    pub dir: String,
+    pub role: String,
+    pub at: i64,
+    pub sub: bool,
+    pub ordinal: i64,
+    /// The matched words with a little of what surrounds them, ready to show.
+    pub snippet: String,
+}
+
+/// What a caller may narrow a search by.
+#[derive(Debug, Default, Clone)]
+pub struct Wanted {
+    /// One client's name, or none for every client.
+    pub client: Option<String>,
+    /// Only conversations whose directory contains this.
+    pub dir: Option<String>,
+    /// Only turns at or after this instant, and before it.
+    pub since: Option<i64>,
+    pub until: Option<i64>,
+    /// Whether turns from agents working inside a conversation are included. Off by default: there
+    /// are a great many of them and they are rarely what a person means.
+    pub sub: bool,
+    /// One role's turns only.
+    pub role: Option<String>,
+    pub limit: usize,
+}
+
+/// Search every indexed turn.
+pub fn search(query: &str, wanted: &Wanted) -> Result<Vec<Hit>, String> {
+    let match_expression = expression(query)?;
+    let wanted = wanted.clone();
+    with(move |index| {
+        let mut query = index
+            .conn
+            .prepare(
+                "select turn.client, turn.session, session.title, session.dir, turn.role, turn.at,
+                        turn.sub, turn.ordinal,
+                        snippet(turn, 0, '**', '**', ' ... ', 14)
+                 from turn join session on session.client = turn.client and session.id = turn.session
+                 where turn match ?1
+                   and (?2 is null or turn.client = ?2)
+                   and (?3 is null or instr(session.dir, ?3) > 0)
+                   and (?4 is null or turn.at >= ?4)
+                   and (?5 is null or turn.at <= ?5)
+                   and (?6 = 1 or turn.sub = 0)
+                   and (?7 is null or turn.role = ?7)
+                 order by bm25(turn)
+                 limit ?8",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = query
+            .query_map(
+                params![
+                    match_expression,
+                    wanted.client,
+                    wanted.dir,
+                    wanted.since,
+                    wanted.until,
+                    wanted.sub as i64,
+                    wanted.role,
+                    wanted.limit as i64
+                ],
+                |row| {
+                    Ok(Hit {
+                        client: row.get(0)?,
+                        session: row.get(1)?,
+                        title: row.get(2)?,
+                        dir: row.get(3)?,
+                        role: row.get(4)?,
+                        at: row.get(5)?,
+                        sub: row.get::<_, i64>(6)? != 0,
+                        ordinal: row.get(7)?,
+                        snippet: row.get(8)?,
+                    })
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        let mut hits = Vec::new();
+        for row in rows {
+            hits.push(row.map_err(|e| e.to_string())?);
+        }
+        Ok(hits)
+    })
+}
+
+/// Every conversation in the index, newest first.
+///
+/// A conversation with no readable turns is left out: a session that was started and abandoned, or
+/// one whose every turn was the harness talking, is not something anybody is looking for, and it
+/// would sit at the top of this list for as long as it was the newest thing there.
+pub fn sessions(client: Option<&str>, sub: bool, limit: usize) -> Result<Vec<Value>, String> {
+    let client = client.map(str::to_owned);
+    with(move |index| {
+        let mut query = index
+            .conn
+            .prepare(
+                "select client, id, title, dir, sub, started, updated, turns from session
+                 where (?1 is null or client = ?1) and (?2 = 1 or sub = 0) and turns > 0
+                 order by updated desc limit ?3",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = query
+            .query_map(params![client, sub as i64, limit as i64], |row| {
+                Ok(json!({
+                    "client": row.get::<_, String>(0)?,
+                    "session": row.get::<_, String>(1)?,
+                    "title": row.get::<_, String>(2)?,
+                    "directory": row.get::<_, String>(3)?,
+                    "sub": row.get::<_, i64>(4)? != 0,
+                    "started": row.get::<_, i64>(5)?,
+                    "updated": row.get::<_, i64>(6)?,
+                    "turns": row.get::<_, i64>(7)?,
+                }))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    })
+}
+
+/// One conversation's row, as a search hit needs it.
+pub fn one(client: &str, session: &str) -> Result<Option<Value>, String> {
+    let (client, session) = (client.to_owned(), session.to_owned());
+    with(move |index| {
+        let mut query = index
+            .conn
+            .prepare(
+                "select title, dir, sub, started, updated, turns, key from session
+                 where client = ?1 and id = ?2",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut rows = query
+            .query_map(params![client, session], |row| {
+                Ok(json!({
+                    "title": row.get::<_, String>(0)?,
+                    "directory": row.get::<_, String>(1)?,
+                    "sub": row.get::<_, i64>(2)? != 0,
+                    "started": row.get::<_, i64>(3)?,
+                    "updated": row.get::<_, i64>(4)?,
+                    "turns": row.get::<_, i64>(5)?,
+                    "file": row.get::<_, String>(6)?,
+                }))
+            })
+            .map_err(|e| e.to_string())?;
+        match rows.next() {
+            Some(row) => Ok(Some(row.map_err(|e| e.to_string())?)),
+            None => Ok(None),
+        }
+    })
+}
+
+/// What the index holds, by client. Cheap: a count over the rows that say so.
+pub fn counts() -> Result<Value, String> {
+    with(|index| {
+        let mut query = index
+            .conn
+            .prepare(
+                "select client, count(*), coalesce(sum(turns), 0), coalesce(max(updated), 0)
+                 from session group by client",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = query
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut by_client = serde_json::Map::new();
+        for row in rows {
+            let (client, sessions, turns, newest) = row.map_err(|e| e.to_string())?;
+            by_client.insert(
+                client,
+                json!({ "sessions": sessions, "turns": turns, "newest": newest }),
+            );
+        }
+        let total = total_turns_in(&index.conn)?;
+        Ok(json!({ "turns": total, "by_client": Value::Object(by_client) }))
+    })
+}
+
+fn total_turns() -> Result<usize, String> {
+    with(|index| total_turns_in(&index.conn))
+}
+
+fn total_turns_in(conn: &Connection) -> Result<usize, String> {
+    conn.query_row("select count(*) from turn", [], |row| row.get::<_, i64>(0))
+        .map(|n| n as usize)
+        .map_err(|e| e.to_string())
+}
+
+/// Whether anything has been indexed at all, which is what a first search says when it finds none.
+pub fn empty() -> Result<bool, String> {
+    total_turns().map(|turns| turns == 0)
+}
+
+/// Seconds since the epoch.
+pub fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Turn what somebody typed into something FTS5 will read as they meant it.
+///
+/// FTS5 reads its own language inside `match`: `AND`, `OR`, `NOT`, `NEAR`, and a `*` for a prefix.
+/// None of that is what a person typing a phrase into a search box means, and `-` in the middle of
+/// `mcp-rust`, or an unbalanced quote, is a syntax error that answers with a fault rather than with
+/// nothing found. So every word is quoted, which says "this is a word", and the words are joined with
+/// `AND`, which is what a search box means. The last word keeps a `*`, so a search finds a word
+/// somebody is still typing.
+fn expression(query: &str) -> Result<String, String> {
+    let words: Vec<&str> = query
+        .split_whitespace()
+        .filter(|word| word.chars().any(char::is_alphanumeric))
+        .collect();
+    if words.is_empty() {
+        return Err(
+            "that search has no words in it. Give at least one word or number to look for".to_owned(),
+        );
+    }
+    let last = words.len() - 1;
+    Ok(words
+        .iter()
+        .enumerate()
+        .map(|(at, word)| {
+            // A quote inside a quoted phrase ends it, and the rest is read as syntax. Dropping them
+            // keeps the word rather than the punctuation, which is what somebody meant by it. What
+            // is left always has a letter or a digit in it, because that is how the words were
+            // chosen above.
+            let word = word.replace('"', "");
+            match at == last {
+                true => format!("\"{word}\"*"),
+                false => format!("\"{word}\""),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" AND "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_search_for_words_is_an_and_of_quoted_terms() {
+        assert_eq!(
+            expression("socket path").expect("a search"),
+            "\"socket\" AND \"path\"*"
+        );
+    }
+
+    /// The words a person types can hold anything, and FTS5 reads its own language inside `match`. So
+    /// a hyphen, a quote and a lone operator all have to come through as words.
+    #[test]
+    fn punctuation_somebody_typed_is_a_word_and_not_syntax() {
+        assert_eq!(
+            expression("mcp-rust").expect("a search"),
+            "\"mcp-rust\"*"
+        );
+        assert_eq!(
+            expression("say \"hi\"").expect("a search"),
+            "\"say\" AND \"hi\"*"
+        );
+        assert_eq!(expression("OR").expect("a search"), "\"OR\"*");
+    }
+
+    /// A search with nothing to look for is refused with a sentence, rather than passed to FTS5 to
+    /// fail as a syntax error.
+    #[test]
+    fn a_search_with_no_words_in_it_is_refused() {
+        for empty in ["", "   ", "-", "***"] {
+            assert!(expression(empty).is_err(), "{empty:?} was accepted");
+        }
+    }
+}

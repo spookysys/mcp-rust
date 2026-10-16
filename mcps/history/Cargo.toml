@@ -1,0 +1,30 @@
+[package]
+name = "history"
+description = "The conversations this machine's coding agents had: search across OpenCode, Claude Code, Codex and Agy, and read them back."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "historyd"
+path = "src/main.rs"
+
+# Passes the protocol choice through to the lib, so `cargo test --features modern` reaches this crate's
+# tests and the dispatcher they drive. No source file here reads it.
+[features]
+modern = ["mcp/modern"]
+
+[dependencies]
+mcp = { workspace = true }
+# Without `tls`: every store this backend reads is a file on this machine, and nothing here reaches a
+# server. `net` is here for `tz` alone, which is where a time on the wire becomes the wall clock it
+# happened on. See net/Cargo.toml.
+net = { workspace = true, default-features = false }
+serde_json = { workspace = true }
+# The search index. It is a cache - every transcript it describes is still on disk, and deleting the
+# index costs a rebuild and no content - but it is a cache that is queried by term, ranked, and
+# re-written session by session while a page reads it, which is a database and not a JSON file.
+# `bundled` compiles SQLite in, and libsqlite3-sys builds that copy with FTS5, which is the whole
+# reason for the dependency: bm25 ranking and snippets come with it. No `syn` comes with it.
+rusqlite = { version = "0.32", features = ["bundled"] }

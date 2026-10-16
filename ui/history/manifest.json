@@ -1,0 +1,11 @@
+{
+  "version": "0.1.0",
+  "dashboard": {
+    "index": {
+      "label": "History",
+      "order": 48,
+      "path": "index.html",
+      "keywords": [{ "matches": ["mcp", "history", "transcript", "chat", "conversation", "opencode", "claude", "codex", "agy"] }]
+    }
+  }
+}
