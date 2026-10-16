@@ -529,7 +529,7 @@ fn leave(ctx: &Ctx) -> Result<Out, String> {
 pub const TOOLS: &[Tool] = &[
     Tool::new(
         "join",
-        "Update your automatically joined seat, or return after leaving. Get your seat number, roster, and recent room events.",
+        "Register your session, bind to its native seat, or return after leaving. Get your seat number, roster, and recent room events.",
         || {
             json!({
                 "type": "object",
