@@ -5,6 +5,7 @@ resolver = "3"
 # checks that every crate under `mcps/` is listed here, so a new backend cannot be left out quietly.
 members = [
     "mcps/libs",
+    "mcps/botparty",
     "mcps/browser",
     "mcps/caldav",
     "mcps/gdrive",
@@ -18,6 +19,7 @@ members = [
 # xtask is dev tooling, not a deliverable - keep it out of a plain `cargo build`.
 default-members = [
     "mcps/libs",
+    "mcps/botparty",
     "mcps/browser",
     "mcps/caldav",
     "mcps/gdrive",
