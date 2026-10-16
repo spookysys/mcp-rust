@@ -209,12 +209,15 @@ export function clientsPanel(mcp: Mcp, status: Record<string, unknown>): HTMLEle
             el(
                 "div",
                 { class: "field" },
-                el("label", { class: "field" }, el("span", {}, row.client.label), row.path),
+                el("span", {}, row.client.label),
+                // The path and its checkbox share a line: the box goes at the right of the thing it
+                // governs, not on a line of its own under it. `.row` is the app's horizontal line,
+                // the same one a form's buttons sit on, so this needs no styling of its own.
                 el(
-                    "label",
-                    { class: "check" },
-                    row.autodetect,
-                    el("span", {}, "let Autodetect move this"),
+                    "div",
+                    { class: "row" },
+                    row.path,
+                    el("label", { class: "check" }, row.autodetect, el("span", {}, "Autodetect")),
                 ),
                 row.found,
             ),
@@ -237,13 +240,18 @@ export function indexPanel(mcp: Mcp, reading: Mcp, status: Record<string, unknow
     const answer = el("p", { class: "answer" });
     const reading_line = el("p", { class: "hint" });
     const held = el("div");
+    const forget = button(mcp, "forget_index", {}, "Throwing the index away", "Throw the index away");
 
     const draw = () => {
         const index = (status.index as Record<string, unknown> | undefined) ?? {};
         const counts = (index.by_client as Record<string, { sessions: number; turns: number }>) ?? {};
+        // The size is the daemon's, because only it can see the file. It is the whole file, free
+        // pages included, which is the number a person would see in a file manager.
+        const facts = [el("dt", {}, "turns"), el("dd", {}, String(index.turns ?? 0))];
+        if (index.on_disk) facts.push(el("dt", {}, "on disk"), el("dd", {}, String(index.on_disk)));
         fill(
             held,
-            el("dl", {}, el("dt", {}, "turns"), el("dd", {}, String(index.turns ?? 0))),
+            el("dl", {}, ...facts),
             ...Object.entries(counts).map(([client, one]) =>
                 el(
                     "dl",
@@ -261,11 +269,23 @@ export function indexPanel(mcp: Mcp, reading: Mcp, status: Record<string, unknow
                   ? `Last read ${String(index.at)}.`
                   : "Nothing has been read yet.",
         );
+        // Throwing the index away is refused while something is reading it, so the button is not
+        // offered then. A button that can only answer "no" is worse than one that says why it is off.
+        forget.disabled = Boolean(index.reading);
+        forget.title = index.reading
+            ? "A read is running; the index can be thrown away once it finishes."
+            : "";
     };
     draw();
 
     /** Run a tool from a button, and put its answer on the panel's one line. */
-    const button = (on: Mcp, name: string, args: Record<string, unknown>, running: string, text: string) => {
+    function button(
+        on: Mcp,
+        name: string,
+        args: Record<string, unknown>,
+        running: string,
+        text: string,
+    ): HTMLButtonElement {
         const made = el(
             "button",
             { type: "button", class: name === "forget_index" ? "" : "primary" },
@@ -310,7 +330,7 @@ export function indexPanel(mcp: Mcp, reading: Mcp, status: Record<string, unknow
             made.addEventListener("click", run);
         }
         return made;
-    };
+    }
 
     mcp.watch(STATUS, () => {
         mcp.resource(STATUS)
@@ -337,7 +357,7 @@ export function indexPanel(mcp: Mcp, reading: Mcp, status: Record<string, unknow
             "div",
             { class: "row" },
             button(reading, "refresh", { wait: 25 }, "Reading what is new", "Read what is new"),
-            button(mcp, "forget_index", {}, "Throwing the index away", "Throw the index away"),
+            forget,
         ),
         answer,
     );
