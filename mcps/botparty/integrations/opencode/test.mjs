@@ -10,10 +10,12 @@ test("native admission uses queue and steer and retries an acknowledgement", asy
     { id: 2, priority: "urgent", line: "urgent test" },
   ];
   let failAck = true;
+  let seat = 7;
   const party = {
-    open: async () => {}, close: () => {},
+    socket: { destroyed: false },
+    open: async () => { party.socket.destroyed = false; }, close: () => {},
     async tool(name, args) {
-      if (name === "attach") return { seat: 7, after: 0 };
+      if (name === "attach") return { seat, after: 0 };
       if (name === "pending") return { events: pending };
       if (name === "ack") {
         if (args.ids.length && failAck) { failAck = false; throw new Error("lost acknowledgement"); }
@@ -43,5 +45,14 @@ test("native admission uses queue and steer and retries an acknowledgement", asy
     assert.equal(prompts[0].sessionID, "synthetic");
     assert.match(prompts[0].text, /urgent test/);
     assert.doesNotMatch(prompts[0].text, /normal test/);
+    assert.match(prompts[0].text, /Use me=7/);
+    assert.equal(prompts[1].text, "normal test");
+    seat = 8;
+    party.socket.destroyed = true;
+    pending = [{ id: 3, priority: "normal", line: "new seat test" }];
+    const reconnected = Date.now() + 5000;
+    while (pending.length && Date.now() < reconnected) await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(pending.length, 0);
+    assert.match(prompts[2].text, /Use me=8/);
   } finally { await cleanup(); }
 });

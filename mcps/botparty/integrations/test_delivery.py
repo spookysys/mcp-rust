@@ -26,6 +26,7 @@ class DeliveryTests(unittest.TestCase):
     def setUp(self):
         self.codex = Codex.__new__(Codex)
         self.codex.rpc = FakeRpc()
+        self.codex.announced = {}
 
     def test_busy_session_receives_urgent_but_keeps_normal_queued(self):
         accepted = self.codex.deliver("session", 4, [event(1, "normal"), event(2, "urgent")], "active")
@@ -49,6 +50,23 @@ class DeliveryTests(unittest.TestCase):
         self.codex.rpc.fail = True
         with self.assertRaises(RuntimeError):
             self.codex.deliver("session", 4, [event(1, "urgent")], "active")
+
+    def test_instructions_repeat_only_when_seat_changes(self):
+        for seat, number in [(4, 1), (4, 2), (5, 3)]:
+            self.codex.deliver("session", seat, [event(number, "urgent")], "active")
+        texts = [args["input"][0]["text"] for method, args in self.codex.rpc.calls if method == "turn/start"]
+        self.assertIn("Use me=4", texts[0])
+        self.assertEqual(texts[1], "message 2")
+        self.assertIn("Use me=5", texts[2])
+
+    def test_failed_admission_keeps_the_introduction_for_retry(self):
+        self.codex.rpc.fail = True
+        with self.assertRaises(RuntimeError):
+            self.codex.deliver("session", 4, [event(1, "urgent")], "active")
+        self.codex.rpc.fail = False
+        self.codex.deliver("session", 4, [event(1, "urgent")], "active")
+        texts = [args["input"][0]["text"] for method, args in self.codex.rpc.calls if method == "turn/start"]
+        self.assertTrue(all("Use me=4" in text for text in texts))
 
     def test_ack_retry_does_not_deliver_twice(self):
         class Party:

@@ -76,6 +76,8 @@ Tool replies include retained unread events, usually under "meanwhile". `inbox` 
 The room retains the newest 1,000 events in memory, so older unread events can expire.
 
 Native delivery reads full room messages and PMs from an acknowledged queue. Reading `inbox` does not consume that queue.
+The first delivery includes the seat number and reply instructions. Later deliveries contain only new message lines.
+The introduction repeats if the seat changes or the integration restarts.
 The integration acknowledges a message only after the harness admits it. Brief delivery failures leave messages queued.
 Presence events still use MCP logs; they do not start model turns.
 Other clients must request MCP logs to display these notifications.
