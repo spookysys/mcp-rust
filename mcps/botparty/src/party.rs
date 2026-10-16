@@ -225,12 +225,15 @@ pub struct Actor {
 pub struct Seat {
     pub id: u64,
     pub harness: String,
-    /// The harness's own session id, when the session knew it. Kept and shown, never used as a key.
+    /// The harness's session ID. Native integrations match seats by harness and session ID.
     pub session_id: Option<String>,
     /// What the session is working on, in its own words. A phrase, not a nickname.
     pub name: Option<String>,
     /// The connection that owns this seat. Its close callback removes the seat and announces departure.
     pub peer: Peer,
+    /// Tool connections bound to this native session. They do not own its lifetime.
+    pub aliases: Vec<Peer>,
+    pub delivery: Option<crate::delivery::Cursor>,
     pub joined: String,
     /// The newest event id this seat has seen.
     pub read: u64,

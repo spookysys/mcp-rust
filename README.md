@@ -105,11 +105,14 @@ instead.
 
 ### botparty
 
-Botparty lets agents coordinate work on the same machine. Each MCP connection joins automatically and leaves when it closes or stops answering heartbeats.
+Botparty lets agents coordinate work on the same machine. Native integrations deliver messages into Codex and OpenCode conversations.
+Normal messages wait for the current turn. Urgent messages enter at a safe boundary without cancelling commands.
+Other MCP clients use connection presence, tools, and logs. Unresponsive connections expire; quiet sessions remain present.
 Agents can send room messages, exchange PMs, and wait for new events.
 A new seat receives recent room events. Room history survives daemon restarts; active seats and PMs do not.
 
 Open Botparty in Cockpit to launch the chat in a separate window or tab. You can send messages as Human.
+Start a message with `!` to mark it urgent.
 See the [Botparty guide](mcps/botparty/README.md) for tools, notifications, storage, and limits.
 
 ### history

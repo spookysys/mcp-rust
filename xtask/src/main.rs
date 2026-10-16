@@ -270,6 +270,9 @@ impl Check {
 /// Build the daemons, place the binaries and units, enable the sockets, restart anything already
 /// running onto the fresh build, build the Cockpit pages, and print the registration lines.
 fn install(chosen: &[String], ui: bool, modern: bool) -> Result<(), String> {
+    if chosen.iter().any(|name| name == "botparty") {
+        run("python3", &["-c", "import websocket"])?;
+    }
     match modern {
         true => {
             run("cargo", &["build", "--release", "--features", "modern"])?;
@@ -307,6 +310,22 @@ fn install(chosen: &[String], ui: bool, modern: bool) -> Result<(), String> {
         // keeps the plain name.
         let daemon = format!("{name}d");
         place(&target.join(&daemon), &libexec().join(&daemon), 0o755)?;
+        if name == "botparty" {
+            place(
+                &crate_dir(name).join("integrations/delivery.py"),
+                &libexec().join("botparty-delivery.py"),
+                0o644,
+            )?;
+            let plugin = libexec().join("botparty-opencode");
+            fs::create_dir_all(&plugin).map_err(|error| error.to_string())?;
+            for file in ["index.mjs", "package.json"] {
+                place(
+                    &crate_dir(name).join("integrations/opencode").join(file),
+                    &plugin.join(file),
+                    0o644,
+                )?;
+            }
+        }
 
         // The binary is in place, so it can be asked what it serves, and every unit is written from the
         // answer. Adding a door is one edit to `const DOORS` and nothing else. Asked once here, and the
@@ -343,6 +362,15 @@ fn install(chosen: &[String], ui: bool, modern: bool) -> Result<(), String> {
     }
 
     run("systemctl", &["--user", "daemon-reload"])?;
+    let mut stopped_for_new_socket = Vec::new();
+    for (name, declared) in &serving {
+        let service = format!("mcp-{name}.service");
+        if is_active(&service) && declared.iter().any(|door| !is_active(&door.unit())) {
+            // systemd cannot pass a new socket descriptor to an already running service.
+            run("systemctl", &["--user", "stop", &service])?;
+            stopped_for_new_socket.push(name.clone());
+        }
+    }
     for name in chosen {
         // Enable the sockets, not the service: the first connection starts the daemon, and it may exit
         // when idle with nothing lost.
@@ -359,10 +387,20 @@ fn install(chosen: &[String], ui: bool, modern: bool) -> Result<(), String> {
         )?;
     }
 
+    for name in &stopped_for_new_socket {
+        run(
+            "systemctl",
+            &["--user", "start", &format!("mcp-{name}.service")],
+        )?;
+    }
+
     // Bring the running daemons onto the fresh binaries, but start nothing that was not already running.
     // `try-restart` only touches active units, so a daemon you stopped stays stopped. It does discard a
     // daemon's in-memory state, which is fine for now, since nothing persists it yet.
     for name in chosen {
+        if stopped_for_new_socket.contains(name) {
+            continue;
+        }
         let _ = Command::new("systemctl")
             .args(["--user", "try-restart", &format!("mcp-{name}.service")])
             .status();
@@ -387,7 +425,7 @@ fn install(chosen: &[String], ui: bool, modern: bool) -> Result<(), String> {
     // daemon that failed to answer now would abort an install that has already happened.
     let relay = ncat().unwrap_or_else(|| PathBuf::from("ncat"));
     for door in serving.iter().flat_map(|(_, doors)| doors) {
-        if door.fd == "admin" {
+        if door.fd == "admin" || door.fd == "delivery" {
             continue;
         }
         let target = door.target();
@@ -397,9 +435,9 @@ fn install(chosen: &[String], ui: bool, modern: bool) -> Result<(), String> {
             socket(target).display()
         );
     }
-    println!("\nThe admin door of each backend is for its Cockpit page, so it is not listed.");
+    println!("\nAdmin and delivery doors serve local integrations, so they are not listed.");
     println!(
-        "\nOpenCode: {{\"type\": \"local\", \"command\": [\"{}\", \"-U\", \"{}\"]}}",
+        "\nOpenCode 2: opencode mcp add --global <backend-door> -- {} -U {}",
         relay.display(),
         socket("<backend-door>").display()
     );
@@ -421,17 +459,9 @@ fn install(chosen: &[String], ui: bool, modern: bool) -> Result<(), String> {
             })
         })
         .collect();
-    // OpenCode matches a permission key as a wildcard and the last matching line wins, so one line per
-    // backend puts every tool on ask, a tool a person trusts gets an "allow" line below it, and a tool
-    // that arrives with a later build asks until someone allows it. An agent's own "permission" block
-    // overrides these, so a plan agent can deny what the build agent may ask for.
-    println!(
-        "\nFor OpenCode, put these under \"permission\" in opencode.jsonc. Every tool then asks; allow \
-         one you trust with a line below its backend's, and an agent's own \"permission\" block can \
-         say otherwise:\n"
-    );
+    println!("\nFor OpenCode 2, add these rules to the \"permissions\" array in opencode.jsonc:\n");
     for (name, _) in serving {
-        println!("  \"{name}_*\": \"ask\",");
+        println!("  {{\"action\": \"{name}_*\", \"resource\": \"*\", \"effect\": \"ask\"}},");
     }
     if !risky.is_empty() {
         println!(
@@ -779,6 +809,10 @@ fn uninstall(chosen: &[String]) -> Result<(), String> {
             remove(&units().join(unit));
         }
         remove(&libexec().join(format!("{name}d")));
+        if name == "botparty" {
+            remove(&libexec().join("botparty-delivery.py"));
+            remove(&libexec().join("botparty-opencode"));
+        }
         remove(&cockpit().join(name));
     }
 

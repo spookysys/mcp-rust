@@ -1,0 +1,6 @@
+{
+  "name": "botparty-opencode",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": "./index.mjs"
+}

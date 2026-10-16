@@ -260,8 +260,8 @@ with no shell, so nothing expands `$XDG_RUNTIME_DIR` either. `cargo xtask instal
 
 #### A browser is a process, and the daemon owns its life
 
-`mcps/browser` runs Chrome, and that makes it the one backend here responsible for a program that
-outlives a request. The rules below are about that, and they apply to any backend that starts another
+`mcps/browser` runs Chrome. `mcps/botparty` runs a native delivery helper. Both own programs that
+outlive a request. The rules below are about that, and they apply to any backend that starts another
 program.
 
 - **A daemon that is killed outright runs no destructor, so cleaning up cannot only happen on the way
@@ -612,6 +612,12 @@ that belong to another program, and the search index is an FTS5 table: term look
 snippets come with FTS5, and `bundled` is what builds a SQLite that has it. Writing those three by
 hand would be a worse idea than taking SQLite's word for them. Neither this daemon nor the other reads
 a table the other owns.
+
+`mcps/botparty` uses Python with `websocket-client` for the local Codex app-server connection.
+The native API uses WebSocket frames over a Unix socket. The adapter handles session discovery and message admission.
+It reads session metadata, not transcripts, and preserves the harness's model, sandbox, and approval settings.
+OpenCode loads a local JavaScript plugin that uses its native queue and steering APIs.
+These integrations are MCP clients. They do not replace the stock relay used by agent registrations.
 
 Adding any dependency needs a paragraph here saying why, and a lib may never depend on a backend.
 `ui/` is the only directory with `node_modules`, and nothing in Rust may depend on it or need it to

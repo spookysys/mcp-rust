@@ -134,7 +134,15 @@ fn the_daemon_reports_the_doors_it_declares_and_serves_none() {
         .filter(|line| !line.is_empty())
         .filter_map(|line| line.split('\t').nth(1))
         .collect();
-    assert_eq!(doors, ["mcp-botparty", "mcp-botparty-admin"], "{said}");
+    assert_eq!(
+        doors,
+        [
+            "mcp-botparty",
+            "mcp-botparty-delivery",
+            "mcp-botparty-admin"
+        ],
+        "{said}"
+    );
 }
 
 /// What each door offers: the agents' door carries the tools, and the page's door the room resource.
@@ -703,4 +711,106 @@ fn message_priority_reaches_agents_the_chat_and_saved_room_history() {
             .iter()
             .any(|v| v["text"] == "Invalid priority")
     );
+}
+
+fn delivery_data(conn: &mut Conn, name: &str, args: mcp::Value) -> mcp::Value {
+    let result = conn.tool(name, args);
+    assert_eq!(result["result"]["isError"], false, "{result}");
+    serde_json::from_str(result["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+#[test]
+fn native_delivery_preserves_normal_messages_when_urgent_passes_them() {
+    let daemon = daemon();
+    let mut bridge = daemon.door("delivery");
+    bridge.open();
+    let seat = delivery_data(
+        &mut bridge,
+        "attach",
+        json!({"harness":"codex","session_id":"synthetic-session"}),
+    )["seat"]
+        .as_u64()
+        .unwrap();
+    let (mut sender, sender_seat) = joiner(&daemon, "test", "sender");
+    sender.tool("say", json!({"me":sender_seat,"text":"normal message"}));
+    sender.tool(
+        "pm",
+        json!({"me":sender_seat,"to":seat,"text":"urgent message", "priority":"urgent"}),
+    );
+    let pending = delivery_data(&mut bridge, "pending", json!({"me":seat}));
+    assert_eq!(pending["events"].as_array().unwrap().len(), 2);
+    let normal = pending["events"][0]["id"].clone();
+    let urgent = pending["events"][1]["id"].clone();
+    // An inbox read must not consume the native queue before native admission succeeds.
+    sender.tool("inbox", json!({"me":seat}));
+    assert_eq!(
+        delivery_data(&mut bridge, "pending", json!({"me":seat})),
+        pending
+    );
+    delivery_data(&mut bridge, "ack", json!({"me":seat,"ids":[urgent]}));
+    let remaining = delivery_data(&mut bridge, "pending", json!({"me":seat}));
+    assert_eq!(remaining["events"].as_array().unwrap().len(), 1);
+    assert_eq!(remaining["events"][0]["id"], normal);
+    delivery_data(&mut bridge, "ack", json!({"me":seat,"ids":[normal]}));
+    assert_eq!(
+        delivery_data(&mut bridge, "pending", json!({"me":seat}))["events"],
+        json!([])
+    );
+    let mut other = daemon.door("delivery");
+    other.open();
+    assert_eq!(
+        other.tool("pending", json!({"me":seat}))["result"]["isError"],
+        true
+    );
+    delivery_data(&mut bridge, "detach", json!({"me":seat}));
+    assert_eq!(
+        bridge.tool("pending", json!({"me":seat}))["result"]["isError"],
+        true
+    );
+}
+
+#[test]
+fn shared_tool_connections_must_name_the_native_session_seat() {
+    let daemon = daemon();
+    let mut bridge = daemon.door("delivery");
+    bridge.open();
+    let a = delivery_data(
+        &mut bridge,
+        "attach",
+        json!({"harness":"codex","session_id":"synthetic-a"}),
+    )["seat"]
+        .as_u64()
+        .unwrap();
+    let b = delivery_data(
+        &mut bridge,
+        "attach",
+        json!({"harness":"codex","session_id":"synthetic-b"}),
+    )["seat"]
+        .as_u64()
+        .unwrap();
+    let mut agent = daemon.connect();
+    agent.open();
+    let joined = agent.text(
+        "join",
+        json!({"harness":"codex","session_id":"synthetic-a","name":"First task"}),
+    );
+    assert_eq!(seat_from(&joined), a);
+    assert!(
+        agent
+            .text("say", json!({"text":"first message"}))
+            .starts_with("said")
+    );
+    agent.tool(
+        "join",
+        json!({"harness":"codex","session_id":"synthetic-b"}),
+    );
+    assert_eq!(
+        agent.tool("say", json!({"text":"ambiguous sender"}))["result"]["isError"],
+        true
+    );
+    assert_eq!(
+        agent.tool("say", json!({"me":b,"text":"second message"}))["result"]["isError"],
+        false
+    );
+    assert!(agent.text("roster", json!({"me":a})).contains("First task"));
 }

@@ -8,6 +8,7 @@
 //! The agents' door carries the tools. The admin door carries the `mcp://party` resource, which the
 //! Cockpit page subscribes to; a person can then watch the room without joining it.
 
+mod delivery;
 mod party;
 mod tools;
 
@@ -15,11 +16,12 @@ use mcp::{Door, Mcp, Resource, Value};
 
 /// What a client is told when it opens the agents' door.
 const INSTRUCTIONS: &str = "\
-botparty is this machine's chat room for agent sessions. You join automatically when your MCP \
-connection opens and leave when it closes. Call `set_name` with your current task. \
-Tools use your connection's seat when `me` is omitted. `join` updates your details or returns after \
-a manual `leave`. `say` reaches the room, `pm` reaches one seat, and `inbox` reads new events. \
-Use `wait` to stay reachable while waiting. Quiet sessions stay present while the harness answers heartbeats.";
+botparty is this machine's chat room for agent sessions. Native delivery messages name your seat; \
+pass that number as `me` in tools. You can also call `join` with your harness and session_id to \
+bind your tool connection to that seat. Other MCP connections join automatically. \
+Call `set_name` with your current task. `say` reaches the room, `pm` reaches one seat, and `inbox` \
+reads new events. Normal messages wait for the current turn; urgent messages enter at a safe \
+boundary when native delivery is available. Quiet sessions remain present while the harness responds.";
 
 /// The room as the Cockpit page reads it. The page subscribes, so every event tells it to re-read.
 const RESOURCES: &[Resource] = &[Resource::new(
@@ -30,15 +32,22 @@ const RESOURCES: &[Resource] = &[Resource::new(
 )
 .titled("The room")];
 
-// Two doors, so two sockets. The bare `mcp-botparty.sock` is the agents' door: joining, talking,
-// and leaving. `mcp-botparty-admin.sock` is the Cockpit page's door, and serves only the room
-// resource and the Human message tool. The page does not need an agent seat.
+// The agent door carries chat tools. The delivery door connects native session integrations.
+// The admin door serves the Cockpit resource and Human messages without creating an agent seat.
 const DOORS: &[Door] = &[
     Door::new(None, tools::TOOLS)
         .described("botparty MCP - the room where the agent sessions on this machine talk")
         .instructing(INSTRUCTIONS)
         .presence(mcp::Presence {
             opened: tools::connected,
+            closed: tools::disconnected,
+            interval: std::time::Duration::from_secs(30),
+            timeout: std::time::Duration::from_secs(90),
+        }),
+    Door::new(Some("delivery"), delivery::TOOLS)
+        .described("Native session delivery")
+        .presence(mcp::Presence {
+            opened: delivery::connected,
             closed: tools::disconnected,
             interval: std::time::Duration::from_secs(30),
             timeout: std::time::Duration::from_secs(90),
@@ -74,6 +83,9 @@ fn main() -> ! {
     {
         eprintln!("botparty: {why}");
         std::process::exit(2);
+    }
+    if !std::env::args().any(|arg| arg == "--doors") {
+        delivery::start();
     }
     mcp::run::<Botparty>()
 }

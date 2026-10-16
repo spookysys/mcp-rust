@@ -1,0 +1,249 @@
+//! Acknowledged message delivery for native harness integrations.
+//!
+//! Each integration owns its seats through one MCP connection. Reading the queue never consumes it.
+//! An acknowledgement follows native admission, not a write to a log notification.
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+use crate::party::{self, Actor, Kind, Seat};
+use mcp::{Ctx, Hints, Out, Tool, Value, json};
+
+pub struct Cursor {
+    after: u64,
+    accepted: BTreeSet<u64>,
+}
+
+fn script() -> Option<PathBuf> {
+    Some(
+        std::env::current_exe()
+            .ok()?
+            .parent()?
+            .join("botparty-delivery.py"),
+    )
+}
+
+pub fn enabled() -> bool {
+    script().is_some_and(|path| path.is_file())
+}
+
+/// The child watches stdin for EOF, so even SIGKILL of this daemon stops the integration.
+pub fn start() {
+    let Some(path) = script().filter(|path| path.is_file()) else {
+        return;
+    };
+    std::thread::spawn(move || {
+        loop {
+            match Command::new("python3")
+                .arg(&path)
+                .stdin(Stdio::piped())
+                .spawn()
+            {
+                Ok(mut child) => {
+                    // Keep stdin open while waiting. Child::wait otherwise closes it before the wait.
+                    let _input = child.stdin.take();
+                    match child.wait() {
+                        Ok(status) => {
+                            eprintln!("botparty: native delivery stopped: {status}; retrying")
+                        }
+                        Err(error) => {
+                            eprintln!("botparty: cannot wait for native delivery: {error}")
+                        }
+                    }
+                }
+                Err(error) => eprintln!("botparty: cannot start native delivery: {error}"),
+            }
+            std::thread::sleep(std::time::Duration::from_secs(5));
+        }
+    });
+}
+
+fn attach(ctx: &Ctx) -> Result<Out, String> {
+    let harness = ctx.str("harness")?;
+    let session = ctx.str("session_id")?;
+    if harness.is_empty() || harness.len() > 40 || session.is_empty() || session.len() > 200 {
+        return Err("invalid harness or session id".into());
+    }
+    let mut room = party::room();
+    let mut pushes = party::sweep(&mut room);
+    if let Some(at) = room.seats.iter().position(|seat| {
+        !seat.gone && seat.harness == harness && seat.session_id.as_deref() == Some(session)
+    }) {
+        let seat = &mut room.seats[at];
+        if seat.delivery.is_none() {
+            seat.aliases.push(seat.peer);
+            seat.peer = ctx.peer();
+            seat.delivery = Some(Cursor {
+                after: seat.read,
+                accepted: BTreeSet::new(),
+            });
+        }
+        if seat.peer != ctx.peer() {
+            return Err("another connection owns this session".into());
+        }
+        return Ok(json!({"seat": seat.id, "after": seat.delivery.as_ref().ok_or("session has no delivery queue")?.after}).into());
+    }
+    let after = match ctx.args.get("after") {
+        None => room.next_id - 1,
+        Some(value) => value
+            .as_u64()
+            .filter(|id| *id < room.next_id)
+            .ok_or("invalid delivery cursor")?,
+    };
+    let id = room.next_seat;
+    room.next_seat += 1;
+    let event = party::push(
+        &mut room,
+        Kind::Join,
+        Actor {
+            seat: id,
+            harness: harness.into(),
+            name: None,
+        },
+        None,
+        String::new(),
+    )?;
+    room.seats.push(Seat {
+        id,
+        harness: harness.into(),
+        session_id: Some(session.into()),
+        name: None,
+        peer: ctx.peer(),
+        aliases: Vec::new(),
+        joined: event.at.clone(),
+        read: after,
+        notify_chat: true,
+        notify_pm: true,
+        gone: false,
+        delivery: Some(Cursor {
+            after,
+            accepted: BTreeSet::new(),
+        }),
+    });
+    pushes.extend(party::announce(&room, &event, id));
+    drop(room);
+    for push in pushes {
+        push.send();
+    }
+    party::touched();
+    Ok(json!({"seat": id, "after": after}).into())
+}
+
+fn owned(ctx: &Ctx, room: &party::Room) -> Result<usize, String> {
+    let id = ctx.args["me"]
+        .as_u64()
+        .ok_or("`me` must be a seat number")?;
+    room.seats
+        .iter()
+        .position(|seat| {
+            seat.id == id && !seat.gone && seat.peer == ctx.peer() && seat.delivery.is_some()
+        })
+        .ok_or_else(|| "this integration does not own that seat".into())
+}
+
+fn pending(ctx: &Ctx) -> Result<Out, String> {
+    let room = party::room();
+    let seat = &room.seats[owned(ctx, &room)?];
+    let cursor = seat.delivery.as_ref().unwrap();
+    if room
+        .events
+        .front()
+        .is_some_and(|event| event.id > cursor.after + 1)
+    {
+        return Err("delivery queue exceeded retained history; reconnect with a new cursor".into());
+    }
+    let events: Vec<Value> = room
+        .events
+        .iter()
+        .filter(|event| {
+            event.id > cursor.after
+                && !cursor.accepted.contains(&event.id)
+                && event.seat != seat.id
+                && event.visible_to(seat.id)
+                && match event.kind {
+                    Kind::Say => seat.notify_chat,
+                    Kind::Pm => seat.notify_pm,
+                    _ => false,
+                }
+        })
+        .map(|event| {
+            let mut value = event.json();
+            value
+                .as_object_mut()
+                .unwrap()
+                .retain(|_, value| !value.is_null());
+            value["line"] = json!(event.line());
+            value
+        })
+        .collect();
+    Ok(json!({"events": events, "through": room.next_id - 1}).into())
+}
+
+fn ack(ctx: &Ctx) -> Result<Out, String> {
+    let ids = ctx.args["ids"].as_array().ok_or("`ids` must be an array")?;
+    let ids: Vec<u64> = ids
+        .iter()
+        .map(|id| id.as_u64().ok_or("invalid event id"))
+        .collect::<Result<_, _>>()?;
+    let mut room = party::room();
+    let at = owned(ctx, &room)?;
+    if ids.iter().any(|id| *id >= room.next_id) {
+        return Err("unknown event id".into());
+    }
+    room.seats[at]
+        .delivery
+        .as_mut()
+        .unwrap()
+        .accepted
+        .extend(ids);
+    // Advance only across events which no longer need delivery. Urgent messages may pass normal ones.
+    let seat = &room.seats[at];
+    let cursor = seat.delivery.as_ref().unwrap();
+    let after = room
+        .events
+        .iter()
+        .filter(|event| event.id > cursor.after)
+        .take_while(|event| {
+            cursor.accepted.contains(&event.id)
+                || event.seat == seat.id
+                || !event.visible_to(seat.id)
+                || match event.kind {
+                    Kind::Say => !seat.notify_chat,
+                    Kind::Pm => !seat.notify_pm,
+                    _ => true,
+                }
+        })
+        .last()
+        .map_or(cursor.after, |event| event.id);
+    let cursor = room.seats[at].delivery.as_mut().unwrap();
+    cursor.after = after;
+    cursor.accepted.retain(|id| *id > after);
+    Ok(json!({"after": after}).into())
+}
+
+fn detach(ctx: &Ctx) -> Result<Out, String> {
+    let mut room = party::room();
+    let at = owned(ctx, &room)?;
+    let actor = room.seats[at].actor();
+    let event = party::push(&mut room, Kind::Leave, actor, None, String::new())?;
+    room.seats[at].gone = true;
+    let pushes = party::announce(&room, &event, 0);
+    drop(room);
+    for push in pushes {
+        push.send();
+    }
+    party::touched();
+    Ok(json!({}).into())
+}
+
+pub fn connected(_: mcp::Peer, _: &Value) -> Result<(), String> {
+    Ok(())
+}
+
+pub const TOOLS: &[Tool] = &[
+    Tool::new("attach", "Register an open native session for automatic delivery.", || json!({"type":"object","properties":{"harness":{"type":"string"},"session_id":{"type":"string"},"after":{"type":"integer","minimum":0}},"required":["harness","session_id"],"additionalProperties":false}), attach).doing(Hints::WRITES),
+    Tool::new("pending", "Read messages without consuming them.", || json!({"type":"object","properties":{"me":{"type":"integer"}},"required":["me"],"additionalProperties":false}), pending).doing(Hints::READS),
+    Tool::new("ack", "Acknowledge messages after the harness accepts them.", || json!({"type":"object","properties":{"me":{"type":"integer"},"ids":{"type":"array","items":{"type":"integer"}}},"required":["me","ids"],"additionalProperties":false}), ack).doing(Hints::WRITES),
+    Tool::new("detach", "Remove a closed native session.", || json!({"type":"object","properties":{"me":{"type":"integer"}},"required":["me"],"additionalProperties":false}), detach).doing(Hints::WRITES),
+];

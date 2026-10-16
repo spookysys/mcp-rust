@@ -3,3 +3,5 @@
 node_modules/
 /worktrees/
 mcps/mediacaption/todo_import/
+
+__pycache__/
