@@ -1,0 +1,24 @@
+[package]
+name = "botparty"
+description = "A chat room for the agent sessions on this machine."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "botpartyd"
+path = "src/main.rs"
+
+# Passes the protocol choice through to the lib, so `cargo test --features modern` reaches this crate's
+# tests and the dispatcher they drive. No source file here reads it.
+[features]
+modern = ["mcp/modern"]
+
+[dependencies]
+mcp = { workspace = true }
+# For `tz`, which writes every time this backend reports as a wall clock with its offset. Without
+# default features, so no rustls: this room is on one machine and reaches nobody. See the `tls` feature
+# in net/Cargo.toml.
+net = { workspace = true }
+serde_json = { workspace = true }

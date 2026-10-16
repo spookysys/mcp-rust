@@ -178,10 +178,18 @@ fn declared(params: &Value, session: &Session) -> Result<Wire, Fault> {
     }
 
     // Progress and log level ride on each request in this protocol, so both are read here, per request.
+    let logging = feature::wanted_level(meta.get(LOG_LEVEL).and_then(Value::as_str))?;
+    // The level is remembered on the connection as well, because a log record this build sends outside
+    // a request - one a backend sends through a `Peer` - has no request to carry a level. The most
+    // recent level a connection asked for is the one it still wants.
+    if let Some(level) = logging {
+        subs::set_level(session.id, level);
+    }
     Ok(Wire {
         tx: session.tx.clone(),
+        conn: session.id,
         progress: meta.get(PROGRESS_TOKEN).cloned(),
-        logging: feature::wanted_level(meta.get(LOG_LEVEL).and_then(Value::as_str))?,
+        logging,
         cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     })
 }

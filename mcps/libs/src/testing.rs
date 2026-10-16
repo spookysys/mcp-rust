@@ -42,6 +42,11 @@ impl Daemon {
     /// wait for the daemon to come up; [`Daemon::door`] does, because a backend need not have a bare door
     /// for this to block on.
     pub fn start(bin: &str, name: &str) -> Daemon {
+        Self::with_env(bin, name, &[])
+    }
+
+    /// Set variables on the child without changing the test process's environment.
+    pub fn with_env(bin: &str, name: &str, vars: &[(&str, &std::path::Path)]) -> Daemon {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let dir = env::temp_dir().join(format!(
             "mcp-test-{}-{}",
@@ -55,6 +60,7 @@ impl Daemon {
         // the test failed, so a backtrace still reaches the person.
         let log = fs::File::create(dir.join("stderr")).expect("a stderr file");
         let child = Command::new(bin)
+            .envs(vars.iter().copied())
             .env("XDG_RUNTIME_DIR", &dir)
             .env_remove("LISTEN_FDS")
             .env_remove("LISTEN_PID")

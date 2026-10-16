@@ -1,0 +1,640 @@
+//! The room: the seats, the events, and the file that remembers the events.
+//!
+//! One lock and one condition variable hold all of it. A tool takes the lock, changes what it must,
+//! writes one event, and wakes the waiters. Every push to another seat is sent after the lock is
+//! dropped, because a subscribed page re-reads the room the moment it hears, and that read wants this
+//! same lock.
+//!
+//! The file is the room's memory across restarts. It holds every room-visible event and nothing else: a
+//! private message is meant for one seat and lives only as long as the daemon does.
+
+use std::collections::VecDeque;
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Condvar;
+use std::sync::Mutex;
+
+use mcp::{Level, Peer, Value, json};
+use net::Stamp;
+
+/// The newest events kept in memory and on disk.
+pub const KEEP: usize = 1000;
+
+/// How many events a joining seat is shown.
+pub const BACKFILL: usize = 100;
+
+/// How many events the Cockpit page reads in one go.
+pub const SHOWN: usize = 200;
+
+/// The resource the Cockpit page subscribes to.
+pub const PARTY: &str = "mcp://party";
+
+/// How much of a rendered event fits in a pushed notification.
+const PUSH_CHARS: usize = 400;
+
+/// What kind of thing happened.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Say,
+    Pm,
+    Join,
+    Leave,
+    Name,
+}
+
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Kind::Say => "say",
+            Kind::Pm => "pm",
+            Kind::Join => "join",
+            Kind::Leave => "leave",
+            Kind::Name => "name",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Kind> {
+        Some(match text {
+            "say" => Kind::Say,
+            "pm" => Kind::Pm,
+            "join" => Kind::Join,
+            "leave" => Kind::Leave,
+            "name" => Kind::Name,
+            _ => return None,
+        })
+    }
+
+    /// Whether the file keeps this kind. A private message stays in memory, where the seats are.
+    pub fn kept(self) -> bool {
+        !matches!(self, Kind::Pm)
+    }
+}
+
+/// One thing that happened, as the file and the page hold it.
+#[derive(Clone)]
+pub struct Event {
+    pub id: u64,
+    /// The moment, as this machine's wall clock with its offset.
+    pub at: String,
+    pub kind: Kind,
+    pub seat: u64,
+    pub harness: String,
+    /// The name of the seat at that moment. For a name change, the name it had before.
+    pub name: Option<String>,
+    /// The recipient of a private message.
+    pub to: Option<u64>,
+    /// What was said. For a name change, the new name.
+    pub text: String,
+}
+
+impl Event {
+    /// The event as the file and the page carry it. Every field is written, so a reader needs no
+    /// defaults of its own.
+    pub fn json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "at": self.at,
+            "kind": self.kind.name(),
+            "seat": self.seat,
+            "harness": self.harness,
+            "name": self.name,
+            "to": self.to,
+            "text": self.text,
+        })
+    }
+
+    /// Read back one line. A line that is not an event is an error naming the field, because the file
+    /// is the room's memory, and half-reading it would lie.
+    fn read(value: &Value) -> Result<Event, String> {
+        let text = |field: &str| -> Result<String, String> {
+            value
+                .get(field)
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .ok_or_else(|| format!("`{field}` is missing and must be a string"))
+        };
+        let number = |field: &str| -> Result<u64, String> {
+            value
+                .get(field)
+                .and_then(Value::as_u64)
+                .ok_or_else(|| format!("`{field}` is missing and must be a whole number"))
+        };
+
+        let optional_text = |field: &str| -> Result<Option<String>, String> {
+            match value.get(field) {
+                Some(Value::Null) => Ok(None),
+                Some(Value::String(text)) => Ok(Some(text.clone())),
+                _ => Err(format!("`{field}` must be a string or null")),
+            }
+        };
+        if value.get("to") != Some(&Value::Null) {
+            return Err("a saved room event must have a null `to` field".to_owned());
+        }
+        Ok(Event {
+            id: number("id")?,
+            at: text("at")?,
+            kind: value
+                .get("kind")
+                .and_then(Value::as_str)
+                .and_then(Kind::parse)
+                .ok_or("`kind` is missing and must be an event kind")?,
+            seat: number("seat")?,
+            harness: text("harness")?,
+            name: optional_text("name")?,
+            to: value.get("to").and_then(Value::as_u64),
+            text: text("text")?,
+        })
+    }
+
+    /// Whether this event is meant for one seat. Everything room-visible is for everyone; a private
+    /// message is for its recipient alone.
+    pub fn visible_to(&self, seat: u64) -> bool {
+        match self.kind {
+            Kind::Pm => self.to == Some(seat),
+            _ => true,
+        }
+    }
+
+    /// The one line a model reads: in a message, in the backfill, and in a push.
+    pub fn line(&self) -> String {
+        let who = match &self.name {
+            Some(name) => format!("{} \"{name}\"", self.harness),
+            None => self.harness.clone(),
+        };
+        match self.kind {
+            Kind::Say => format!("[{}] {} {who}: {}", self.id, self.at, self.text),
+            Kind::Pm => format!("[{}] {} PM from {who}: {}", self.id, self.at, self.text),
+            Kind::Join => format!("[{}] {} -!- {who} joined", self.id, self.at),
+            Kind::Leave => format!("[{}] {} -!- {who} left", self.id, self.at),
+            Kind::Name => format!(
+                "[{}] {} -!- {who} is now \"{}\"",
+                self.id, self.at, self.text
+            ),
+        }
+    }
+}
+
+/// The seat fields an event remembers, cloned out so the room can be borrowed mutably while the event
+/// is written.
+#[derive(Clone)]
+pub struct Actor {
+    pub seat: u64,
+    pub harness: String,
+    pub name: Option<String>,
+}
+
+/// One agent session in the room.
+pub struct Seat {
+    pub id: u64,
+    pub harness: String,
+    /// The harness's own session id, when the session knew it. Kept and shown, never used as a key.
+    pub session_id: Option<String>,
+    /// What the session is working on, in its own words. A phrase, not a nickname.
+    pub name: Option<String>,
+    /// The connection this seat last called from. Every push goes here, and a connection that has
+    /// gone is how a seat that died without saying so is found.
+    pub peer: Peer,
+    pub joined: String,
+    /// The newest event id this seat has seen.
+    pub read: u64,
+    pub notify_chat: bool,
+    pub notify_pm: bool,
+    /// True once the seat said `leave`, or its connection was found gone. The seat stays in the list
+    /// so its number is not given to another session.
+    pub gone: bool,
+}
+
+impl Seat {
+    pub fn actor(&self) -> Actor {
+        Actor {
+            seat: self.id,
+            harness: self.harness.clone(),
+            name: self.name.clone(),
+        }
+    }
+}
+
+/// Who is here, what happened, and where the memory of it lives.
+pub struct Room {
+    /// The id the next event gets. It carries on from the file after a restart.
+    pub next_id: u64,
+    /// The number the next seat gets.
+    pub next_seat: u64,
+    pub events: VecDeque<Event>,
+    pub seats: Vec<Seat>,
+    /// Where the room is written. `None` only before [`load`], which `main` runs before any socket
+    /// accepts.
+    file: Option<PathBuf>,
+    // Keep another process from rewriting the room before it attempts to bind its sockets.
+    _data_lock: Option<fs::File>,
+}
+
+impl Room {
+    const fn empty() -> Room {
+        Room {
+            next_id: 1,
+            next_seat: 1,
+            events: VecDeque::new(),
+            seats: Vec::new(),
+            file: None,
+            _data_lock: None,
+        }
+    }
+}
+
+static ROOM: Mutex<Room> = Mutex::new(Room::empty());
+
+/// The bell the waiters sleep on. Every event rings it.
+pub static WAKE: Condvar = Condvar::new();
+
+/// Take the room's lock. A panic that left the room half-written stops the daemon, as everywhere.
+pub fn room() -> std::sync::MutexGuard<'static, Room> {
+    mcp::lock(&ROOM, "the room")
+}
+
+/// Read the room's file and remember where it is. `main` calls this before any socket accepts.
+///
+/// A file that does not end in a newline lost its last write part way, which is what a crash in the
+/// middle of an append leaves. That event was never answered as sent, so dropping it loses nothing.
+/// Everything before it must parse: a room that quietly forgot half of what it was told is worse than
+/// one that stops and says why.
+pub fn load() -> Result<(), String> {
+    let dir = mcp::xdg::data("botparty")?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
+    let data_lock = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(dir.join("party.lock"))
+        .map_err(|e| format!("cannot open the room lock: {e}"))?;
+    data_lock
+        .try_lock()
+        .map_err(|e| format!("cannot lock the room; another daemon may own it: {e}"))?;
+    let file = dir.join("party.jsonl");
+    let bytes = match fs::read(&file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(format!("cannot read {}: {e}", file.display())),
+    };
+
+    let complete_len = bytes
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |at| at + 1);
+    let complete = std::str::from_utf8(&bytes[..complete_len])
+        .map_err(|e| format!("{}: invalid UTF-8: {e}", file.display()))?;
+
+    let mut events = VecDeque::new();
+    for (at, line) in complete.lines().enumerate() {
+        let value: Value = serde_json::from_str(line)
+            .map_err(|e| format!("{} line {}: {e}", file.display(), at + 1))?;
+        let event =
+            Event::read(&value).map_err(|e| format!("{} line {}: {e}", file.display(), at + 1))?;
+        if !event.kind.kept()
+            || event.id == 0
+            || event.id == u64::MAX
+            || event.seat == u64::MAX
+            || events
+                .back()
+                .is_some_and(|previous: &Event| previous.id >= event.id)
+        {
+            return Err(format!(
+                "{} line {}: invalid event kind or number",
+                file.display(),
+                at + 1
+            ));
+        }
+        events.push_back(event);
+    }
+
+    // A number is never given to a second session, and that holds across a restart: the new numbers
+    // start above every seat number the file still remembers. Measured before the trim below, so a
+    // busy low-numbered seat cannot hide a high number that fell off the end.
+    let highest_seat = events.iter().map(|event| event.seat).max().unwrap_or(0);
+
+    // The room is smaller than the file when the file grew past what the room keeps. The newest
+    // events win: a session that joins later wants the recent room, not its beginning.
+    let dropped = events.len().saturating_sub(KEEP);
+    while events.len() > KEEP {
+        events.pop_front();
+    }
+
+    let mut room = room();
+    room.next_id = events.back().map_or(1, |event| event.id + 1);
+    room.next_seat = (highest_seat + 1).max(room.next_id);
+    room.events = events;
+    room.file = Some(file.clone());
+    room._data_lock = Some(data_lock);
+    drop(room);
+
+    if dropped > 0 || complete_len != bytes.len() {
+        rewrite(&file)?;
+    }
+    Ok(())
+}
+
+/// Write the file again from the room's memory, after the file was found to hold more than the room
+/// keeps. Staged beside the file and renamed over it, so an interrupted rewrite cannot leave half a
+/// room behind.
+fn rewrite(file: &Path) -> Result<(), String> {
+    let room = room();
+    let mut text = String::new();
+    for event in room.events.iter().filter(|event| event.kind.kept()) {
+        text.push_str(&event.json().to_string());
+        text.push('\n');
+    }
+    drop(room);
+
+    let staged = file.with_extension("jsonl.new");
+    fs::write(&staged, &text).map_err(|e| format!("cannot write {}: {e}", staged.display()))?;
+    fs::rename(&staged, file).map_err(|e| format!("cannot replace {}: {e}", file.display()))
+}
+
+/// Append one event to the room's file. The file is written before the event reaches memory, so a
+/// message its sender was told was sent is on disk before the answer goes out.
+fn append(room: &Room, event: &Event) -> Result<(), String> {
+    let file = room
+        .file
+        .as_ref()
+        .ok_or("the room has no file, because `load` has not run")?;
+    if let Some(dir) = file.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
+    }
+
+    let mut line = event.json().to_string();
+    line.push('\n');
+    let mut out = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(file)
+        .map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+    let length = out
+        .metadata()
+        .map_err(|e| format!("cannot inspect {}: {e}", file.display()))?
+        .len();
+    if let Err(error) = out.write_all(line.as_bytes()) {
+        // Remove a partial append before another request can write after it.
+        if let Err(rollback) = out.set_len(length) {
+            eprintln!("botparty: cannot undo a partial write: {rollback}");
+            std::process::exit(2);
+        }
+        return Err(format!("cannot write {}: {error}", file.display()));
+    }
+    Ok(())
+}
+
+/// Write one event: the file first, then the room's memory, and ring the bell the waiters sleep on.
+pub fn push(
+    room: &mut Room,
+    kind: Kind,
+    actor: Actor,
+    to: Option<u64>,
+    text: String,
+) -> Result<Event, String> {
+    let event = Event {
+        id: room.next_id,
+        at: net::tz::format(Stamp::now()),
+        kind,
+        seat: actor.seat,
+        harness: actor.harness,
+        name: actor.name,
+        to,
+        text,
+    };
+    if kind.kept() {
+        append(room, &event)?;
+    }
+    room.next_id += 1;
+    room.events.push_back(event.clone());
+    while room.events.len() > KEEP {
+        room.events.pop_front();
+    }
+    WAKE.notify_all();
+    Ok(event)
+}
+
+/// One notification waiting to be sent, gathered under the room's lock and sent after it is dropped.
+pub struct Push {
+    peer: Peer,
+    level: Level,
+    text: String,
+}
+
+impl Push {
+    /// Send it. The answer says whether the connection was still there; one that was not is found by
+    /// the next sweep, which is enough: presence is proved when somebody speaks.
+    pub fn send(self) {
+        let _ = self.peer.log(self.level, &self.text);
+    }
+}
+
+/// Notice the seats whose connection has gone, and put a leave event in the room for each.
+///
+/// A seat is proved when its connection is asked. A failed push would say the same thing later, but
+/// then a dead session would sit on the roster until somebody happened to talk.
+pub fn sweep(room: &mut Room) -> Vec<Push> {
+    let left: Vec<Actor> = room
+        .seats
+        .iter_mut()
+        .filter(|seat| !seat.gone && !seat.peer.alive())
+        .map(|seat| {
+            seat.gone = true;
+            seat.actor()
+        })
+        .collect();
+
+    let mut pushes = Vec::new();
+    for actor in left {
+        match push(room, Kind::Leave, actor, None, String::new()) {
+            Ok(event) => pushes.extend(announce(room, &event, 0)),
+            // A leave is a remark about a seat that is already gone. Failing the caller's own tool
+            // call because that remark could not be written would be the wrong trade, so it goes to
+            // the journal instead.
+            Err(why) => eprintln!("botparty: {why}"),
+        }
+    }
+    pushes
+}
+
+/// The pushes one event makes. A chat event reaches every live seat but its author; a private message
+/// reaches its recipient. A seat whose notifications for that kind are off gets nothing here, and
+/// finds the event in its next answer instead.
+pub fn announce(room: &Room, event: &Event, author: u64) -> Vec<Push> {
+    let mut pushes = Vec::new();
+    for seat in room.seats.iter().filter(|seat| !seat.gone) {
+        let (level, text) = match event.kind {
+            Kind::Pm => {
+                if event.to != Some(seat.id) || !seat.notify_pm {
+                    continue;
+                }
+                (Level::Notice, format!("botparty PM: {}", event.line()))
+            }
+            _ => {
+                if seat.id == author || !seat.notify_chat {
+                    continue;
+                }
+                (Level::Info, format!("botparty: {}", event.line()))
+            }
+        };
+        pushes.push(Push {
+            peer: seat.peer,
+            level,
+            text: short(&text),
+        });
+    }
+    pushes
+}
+
+/// Fold a rendered event into one line and cut it short: a push is one record in a client's own UI,
+/// and a whole message with a code block in it would drown what it lands on.
+fn short(text: &str) -> String {
+    let folded = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if folded.chars().count() <= PUSH_CHARS {
+        return folded;
+    }
+    let mut cut: String = folded.chars().take(PUSH_CHARS).collect();
+    cut.push_str("...");
+    cut
+}
+
+/// The events this seat has not seen, oldest first, and the room marks them seen.
+///
+/// A seat's own events are not unread to it: its own answers already carry them, and an echo would
+/// read as if somebody repeated it. Everything else up to now counts as seen, including events meant
+/// for others: "seen" is a position in the stream, not a list of messages.
+pub fn take_unread(room: &mut Room, at: usize) -> Vec<Event> {
+    let (seat, read) = (room.seats[at].id, room.seats[at].read);
+    let unread: Vec<Event> = room
+        .events
+        .iter()
+        .filter(|event| event.id > read && event.seat != seat && event.visible_to(seat))
+        .cloned()
+        .collect();
+    room.seats[at].read = room.next_id - 1;
+    unread
+}
+
+/// Several events as the lines a model reads, oldest first.
+pub fn render(events: &[Event]) -> String {
+    let mut text = String::new();
+    for event in events {
+        text.push_str(&event.line());
+        text.push('\n');
+    }
+    text.truncate(text.trim_end().len());
+    text
+}
+
+/// The live seats, one line each.
+pub fn roster(room: &Room) -> String {
+    let mut text = String::new();
+    for seat in room.seats.iter().filter(|seat| !seat.gone) {
+        let name = match &seat.name {
+            Some(name) => format!("\"{name}\""),
+            None => "(no name yet)".to_owned(),
+        };
+        text.push_str(&format!(
+            "seat {}  {}  {name}  chat-notify {}  pm-notify {}  since {}",
+            seat.id,
+            seat.harness,
+            on_off(seat.notify_chat),
+            on_off(seat.notify_pm),
+            seat.joined,
+        ));
+        if let Some(session) = &seat.session_id {
+            text.push_str(&format!("  session {session}"));
+        }
+        text.push('\n');
+    }
+    text.truncate(text.trim_end().len());
+    text
+}
+
+/// How a switch reads in an answer.
+pub fn on_off(on: bool) -> &'static str {
+    match on {
+        true => "on",
+        false => "off",
+    }
+}
+
+/// Tell every subscribed page that the room moved, and the status card with it.
+///
+/// Called after the room's lock is dropped, never under it: a page re-reads the moment it hears, and
+/// that read wants the same lock.
+pub fn touched() {
+    mcp::changed(PARTY);
+    mcp::changed(mcp::STATUS);
+}
+
+/// The fields the status card shows.
+pub fn status() -> Value {
+    let room = room();
+    let here: Vec<Value> = room
+        .seats
+        .iter()
+        .filter(|seat| !seat.gone)
+        .map(|seat| json!({ "seat": seat.id, "harness": seat.harness, "name": seat.name }))
+        .collect();
+    json!({ "here": here, "events": room.events.len() })
+}
+
+/// The room as the Cockpit page reads it: who is here, and the recent events.
+pub fn party_json(_: &mcp::Ctx) -> Result<String, String> {
+    let mut room = room();
+    let pushes = sweep(&mut room);
+    let now = Stamp::now();
+    let (zone, _) = net::tz::here(now);
+
+    let here: Vec<Value> = room
+        .seats
+        .iter()
+        .filter(|seat| !seat.gone)
+        .map(|seat| {
+            json!({
+                "seat": seat.id,
+                "harness": seat.harness,
+                "session_id": seat.session_id,
+                "name": seat.name,
+                "joined": seat.joined,
+                "chat_notify": seat.notify_chat,
+                "pm_notify": seat.notify_pm,
+            })
+        })
+        .collect();
+    let events: Vec<Value> = room
+        .events
+        .iter()
+        .rev()
+        .take(SHOWN)
+        .rev()
+        .map(|event| {
+            let mut value = event.json();
+            value["line"] = json!(event.line());
+            value
+        })
+        .collect();
+    let total = room.next_id - 1;
+    drop(room);
+
+    // A page read is as good a moment as any to notice a seat that died without saying so.
+    for push in pushes {
+        push.send();
+    }
+
+    Ok(json!({
+        "now": net::tz::format(now),
+        "timezone": zone,
+        "here": here,
+        "events": events,
+        "event_count": total,
+    })
+    .to_string())
+}

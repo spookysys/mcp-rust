@@ -741,6 +741,8 @@ impl Level {
 /// `logging/setLevel` - and because a backend never touches `Wire`, that difference never reaches it.
 pub(crate) struct Wire {
     pub tx: Sender<Vec<u8>>,
+    /// The connection this call arrived on, so a backend can name it again later. See [`Peer`].
+    pub conn: u64,
     /// The token the caller sent to ask for progress, echoed on each progress note. `None` if the
     /// caller did not ask.
     pub progress: Option<Value>,
@@ -788,6 +790,17 @@ impl Ctx<'_> {
             .get(key)
             .and_then(Value::as_i64)
             .ok_or_else(|| format!("`{key}` is required and must be a whole number"))
+    }
+
+    /// A handle to the connection this call arrived on, for speaking to it after this call is over.
+    ///
+    /// A backend that keeps something per caller - a seat in a chat, a watch, a long job - stores this
+    /// in its own state. Holding it keeps nothing open; when the peer goes away, [`Peer::alive`] says
+    /// so.
+    pub fn peer(&self) -> Peer {
+        Peer {
+            conn: self.wire.conn,
+        }
     }
 
     /// True once the caller has cancelled this request with `notifications/cancelled`.
@@ -844,6 +857,50 @@ impl Ctx<'_> {
             return;
         }
         let _ = self.wire.tx.send(subs::notification(method, params));
+    }
+}
+
+// ---- speaking to a caller after its call ----------------------------------------------------------
+
+/// A handle to the connection one call arrived on, for speaking to it later.
+///
+/// A backend gets one from [`Ctx::peer`] and stores it with whatever belongs to that caller. It is
+/// small and `Copy`, and it holds no channel: it does not keep the connection open, and a connection
+/// that has gone is simply no longer found.
+#[derive(Clone, Copy)]
+pub struct Peer {
+    /// The registry id of the connection this handle names.
+    conn: u64,
+}
+
+impl Peer {
+    /// Send this connection a log record, if it listens at this level or worse.
+    ///
+    /// This is [`Ctx::log`] for a call that has already ended. A client that shows log records shows
+    /// this one just the same. The level is the one the connection last asked for, so a connection
+    /// that never asked for records gets none, and nothing arrives that nobody wanted.
+    ///
+    /// The answer says whether the connection was still there: `false` is how a backend notices that
+    /// a caller has gone. A record a level filtered out still answers `true`.
+    pub fn log(&self, level: Level, message: &str) -> bool {
+        if !subs::level(self.conn).is_some_and(|lowest| level >= lowest) {
+            return subs::alive(self.conn);
+        }
+        subs::notify_to(
+            self.conn,
+            subs::notification(
+                "notifications/message",
+                json!({ "level": level.wire(), "data": message }),
+            ),
+        )
+    }
+
+    /// Whether the connection is still there.
+    ///
+    /// `false` is proof it has gone. `true` is only what the registry knew at that moment, so treat it
+    /// as good news and not as a promise.
+    pub fn alive(&self) -> bool {
+        subs::alive(self.conn)
     }
 }
 

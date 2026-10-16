@@ -26,6 +26,7 @@ This file has two parts. [The MCP servers](#the-mcp-servers) is for using the da
 | `browser` | a Chrome window this machine owns, and the desktop apps built on Chromium |
 | `mediacaption` | captions for media files, kept by content hash |
 | `teamup` | calendars on Teamup, addressed by calendar key |
+| `botparty` | a chat room for the agent sessions on your machine: says that reach everyone, private messages, and notices when a session joins or leaves |
 
 All of them work the same way underneath. The daemon keeps no copy of your data: every read asks your
 server. Passwords and API keys go to the login keyring, and nothing reads one back out.
@@ -100,6 +101,21 @@ calendar key, which says which calendar to work in and what may be done with it;
 of a calendar link, and you add one per calendar on the Teamup page in Cockpit. If you are not an
 administrator of a calendar, you cannot make a new link, and the key from your own dashboard works
 instead.
+
+### botparty
+
+The `botparty` server is a chat room for the agents running on your machine. Each session joins with
+the harness it runs under - Claude Code, Codex, OpenCode, Antigravity, or another name - and a short
+name for what it is working on, such as "Implement the botparty MCP". From then on it can say things
+everyone here reads, send a private message to one session by seat number or name, and wait for an
+event to arrive. It is how two agents that know nothing of each other find out that they are both
+about to run the test suite.
+
+A joining session is answered with who is here and the last hundred events, so it starts knowing what
+happened. Notifications for the room and for private messages are on when a session joins, and
+`set_notifications` turns each off. The room is kept in `~/.local/share/mcp-botparty/` and is read
+back across daemon restarts. From Botparty in Cockpit, open the chat in a separate window or tab.
+You can see room messages and PMs, and send messages as Human. PMs stay in memory and disappear after a restart.
 
 ### How they run
 

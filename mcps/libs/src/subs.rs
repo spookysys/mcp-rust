@@ -18,7 +18,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 use serde_json::{Value, json};
 
 use crate::Door;
-#[cfg_attr(feature = "modern", allow(unused_imports))]
 use crate::Level;
 
 /// The `_meta` key that tells a client which of its subscriptions a notification belongs to.
@@ -81,10 +80,9 @@ struct Conn {
     tx: Sender<Vec<u8>>,
     listens: Vec<Listen>,
     running: Vec<Running>,
-    /// The lowest log level this connection asked for, set once by the older protocol's
-    /// `logging/setLevel`. The newer protocol carries the level on each request, so it stays `None`
-    /// there.
-    #[cfg_attr(feature = "modern", allow(dead_code))]
+    /// The lowest log level this connection asked for: set once by the older protocol's
+    /// `logging/setLevel`, and kept from the latest request by the newer one. It is what a log record
+    /// sent outside a request is filtered against; see [`crate::Peer::log`].
     logging: Option<Level>,
 }
 
@@ -176,8 +174,11 @@ pub(crate) fn cancel(conn: u64, id: &Value) {
 
 // ---- logging --------------------------------------------------------------------------------------
 
-/// Remember the level this connection asked to hear, for the protocol that asks once.
-#[cfg(not(feature = "modern"))]
+/// Remember the level this connection asked to hear.
+///
+/// The older protocol asks once, with `logging/setLevel`. The newer one carries the level on each
+/// request, and the latest of those is kept here too, because a backend can send a log record outside
+/// a request - see [`crate::Peer::log`] - and then the latest level is the one in force.
 pub(crate) fn set_level(conn: u64, level: Level) {
     if let Some(c) = conns().iter_mut().find(|c| c.id == conn) {
         c.logging = Some(level);
@@ -185,7 +186,6 @@ pub(crate) fn set_level(conn: u64, level: Level) {
 }
 
 /// The level this connection asked to hear, or `None`.
-#[cfg(not(feature = "modern"))]
 pub(crate) fn level(conn: u64) -> Option<Level> {
     conns()
         .iter()
@@ -283,6 +283,23 @@ pub(crate) fn unsubscribe(id: u64, uri: &str) {
     {
         l.uris.retain(|u| u != uri);
     }
+}
+
+/// Send one already-framed message to one connection.
+///
+/// This is how a backend speaks to a connection long after the request that introduced it. `false` means
+/// the connection is gone: its entry has left the registry, or its writer has stopped and the channel
+/// with it.
+pub(crate) fn notify_to(conn: u64, line: Vec<u8>) -> bool {
+    conns()
+        .iter()
+        .find(|c| c.id == conn)
+        .is_some_and(|c| c.tx.send(line).is_ok())
+}
+
+/// Whether a connection is still in the registry.
+pub(crate) fn alive(conn: u64) -> bool {
+    conns().iter().any(|c| c.id == conn)
 }
 
 /// How many connections are open. This is the number the status card reports.
@@ -464,4 +481,44 @@ fn shape<'a>(names: impl Iterator<Item = &'a str>) -> u64 {
         name.hash(&mut hasher);
     }
     hasher.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    /// A door no connection really arrived on. The registry only needs something to point at.
+    static DOOR: Door = Door::new(None, &[]);
+
+    /// What a backend does through a `Peer`: send to one connection by name, long after the call that
+    /// introduced it, and learn from the answer whether the connection is still there.
+    #[test]
+    fn a_message_reaches_the_named_connection_and_a_forgotten_one_is_gone() {
+        let (tx, rx) = mpsc::channel();
+        register(9001, tx, &DOOR);
+
+        assert!(alive(9001));
+        assert!(notify_to(9001, b"one\n".to_vec()));
+        assert_eq!(rx.try_recv().expect("the line"), b"one\n");
+        assert!(!notify_to(9003, b"nowhere\n".to_vec()));
+
+        forget(9001);
+        assert!(!alive(9001));
+        assert!(!notify_to(9001, b"too late\n".to_vec()));
+    }
+
+    /// The level a connection asked for is kept, because a log record sent outside a request has no
+    /// request to carry a level on.
+    #[test]
+    fn a_connection_remembers_the_log_level_it_asked_for() {
+        let (tx, _rx) = mpsc::channel();
+        register(9002, tx, &DOOR);
+
+        assert_eq!(level(9002), None);
+        set_level(9002, Level::Warning);
+        assert_eq!(level(9002), Some(Level::Warning));
+
+        forget(9002);
+    }
 }

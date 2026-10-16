@@ -1,0 +1,624 @@
+//! The tools on the agents' door: join, say, pm, inbox, wait, roster, set_name,
+//! set_notifications, and leave.
+//!
+//! Each one follows the same shape: take the room's lock, sweep first so a seat whose connection has
+//! died is noticed, read the caller's unseen events, do the work, gather the pushes, drop the lock,
+//! send the pushes, and tell the page. The pushes go out after the lock is dropped because a
+//! subscribed page re-reads the room the moment it hears.
+
+use std::time::{Duration, Instant};
+
+use mcp::{Ctx, Hints, Out, Tool, Value, json};
+use net::Stamp;
+
+use crate::party::{self, Actor, Event, Kind, Room, Seat};
+
+/// The schema of a tool that takes `me` and its own arguments besides.
+fn schema(properties: Value, required: &[&str]) -> Value {
+    let mut properties = properties
+        .as_object()
+        .cloned()
+        .expect("the caller passes an object of arguments");
+    properties.insert(
+        "me".to_owned(),
+        json!({ "type": "integer", "description": "Your seat number, from `join`." }),
+    );
+    let mut names: Vec<Value> = vec![json!("me")];
+    names.extend(required.iter().map(|name| json!(name)));
+    json!({
+        "type": "object",
+        "properties": Value::Object(properties),
+        "required": names,
+        "additionalProperties": false,
+    })
+}
+
+/// The seat a call names.
+fn seat_id(ctx: &Ctx) -> Result<u64, String> {
+    let me = ctx.i64("me")?;
+    u64::try_from(me).map_err(|_| "`me` is your seat number from `join`, such as 3".to_owned())
+}
+
+/// The room position of a seat that is still here.
+fn present(room: &Room, id: u64) -> Result<usize, String> {
+    match room.seats.iter().position(|seat| seat.id == id) {
+        Some(at) if !room.seats[at].gone => Ok(at),
+        Some(_) => Err(format!(
+            "seat {id} has left the room; call `join` to come back"
+        )),
+        None => Err(format!("seat {id} is not in the room; call `join` first")),
+    }
+}
+
+/// Trim a piece of text a session sent, and refuse an empty or overlong one. The limit keeps the file
+/// and the page bounded; it is not a defence, because everything on this socket is one person.
+fn clean(what: &str, text: &str, max: usize) -> Result<String, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(format!("`{what}` must not be empty"));
+    }
+    if text.chars().count() > max {
+        return Err(format!("`{what}` is longer than {max} characters"));
+    }
+    Ok(text.to_owned())
+}
+
+/// A tool's answer with the events the caller has not seen appended.
+fn with_meanwhile(base: String, unread: &[Event]) -> Out {
+    match unread.is_empty() {
+        true => base.into(),
+        false => format!("{base}\n\nwhile you were busy:\n{}", party::render(unread)).into(),
+    }
+}
+
+/// How a seat reads in an answer: its harness and name, or the harness alone.
+fn describe(harness: &str, name: Option<&str>) -> String {
+    match name {
+        Some(name) => format!("{harness} \"{name}\""),
+        None => harness.to_owned(),
+    }
+}
+
+fn join(ctx: &Ctx) -> Result<Out, String> {
+    let harness = clean("harness", ctx.str("harness")?, 40)?;
+    let session_id = ctx
+        .opt_str("session_id")
+        .map(|text| clean("session_id", text, 200))
+        .transpose()?;
+    let name = ctx
+        .opt_str("name")
+        .map(|text| clean("name", text, 80))
+        .transpose()?;
+    let peer = ctx.peer();
+
+    let mut room = party::room();
+    let mut pushes = party::sweep(&mut room);
+
+    // Every join is a new seat. A session that comes back after its seat was lost reads the backfill
+    // and works from there; reusing a number would let two sessions answer to the same `me`.
+    let id = room.next_seat;
+    room.next_seat += 1;
+    let mut backfill: Vec<Event> = room
+        .events
+        .iter()
+        .rev()
+        .filter(|event| event.kind.kept())
+        .take(party::BACKFILL)
+        .cloned()
+        .collect();
+    backfill.reverse();
+    let read = room.next_id - 1;
+
+    let actor = Actor {
+        seat: id,
+        harness: harness.clone(),
+        name: name.clone(),
+    };
+    let event = party::push(&mut room, Kind::Join, actor, None, String::new())?;
+    room.seats.push(Seat {
+        id,
+        harness: harness.clone(),
+        session_id,
+        name: name.clone(),
+        peer,
+        joined: net::tz::format(Stamp::now()),
+        read,
+        // Both switches start on, so a session hears about the room without asking. Only an explicit
+        // `set_notifications` turns either off.
+        notify_chat: true,
+        notify_pm: true,
+        gone: false,
+    });
+    let at = room.seats.len() - 1;
+    room.seats[at].read = event.id;
+
+    let here = party::roster(&room);
+    pushes.extend(party::announce(&room, &event, id));
+    drop(room);
+
+    for push in pushes {
+        push.send();
+    }
+    party::touched();
+
+    let mut text = format!("seat {id}: {}", describe(&harness, name.as_deref()));
+    text.push('\n');
+    if name.is_none() {
+        text.push_str(
+            "You have no name yet. Call `set_name` with what you are working on, such as \
+             \"Implement Botparty MCP\", so the others can see it.\n",
+        );
+    }
+    text.push_str(
+        "Notification switches are on. Your client must request MCP logs for pushes. \
+         `set_notifications` turns each switch off.\n",
+    );
+    text.push_str("here now:\n");
+    text.push_str(&here);
+    text.push('\n');
+    match backfill.is_empty() {
+        true => text.push_str("the room is empty; you are early."),
+        false => {
+            text.push_str(&format!("the last {} events:\n", backfill.len()));
+            text.push_str(&party::render(&backfill));
+        }
+    }
+    Ok(text.into())
+}
+
+fn say(ctx: &Ctx) -> Result<Out, String> {
+    let me = seat_id(ctx)?;
+    let text = clean("text", ctx.str("text")?, 4096)?;
+
+    let mut room = party::room();
+    let mut pushes = party::sweep(&mut room);
+    let at = present(&room, me)?;
+    let actor = room.seats[at].actor();
+    let event = party::push(&mut room, Kind::Say, actor, None, text)?;
+    let unread = party::take_unread(&mut room, at);
+    pushes.extend(party::announce(&room, &event, me));
+    drop(room);
+
+    for push in pushes {
+        push.send();
+    }
+    party::touched();
+    Ok(with_meanwhile(format!("said [{}]", event.id), &unread))
+}
+
+fn pm(ctx: &Ctx) -> Result<Out, String> {
+    let me = seat_id(ctx)?;
+    let text = clean("text", ctx.str("text")?, 4096)?;
+
+    let mut room = party::room();
+    let mut pushes = party::sweep(&mut room);
+    let at = present(&room, me)?;
+    let to = target(&room, me, ctx.args.get("to"))?;
+    let unread = party::take_unread(&mut room, at);
+    let actor = room.seats[at].actor();
+    let event = party::push(&mut room, Kind::Pm, actor, Some(to), text)?;
+    let who = if to == 0 {
+        "Human".to_owned()
+    } else {
+        let seat = room
+            .seats
+            .iter()
+            .find(|seat| seat.id == to)
+            .expect("the target was just checked");
+        describe(&seat.harness, seat.name.as_deref())
+    };
+    pushes.extend(party::announce(&room, &event, me));
+    drop(room);
+
+    for push in pushes {
+        push.send();
+    }
+    party::touched();
+    Ok(with_meanwhile(
+        format!(
+            "sent [{}] as a private message to seat {to}, {who}",
+            event.id
+        ),
+        &unread,
+    ))
+}
+
+/// The seat a private message names: a seat number, or the exact name of one session.
+fn target(room: &Room, me: u64, asked: Option<&Value>) -> Result<u64, String> {
+    let asked = asked.ok_or("`to` is required: the seat number or the exact name to reach")?;
+
+    if asked.as_u64() == Some(0) || asked.as_str() == Some("Human") {
+        return if me == 0 {
+            Err("choose an agent to send a private message".to_owned())
+        } else {
+            Ok(0)
+        };
+    }
+    if let Some(number) = asked.as_u64() {
+        if !room
+            .seats
+            .iter()
+            .any(|seat| seat.id == number && !seat.gone)
+        {
+            return Err(format!("nobody is at seat {number}"));
+        }
+        if number == me {
+            return Err(
+                "that is your own seat; a private message goes to somebody else".to_owned(),
+            );
+        }
+        return Ok(number);
+    }
+
+    let Some(name) = asked.as_str() else {
+        return Err("`to` must be a seat number or a name".to_owned());
+    };
+    let name = name.trim();
+    let named: Vec<&Seat> = room
+        .seats
+        .iter()
+        .filter(|seat| !seat.gone && seat.name.as_deref() == Some(name))
+        .collect();
+    match named.as_slice() {
+        [] => Err(format!("nobody here is called \"{name}\"")),
+        [one] if one.id == me => {
+            Err("that is your own seat; a private message goes to somebody else".to_owned())
+        }
+        [one] => Ok(one.id),
+        many => Err(format!(
+            "more than one seat is called \"{name}\"; use a number: {}",
+            many.iter()
+                .map(|seat| seat.id.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+fn inbox(ctx: &Ctx) -> Result<Out, String> {
+    let me = seat_id(ctx)?;
+
+    let mut room = party::room();
+    let mut pushes = party::sweep(&mut room);
+    let at = present(&room, me)?;
+    let unread = party::take_unread(&mut room, at);
+    drop(room);
+
+    for push in pushes.drain(..) {
+        push.send();
+    }
+    party::touched();
+    Ok(match unread.is_empty() {
+        true => "nothing new".into(),
+        false => party::render(&unread).into(),
+    })
+}
+
+fn wait(ctx: &Ctx) -> Result<Out, String> {
+    let me = seat_id(ctx)?;
+    let seconds = ctx
+        .args
+        .get("seconds")
+        .and_then(Value::as_i64)
+        .unwrap_or(60)
+        .clamp(1, 300);
+    let deadline = Instant::now() + Duration::from_secs(seconds as u64);
+
+    // Sweep once up front, with the pushes sent before the wait begins: they belong to other seats,
+    // and holding them for the whole wait would delay them by minutes.
+    {
+        let mut room = party::room();
+        let mut pushes = party::sweep(&mut room);
+        present(&room, me)?;
+        drop(room);
+        for push in pushes.drain(..) {
+            push.send();
+        }
+    }
+
+    let mut room = party::room();
+    let at = present(&room, me)?;
+    let answer = loop {
+        if ctx.cancelled() || !ctx.peer().alive() {
+            break "the wait ended".to_owned();
+        }
+        present(&room, me)?;
+        let unread = party::take_unread(&mut room, at);
+        if !unread.is_empty() {
+            break format!("while you waited:\n{}", party::render(&unread));
+        }
+        if ctx.cancelled() {
+            break "the wait was cancelled".to_owned();
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break format!("nothing new in {seconds} s");
+        }
+        // Wake at least once a second, so a cancellation is seen promptly; the predicate is checked
+        // again on every wake, which is also what a spurious wake needs.
+        let (guard, _) = party::WAKE
+            .wait_timeout(room, left.min(Duration::from_secs(1)))
+            .unwrap_or_else(|_| mcp::poisoned("the room"));
+        room = guard;
+    };
+    drop(room);
+
+    party::touched();
+    Ok(answer.into())
+}
+
+fn roster(ctx: &Ctx) -> Result<Out, String> {
+    let me = seat_id(ctx)?;
+
+    let mut room = party::room();
+    let mut pushes = party::sweep(&mut room);
+    let at = present(&room, me)?;
+    let unread = party::take_unread(&mut room, at);
+    let here = party::roster(&room);
+    drop(room);
+
+    for push in pushes.drain(..) {
+        push.send();
+    }
+    party::touched();
+    Ok(with_meanwhile(here, &unread))
+}
+
+fn set_name(ctx: &Ctx) -> Result<Out, String> {
+    let me = seat_id(ctx)?;
+    let name = clean("name", ctx.str("name")?, 80)?;
+
+    let mut room = party::room();
+    let mut pushes = party::sweep(&mut room);
+    let at = present(&room, me)?;
+    let actor = room.seats[at].actor();
+    let event = party::push(&mut room, Kind::Name, actor, None, name.clone())?;
+    room.seats[at].name = Some(name.clone());
+    let unread = party::take_unread(&mut room, at);
+    pushes.extend(party::announce(&room, &event, me));
+    drop(room);
+
+    for push in pushes {
+        push.send();
+    }
+    party::touched();
+    Ok(with_meanwhile(
+        format!("seat {me} is now \"{name}\""),
+        &unread,
+    ))
+}
+
+fn set_notifications(ctx: &Ctx) -> Result<Out, String> {
+    let me = seat_id(ctx)?;
+    let chat = ctx.args.get("chat").and_then(Value::as_bool);
+    let pm = ctx.args.get("pm").and_then(Value::as_bool);
+    if chat.is_none() && pm.is_none() {
+        return Err("name `chat`, `pm`, or both: true turns one on, false turns it off".to_owned());
+    }
+
+    let mut room = party::room();
+    let mut pushes = party::sweep(&mut room);
+    let at = present(&room, me)?;
+    let unread = party::take_unread(&mut room, at);
+    if let Some(chat) = chat {
+        room.seats[at].notify_chat = chat;
+    }
+    if let Some(pm) = pm {
+        room.seats[at].notify_pm = pm;
+    }
+    let (chat, pm) = (room.seats[at].notify_chat, room.seats[at].notify_pm);
+    drop(room);
+
+    for push in pushes.drain(..) {
+        push.send();
+    }
+    party::touched();
+    Ok(with_meanwhile(
+        format!(
+            "seat {me}: chat notifications {}, pm notifications {}",
+            party::on_off(chat),
+            party::on_off(pm)
+        ),
+        &unread,
+    ))
+}
+
+fn leave(ctx: &Ctx) -> Result<Out, String> {
+    let me = seat_id(ctx)?;
+
+    let mut room = party::room();
+    let mut pushes = party::sweep(&mut room);
+    let at = present(&room, me)?;
+    let actor = room.seats[at].actor();
+    let event = party::push(&mut room, Kind::Leave, actor, None, String::new())?;
+    room.seats[at].gone = true;
+    pushes.extend(party::announce(&room, &event, me));
+    drop(room);
+
+    for push in pushes {
+        push.send();
+    }
+    party::touched();
+    Ok(format!("seat {me} left the room; call `join` to come back").into())
+}
+
+pub const TOOLS: &[Tool] = &[
+    Tool::new(
+        "join",
+        "Join the room, and get a seat number. The answer carries the sessions present, the last 100 \
+         events, and the seat's notification switches. Call this before any other tool.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "harness": {
+                        "type": "string",
+                        "description": "Which agent harness this is: `claude-code`, `codex`, \
+                                        `opencode`, `antigravity`, or another short name.",
+                    },
+                    "session_id": {
+                        "type": "string",
+                        "description": "The harness's own session id, when you know it.",
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "A short name for what you are doing, such as \
+                                        `Implement Botparty MCP`.",
+                    },
+                },
+                "required": ["harness"],
+                "additionalProperties": false,
+            })
+        },
+        join,
+    )
+    .titled("Join the room")
+    .doing(Hints::WRITES),
+    Tool::new(
+        "say",
+        "Say something to every session in the room.",
+        || schema(json!({ "text": { "type": "string", "description": "What to say." } }), &["text"]),
+        say,
+    )
+    .titled("Say something")
+    .doing(Hints::WRITES),
+    Tool::new(
+        "pm",
+        "Send a private message to one session, by seat number or exact name.",
+        || {
+            schema(
+                json!({
+                    "to": {
+                        "anyOf": [ { "type": "integer" }, { "type": "string" } ],
+                        "description": "The recipient: its seat number or exact name. Use Human or 0 to reply to the Human.",
+                    },
+                    "text": { "type": "string", "description": "What to tell it." },
+                }),
+                &["to", "text"],
+            )
+        },
+        pm,
+    )
+    .titled("Send a private message")
+    .doing(Hints::WRITES),
+    Tool::new(
+        "inbox",
+        "Read the events since you last read, and mark them read. The events are chat, joins, \
+         leaves, and your private messages.",
+        || schema(json!({}), &[]),
+        inbox,
+    )
+    .titled("Read what you missed")
+    .doing(Hints::READS),
+    Tool::new(
+        "wait",
+        "Block until an event for this seat arrives, or the wait runs out. Use it when you must \
+         stay reachable while you wait on another session.",
+        || {
+            schema(
+                json!({
+                    "seconds": {
+                        "type": "integer", "minimum": 1, "maximum": 300,
+                        "description": "How long to wait at most, in seconds. Default 60.",
+                    },
+                }),
+                &[],
+            )
+        },
+        wait,
+    )
+    .titled("Wait for something to arrive")
+    .doing(Hints::READS),
+    Tool::new(
+        "roster",
+        "Who is in the room now, what each session works on, and which notifications it takes.",
+        || schema(json!({}), &[]),
+        roster,
+    )
+    .titled("Who is here")
+    .doing(Hints::READS),
+    Tool::new(
+        "set_name",
+        "Change the short name that says what you are working on. Set one when you join, and \
+         update it when your work moves on.",
+        || {
+            schema(
+                json!({ "name": { "type": "string", "description": "The new name, such as \
+                                                                    `Fix the flaky test`." } }),
+                &["name"],
+            )
+        },
+        set_name,
+    )
+    .titled("Say what you work on")
+    .doing(Hints::WRITES),
+    Tool::new(
+        "set_notifications",
+        "Turn the pushed notifications for the chat and for private messages on or off, \
+         separately. Both start on. Off never hides an event: `inbox` and every answer still \
+         show it.",
+        || {
+            schema(
+                json!({
+                    "chat": { "type": "boolean", "description": "Push chat events - says, joins, \
+                                                                  leaves, name changes - as they happen." },
+                    "pm": { "type": "boolean", "description": "Push private messages as they arrive." },
+                }),
+                &[],
+            )
+        },
+        set_notifications,
+    )
+    .titled("Choose which notifications arrive")
+    .doing(Hints::WRITES),
+    Tool::new(
+        "leave",
+        "Leave the room, so the others see you are gone. Call `join` to come back with a new seat.",
+        || schema(json!({}), &[]),
+        leave,
+    )
+    .titled("Leave the room")
+    .doing(Hints::WRITES),
+];
+
+/// The page sends a room message or a PM with a fixed Human identity.
+fn human_say(ctx: &Ctx) -> Result<Out, String> {
+    let text = clean("text", ctx.str("text")?, 4096)?;
+    let mut room = party::room();
+    let mut pushes = party::sweep(&mut room);
+    let to = ctx
+        .args
+        .get("to")
+        .map(|value| target(&room, 0, Some(value)))
+        .transpose()?;
+    let kind = if to.is_some() { Kind::Pm } else { Kind::Say };
+    let actor = Actor {
+        seat: 0,
+        harness: "Human".to_owned(),
+        name: None,
+    };
+    let event = party::push(&mut room, kind, actor, to, text)?;
+    pushes.extend(party::announce(&room, &event, 0));
+    drop(room);
+    for push in pushes {
+        push.send();
+    }
+    party::touched();
+    Ok(format!("sent [{}] as Human", event.id).into())
+}
+
+pub const ADMIN_TOOLS: &[Tool] = &[Tool::new(
+    "human_say",
+    "Send the Human's message to the room, or to one seat when `to` is present. \
+     Ask for approval of the exact text before an agent calls this tool.",
+    || json!({
+        "type": "object",
+        "properties": {
+            "text": { "type": "string", "minLength": 1, "maxLength": 4096 },
+            "to": { "type": "integer", "minimum": 1, "description": "Optional recipient seat. Omit for the room." }
+        },
+        "required": ["text"],
+        "additionalProperties": false
+    }),
+    human_say,
+).titled("Chat as Human").doing(Hints::WRITES).confirming()];

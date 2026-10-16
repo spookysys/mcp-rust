@@ -1,0 +1,189 @@
+import "./chat.css";
+import { el, fill } from "../libs/dom.ts";
+import { Mcp } from "../libs/mcp.ts";
+import { page } from "../libs/page.ts";
+import { openDoor } from "../libs/transport.ts";
+
+const PARTY = "mcp://party";
+
+interface Seat {
+    seat: number;
+    harness: string;
+    name: string | null;
+}
+
+interface ChatEvent {
+    id: number;
+    at: string;
+    kind: "say" | "pm" | "join" | "leave" | "name";
+    seat: number;
+    harness: string;
+    name: string | null;
+    to: number | null;
+    text: string;
+}
+
+interface Room {
+    here: Seat[];
+    events: ChatEvent[];
+}
+
+function who(event: ChatEvent): string {
+    return event.seat === 0 ? "Human" : `#${event.seat} ${event.name || event.harness}`;
+}
+
+function eventRow(event: ChatEvent, seats: Seat[]): HTMLElement {
+    let words: Node | string;
+    if (event.kind === "say" || event.kind === "pm") {
+        const recipient = seats.find((seat) => seat.seat === event.to);
+        const target = event.to === 0 ? "Human"
+            : `#${event.to}${recipient?.name ? ` ${recipient.name}` : ""}`;
+        const destination = event.kind === "pm" ? ` -> ${target} (PM)` : "";
+        words = el("span", {}, el("strong", {}, `${who(event)}${destination}: `), event.text);
+    } else {
+        const action = event.kind === "join" ? "joined" : event.kind === "leave" ? "left"
+            : `is now called "${event.text}"`;
+        words = `${who(event)} ${action}`;
+    }
+    return el("li", { class: `chat-event ${event.kind}`, "data-event": event.id },
+        el("time", { datetime: event.at, title: event.at }, event.at.slice(11, 19)), words);
+}
+
+async function chat(): Promise<void> {
+    document.body.classList.add("chat-window");
+    document.title = "Botparty chat";
+    const status = el("span", { class: "chat-status", role: "status" }, "Connecting...");
+    const filter = el("select", { "aria-label": "Show messages" },
+        el("option", { value: "all" }, "All activity"),
+        el("option", { value: "room" }, "Room only"),
+        el("option", { value: "pm" }, "PMs only"));
+    const follow = el("input", { type: "checkbox", checked: true });
+    const log = el("ol", { class: "chat-log", "aria-label": "Chat messages", tabindex: 0 });
+    const roster = el("ul", { class: "chat-roster" });
+    const recipient = el("select", { id: "recipient", "aria-label": "Message recipient" },
+        el("option", { value: "" }, "#room"));
+    const input = el("textarea", { rows: 2, maxlength: 4096, placeholder: "Message as Human...",
+        "aria-label": "Message as Human", required: true });
+    const send = el("button", { type: "submit", disabled: true }, "Send");
+    const error = el("p", { class: "chat-error", role: "alert", hidden: true });
+    const form = el("form", { class: "chat-compose" },
+        el("label", { for: "recipient" }, "Human to"), recipient, input, send);
+    const root = el("main", { class: "chat-app" },
+        el("header", { class: "chat-title" }, el("strong", {}, "Botparty"), el("span", {}, "#room")),
+        el("div", { class: "chat-toolbar" }, filter,
+            el("label", {}, follow, " Follow new messages"), status),
+        el("div", { class: "chat-body" }, log,
+            el("aside", {}, el("h2", {}, "Here"), roster)),
+        error, form,
+        el("footer", {}, "Recent 200 events. Enter sends; Shift+Enter adds a line."));
+    document.body.append(root);
+    let room: Room = { here: [], events: [] };
+    let mcp: Mcp;
+    const fail = (why: unknown) => {
+        error.hidden = false;
+        error.textContent = String(why instanceof Error ? why.message : why);
+    };
+    const draw = () => {
+        const bottom = log.scrollHeight - log.scrollTop - log.clientHeight < 48;
+        const events = room.events.filter((event) => filter.value === "all"
+            || (filter.value === "pm" ? event.kind === "pm" : event.kind !== "pm"));
+        fill(log, ...(events.length ? events.map((event) => eventRow(event, room.here))
+            : [el("li", { class: "chat-empty" }, "No messages yet.")]));
+        if (follow.checked && bottom) log.scrollTop = log.scrollHeight;
+        fill(roster, el("li", { class: "human" }, "Human (you)"), ...room.here.map((seat) => {
+            const button = el("button", { type: "button", title: `Send a PM to #${seat.seat}` },
+                el("strong", {}, `#${seat.seat} ${seat.name || seat.harness}`),
+                el("small", {}, seat.harness));
+            button.addEventListener("click", () => { recipient.value = String(seat.seat); input.focus(); });
+            return el("li", {}, button);
+        }));
+        const selected = recipient.value;
+        fill(recipient, el("option", { value: "" }, "#room"), ...room.here.map((seat) =>
+            el("option", { value: seat.seat }, `PM: #${seat.seat} ${seat.name || seat.harness}`)));
+        // Keep a departed recipient selected. A draft PM must never become a room message.
+        if (selected && !room.here.some((seat) => String(seat.seat) === selected)) {
+            recipient.append(el("option", { value: selected }, `PM: #${selected} (left)`));
+        }
+        recipient.value = selected;
+        status.textContent = `${room.here.length} agents connected`;
+    };
+    filter.addEventListener("change", draw);
+    follow.addEventListener("change", () => {
+        if (follow.checked) log.scrollTop = log.scrollHeight;
+    });
+    let sending = false;
+    form.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        if (sending || !mcp || !input.value.trim()) return;
+        const text = input.value;
+        sending = true;
+        send.disabled = true;
+        input.disabled = true;
+        recipient.disabled = true;
+        error.hidden = true;
+        try {
+            const args: Record<string, unknown> = { text };
+            if (recipient.value) args.to = Number(recipient.value);
+            const result = await mcp.call("human_say", args);
+            if (result.failed) throw new Error(result.text);
+            input.value = "";
+        } catch (why) { fail(why); }
+        finally {
+            sending = false;
+            send.disabled = false;
+            input.disabled = false;
+            recipient.disabled = false;
+            input.focus();
+        }
+    });
+    input.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+            event.preventDefault();
+            form.requestSubmit();
+        }
+    });
+    try {
+        mcp = await Mcp.open(await openDoor("botparty"));
+        // Serialize refreshes so a slower response cannot replace newer messages.
+        let refreshing = false;
+        let pending = false;
+        const refresh = async () => {
+            pending = true;
+            if (refreshing) return;
+            refreshing = true;
+            try {
+                while (pending) {
+                    pending = false;
+                    room = await mcp.resource(PARTY);
+                    draw();
+                }
+            } catch (why) { fail(why); status.textContent = "Connection error"; }
+            finally { refreshing = false; }
+        };
+        await mcp.watch(PARTY, () => { void refresh(); });
+        send.disabled = false;
+        input.focus();
+    } catch (why) { fail(why); status.textContent = "Not connected"; }
+}
+
+if (new URLSearchParams(location.search).has("chat")) {
+    void chat();
+} else {
+    void page("botparty", "Botparty", {
+        own: ["human_say"],
+        view: () => {
+            const url = new URL("index.html?chat=1", location.href).href;
+            const launch = el("button", { type: "button", class: "chat-launch" }, "Open chat window");
+            const notice = el("p", { role: "status" });
+            launch.addEventListener("click", () => {
+                const popup = window.open(url, "botparty-chat", "popup,width=1040,height=720");
+                if (popup) popup.focus();
+                else notice.textContent = "The browser blocked the window. Use Open in new tab.";
+            });
+            return el("section", { class: "card" }, el("h2", {}, "Chat with your agents"),
+                el("p", {}, "Follow the room and PMs, and chat as Human in a separate window."),
+                el("div", { class: "row" }, launch,
+                    el("a", { class: "chat-launch", href: url, target: "_blank", rel: "noopener" }, "Open in new tab")), notice);
+        },
+    });
+}

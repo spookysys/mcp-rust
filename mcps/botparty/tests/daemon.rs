@@ -1,0 +1,613 @@
+//! Integration tests for the chat backend, each driving the real binary over a real socket.
+//!
+//! The daemon keeps the room's file under `$XDG_DATA_HOME`, so this binary points that at a directory
+//! of its own before it starts anything. Otherwise a test run would rewrite the developer's real
+//! room, which is the sort of thing you only notice afterwards.
+
+use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
+
+use mcp::json;
+use mcp::testing::{Conn, Daemon};
+
+/// A daemon, and the lock that makes this test the only one running.
+///
+/// Every daemon in this binary reads and writes the same room file, because the data directory is one
+/// per process, not one per test. Holding one lock for the whole of each test makes them run one at a
+/// time, and each test starts from an empty room.
+///
+struct Alone {
+    daemon: Daemon,
+    _held: MutexGuard<'static, ()>,
+}
+
+impl std::ops::Deref for Alone {
+    type Target = Daemon;
+
+    fn deref(&self) -> &Daemon {
+        &self.daemon
+    }
+}
+
+/// Where this binary's daemons keep their room.
+fn data_dir() -> PathBuf {
+    std::env::temp_dir().join(format!("mcp-botparty-tests-{}", std::process::id()))
+}
+
+/// Serialize tests that share the temporary data directory.
+fn serial() -> MutexGuard<'static, ()> {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn start() -> Daemon {
+    Daemon::with_env(
+        env!("CARGO_BIN_EXE_botpartyd"),
+        "botparty",
+        &[("XDG_DATA_HOME", &data_dir())],
+    )
+}
+
+/// A daemon of this test's own, on a room that starts empty.
+fn daemon() -> Alone {
+    let held = serial();
+    let _ = std::fs::remove_dir_all(data_dir());
+    Alone {
+        daemon: start(),
+        _held: held,
+    }
+}
+
+/// The seat number out of a `join` answer.
+fn seat_from(text: &str) -> u64 {
+    let rest = text
+        .strip_prefix("seat ")
+        .unwrap_or_else(|| panic!("no seat in {text:?}"));
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits
+        .parse()
+        .unwrap_or_else(|_| panic!("no seat number in {text:?}"))
+}
+
+/// Join the room on a fresh connection, and return the connection and its seat.
+fn joiner(daemon: &Daemon, harness: &str, name: &str) -> (Conn, u64) {
+    let mut conn = daemon.connect();
+    conn.open();
+    let text = conn.text("join", json!({ "harness": harness, "name": name }));
+    let seat = seat_from(&text);
+    (conn, seat)
+}
+
+/// Ask for log records and make one request, so the daemon remembers the level on this connection.
+/// The older protocol remembers it when `wants_logs` sends `logging/setLevel`; the newer one needs
+/// the request to carry it.
+fn listening(conn: &mut Conn, seat: u64) {
+    conn.wants_logs("info");
+    conn.tool("roster", json!({ "me": seat }));
+}
+
+/// The texts of every log record this connection has parked.
+fn log_records(conn: &Conn) -> Vec<String> {
+    conn.seen("notifications/message")
+        .iter()
+        .filter_map(|msg| msg["params"]["data"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// The names of the tools a door offers.
+fn tool_names(conn: &mut Conn) -> Vec<String> {
+    let mut names: Vec<String> = conn
+        .list_all("tools/list", "tools")
+        .iter()
+        .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+        .collect();
+    names.sort();
+    names
+}
+
+/// `cargo xtask install` writes every unit from this list, so it is the one place a door is named.
+#[test]
+fn the_daemon_reports_the_doors_it_declares_and_serves_none() {
+    let _held = serial();
+
+    let dir = std::env::temp_dir().join(format!("mcp-botparty-doors-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a temp runtime dir");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_botpartyd"))
+        .env("XDG_RUNTIME_DIR", &dir)
+        .env("XDG_DATA_HOME", data_dir())
+        .env_remove("LISTEN_FDS")
+        .env_remove("LISTEN_PID")
+        .arg("--doors")
+        .output()
+        .expect("the daemon runs");
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        !dir.join("mcp-botparty.sock").exists(),
+        "--doors bound a socket instead of only reporting"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let said = String::from_utf8_lossy(&out.stdout);
+    let doors: Vec<&str> = said
+        .lines()
+        .filter(|line| !line.is_empty())
+        .filter_map(|line| line.split('\t').nth(1))
+        .collect();
+    assert_eq!(doors, ["mcp-botparty", "mcp-botparty-admin"], "{said}");
+}
+
+/// What each door offers: the agents' door carries the tools, and the page's door the room resource.
+#[test]
+fn the_agents_door_serves_the_tools_and_the_admin_door_the_room() {
+    let daemon = daemon();
+
+    let mut main = daemon.connect();
+    main.open();
+    assert_eq!(
+        tool_names(&mut main),
+        [
+            "inbox",
+            "join",
+            "leave",
+            "pm",
+            "roster",
+            "say",
+            "set_name",
+            "set_notifications",
+            "wait",
+        ]
+    );
+    assert!(
+        main.instructions().unwrap_or_default().contains("join"),
+        "the door must tell a client to join first"
+    );
+
+    let mut admin = daemon.door("admin");
+    admin.open();
+    assert_eq!(tool_names(&mut admin), ["human_say"]);
+
+    let resources: Vec<String> = admin
+        .list_all("resources/list", "resources")
+        .iter()
+        .filter_map(|resource| resource["uri"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        resources.contains(&"mcp://party".to_owned()),
+        "{resources:?}"
+    );
+
+    // The room resource is what the page draws from, so it must be JSON with the fields the page
+    // reads.
+    let party = admin.resource("mcp://party");
+    assert!(party["here"].is_array(), "{party}");
+    assert!(party["events"].is_array(), "{party}");
+    assert!(party["now"].as_str().is_some(), "{party}");
+}
+
+/// A session that joins reads the roster and the last events, so it begins knowing what is going on.
+#[test]
+fn a_joining_seat_reads_the_room_it_missed() {
+    let daemon = daemon();
+    let (mut first, first_seat) = joiner(&daemon, "opencode", "Fixing the parser");
+    first.text(
+        "say",
+        json!({ "me": first_seat, "text": "the lock file is mine until 18:30" }),
+    );
+
+    let mut second = daemon.connect();
+    second.open();
+    let welcome = second.text(
+        "join",
+        json!({
+            "harness": "claude-code",
+            "session_id": "abc123",
+            "name": "Reviewing the parser fix",
+        }),
+    );
+
+    let seat = seat_from(&welcome);
+    assert!(
+        welcome.starts_with(&format!(
+            "seat {seat}: claude-code \"Reviewing the parser fix\""
+        )),
+        "{welcome}"
+    );
+    assert!(welcome.contains("Fixing the parser"), "{welcome}");
+    assert!(welcome.contains("the lock file is mine"), "{welcome}");
+    assert!(welcome.contains("session abc123"), "{welcome}");
+
+    // A join with no name is answered, and the answer asks for one.
+    let unnamed = second.text("join", json!({ "harness": "codex" }));
+    assert!(unnamed.contains("You have no name yet"), "{unnamed}");
+    assert!(unnamed.contains("Reviewing the parser fix"), "{unnamed}");
+}
+
+/// The backfill is the newest hundred events, not the whole room.
+#[test]
+fn the_backfill_is_the_newest_hundred_events() {
+    let daemon = daemon();
+    let (mut poster, seat) = joiner(&daemon, "opencode", "Posting");
+    for n in 1..=105 {
+        poster.text("say", json!({ "me": seat, "text": format!("m{n}") }));
+    }
+
+    // One join, so the backfill is exactly the last hundred events before it.
+    let mut latecomer = daemon.connect();
+    latecomer.open();
+    let welcome = latecomer.text(
+        "join",
+        json!({ "harness": "codex", "name": "Arriving late" }),
+    );
+
+    assert!(!welcome.contains(": m5\n"), "the fifth event is too old");
+    assert!(welcome.contains(": m6\n"), "{welcome}");
+    // The newest event is the last line of the welcome, and that line has no newline after it.
+    assert!(welcome.ends_with(": m105"), "{welcome}");
+    assert_eq!(
+        welcome.matches(": m").count(),
+        100,
+        "the backfill must be exactly a hundred events"
+    );
+}
+
+/// A `say` reaches the other seats in their next answer, and a second read has nothing new.
+#[test]
+fn a_say_reaches_the_other_seats_and_only_once() {
+    let daemon = daemon();
+    let (mut alice, alice_seat) = joiner(&daemon, "opencode", "Alice");
+    let (mut bob, bob_seat) = joiner(&daemon, "codex", "Bob");
+
+    alice.text("say", json!({ "me": alice_seat, "text": "hullo" }));
+
+    let answer = bob.text("say", json!({ "me": bob_seat, "text": "hullo to you" }));
+    assert!(answer.starts_with("said ["), "{answer}");
+    assert!(answer.contains("while you were busy:"), "{answer}");
+    assert!(answer.contains("opencode \"Alice\": hullo"), "{answer}");
+
+    let inbox = bob.text("inbox", json!({ "me": bob_seat }));
+    assert_eq!(inbox, "nothing new", "{inbox}");
+}
+
+/// A private message reaches one seat and no other.
+#[test]
+fn a_private_message_reaches_one_seat_only() {
+    let daemon = daemon();
+    let (mut alice, alice_seat) = joiner(&daemon, "opencode", "Alice");
+    let (mut bob, bob_seat) = joiner(&daemon, "codex", "Bob");
+    let (mut carol, carol_seat) = joiner(&daemon, "claude-code", "Carol");
+
+    let answer = alice.text(
+        "pm",
+        json!({
+            "me": alice_seat,
+            "to": bob_seat,
+            "text": "can I have the cpu at 18:30?",
+        }),
+    );
+    assert!(answer.contains("private message"), "{answer}");
+
+    let bob_sees = bob.text("inbox", json!({ "me": bob_seat }));
+    assert!(bob_sees.contains("PM from"), "{bob_sees}");
+    assert!(bob_sees.contains("can I have the cpu"), "{bob_sees}");
+    assert_eq!(
+        carol.text("inbox", json!({ "me": carol_seat })),
+        "nothing new"
+    );
+
+    // A name reaches the same seat, and a name nobody has is refused.
+    alice.text(
+        "pm",
+        json!({ "me": alice_seat, "to": "Carol", "text": "and you?" }),
+    );
+    let carol_sees = carol.text("inbox", json!({ "me": carol_seat }));
+    assert!(carol_sees.contains("and you?"), "{carol_sees}");
+    let refused = alice.text(
+        "pm",
+        json!({ "me": alice_seat, "to": "Nobody", "text": "hello" }),
+    );
+    assert!(refused.contains("nobody here is called"), "{refused}");
+}
+
+/// Notifications are on when a seat joins: a say arrives as a log record without being asked for.
+/// Private messages arrive as records of their own, and turning chat off silences only the chat.
+#[test]
+fn pushes_arrive_by_default_and_each_switch_gates_its_own_kind() {
+    let daemon = daemon();
+    let (mut alice, alice_seat) = joiner(&daemon, "opencode", "Alice");
+    let (mut bob, bob_seat) = joiner(&daemon, "codex", "Bob");
+    listening(&mut bob, bob_seat);
+    bob.forget_notifications();
+
+    alice.text(
+        "say",
+        json!({ "me": alice_seat, "text": "pushed without asking" }),
+    );
+    bob.call("ping", json!({}));
+    let records = log_records(&bob);
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert!(records[0].starts_with("botparty:"), "{records:?}");
+    assert!(records[0].contains("pushed without asking"), "{records:?}");
+
+    alice.text(
+        "pm",
+        json!({ "me": alice_seat, "to": bob_seat, "text": "psst" }),
+    );
+    bob.call("ping", json!({}));
+    let records = log_records(&bob);
+    assert_eq!(records.len(), 2, "{records:?}");
+    assert!(records[1].starts_with("botparty PM:"), "{records:?}");
+
+    // Chat off: the next say is not pushed, and it is still there to be read.
+    bob.text(
+        "set_notifications",
+        json!({ "me": bob_seat, "chat": false }),
+    );
+    bob.forget_notifications();
+    alice.text("say", json!({ "me": alice_seat, "text": "quiet please" }));
+    bob.call("ping", json!({}));
+    assert!(log_records(&bob).is_empty(), "{:?}", log_records(&bob));
+    let inbox = bob.text("inbox", json!({ "me": bob_seat }));
+    assert!(inbox.contains("quiet please"), "{inbox}");
+
+    // And the switch can be turned back on.
+    bob.text("set_notifications", json!({ "me": bob_seat, "chat": true }));
+    bob.forget_notifications();
+    alice.text("say", json!({ "me": alice_seat, "text": "loud again" }));
+    bob.call("ping", json!({}));
+    assert_eq!(log_records(&bob).len(), 1, "{:?}", log_records(&bob));
+}
+
+/// A seat that leaves is announced, and a connection that dies without `leave` is noticed when the
+/// room is next touched.
+#[test]
+fn leaving_and_dying_both_take_a_seat_off_the_roster() {
+    let daemon = daemon();
+    let (mut alice, alice_seat) = joiner(&daemon, "opencode", "Alice");
+
+    // A session leaves on purpose; the first hears about it and then sees it off the roster.
+    let (mut leaver, leaver_seat) = joiner(&daemon, "codex", "Leaving");
+    leaver.text("leave", json!({ "me": leaver_seat }));
+    let answer = alice.text("roster", json!({ "me": alice_seat }));
+    assert!(answer.contains("\"Leaving\" left"), "{answer}");
+    let after = alice.text("roster", json!({ "me": alice_seat }));
+    assert!(!after.contains("Leaving"), "{after}");
+
+    // A session dies with its socket, and the next call by anyone notices.
+    let (dying, _) = joiner(&daemon, "claude-code", "Dying");
+    drop(dying);
+
+    let mut noticed = false;
+    for _ in 0..50 {
+        let answer = alice.text("roster", json!({ "me": alice_seat }));
+        if answer.contains("\"Dying\" left") {
+            noticed = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(noticed, "the dead seat was never noticed");
+}
+
+/// `wait` returns the moment something for the seat arrives, and says so when the time runs out.
+#[test]
+fn wait_wakes_on_an_event_and_times_out_when_nothing_happens() {
+    let daemon = daemon();
+    let (mut alice, alice_seat) = joiner(&daemon, "opencode", "Alice");
+    let (bob, bob_seat) = joiner(&daemon, "codex", "Bob");
+
+    // Read Bob's join first, then the timeout: the wait must run out with nothing new, and Bob
+    // joining is something new to Alice.
+    alice.text("inbox", json!({ "me": alice_seat }));
+    let nothing = alice.text("wait", json!({ "me": alice_seat, "seconds": 1 }));
+    assert!(nothing.contains("nothing new in 1 s"), "{nothing}");
+
+    // Then a second seat waits, and Alice's message wakes it.
+    let waiting = std::thread::spawn(move || {
+        let mut bob = bob;
+        bob.text("wait", json!({ "me": bob_seat, "seconds": 5 }))
+    });
+    std::thread::sleep(Duration::from_millis(150));
+    alice.text("say", json!({ "me": alice_seat, "text": "wake up" }));
+    let woken = waiting.join().expect("the waiting thread");
+    assert!(woken.contains("wake up"), "{woken}");
+}
+
+/// A room file that is not events stops the daemon where a person can read why.
+#[test]
+fn a_room_file_that_is_not_events_stops_the_daemon_and_says_where() {
+    let _held = serial();
+    let _ = std::fs::remove_dir_all(data_dir());
+    let room = data_dir().join("mcp-botparty");
+    std::fs::create_dir_all(&room).expect("the room directory");
+    std::fs::write(room.join("party.jsonl"), "{\"nonsense\": true}\n").expect("the broken line");
+
+    let runtime = data_dir().join("runtime");
+    std::fs::create_dir_all(&runtime).expect("a runtime dir");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_botpartyd"))
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("XDG_DATA_HOME", data_dir())
+        .env_remove("LISTEN_FDS")
+        .env_remove("LISTEN_PID")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("the daemon runs and stops");
+
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("party.jsonl"), "{said}");
+    assert!(said.contains("line 1"), "{said}");
+
+    let _ = std::fs::remove_dir_all(data_dir());
+}
+
+#[test]
+fn pms_are_visible_to_human_but_never_in_a_new_agents_backfill_or_on_disk() {
+    let daemon = daemon();
+    let (mut sender, me) = joiner(&daemon, "test", "Sender");
+    let (_recipient, to) = joiner(&daemon, "test", "Recipient");
+    sender.text("pm", json!({"me": me, "to": to, "text": "private fixture"}));
+    let mut admin = daemon.door("admin");
+    admin.open();
+    let room = admin.resource("mcp://party");
+    assert!(
+        room["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["kind"] == "pm"
+                && event["text"] == "private fixture"
+                && event["to"] == to)
+    );
+    let mut newcomer = daemon.connect();
+    newcomer.open();
+    let welcome = newcomer.text("join", json!({"harness": "test", "name": "Newcomer"}));
+    assert!(!welcome.contains("private fixture"), "{welcome}");
+    let saved = std::fs::read_to_string(data_dir().join("mcp-botparty/party.jsonl")).unwrap();
+    assert!(!saved.contains("private fixture"), "{saved}");
+}
+
+#[test]
+fn human_can_address_the_room_or_one_agent() {
+    let daemon = daemon();
+    let (mut first, one) = joiner(&daemon, "test", "One");
+    let (mut second, two) = joiner(&daemon, "test", "Two");
+    let mut human = daemon.door("admin");
+    human.open();
+    human.text("human_say", json!({"text": "room fixture"}));
+    for (conn, seat) in [(&mut first, one), (&mut second, two)] {
+        let answer = conn.text("inbox", json!({"me": seat}));
+        assert!(answer.contains("Human: room fixture"), "{answer}");
+    }
+    human.text("human_say", json!({"text": "direct fixture", "to": one}));
+    assert!(
+        first
+            .text("inbox", json!({"me": one}))
+            .contains("PM from Human: direct fixture")
+    );
+    assert_eq!(second.text("inbox", json!({"me": two})), "nothing new");
+    first.text(
+        "pm",
+        json!({"me": one, "to": "Human", "text": "reply fixture"}),
+    );
+    assert_eq!(second.text("inbox", json!({"me": two})), "nothing new");
+    let room = human.resource("mcp://party");
+    assert!(
+        room["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["kind"] == "pm"
+                && event["to"] == 0
+                && event["text"] == "reply fixture")
+    );
+    assert_eq!(
+        first.tool("human_say", json!({"text": "not on the agent door"}))["error"]["message"],
+        "no such tool: human_say"
+    );
+}
+
+#[test]
+fn a_partial_utf8_append_is_removed_before_the_next_write() {
+    let held = serial();
+    let _ = std::fs::remove_dir_all(data_dir());
+    let file = data_dir().join("mcp-botparty/party.jsonl");
+    {
+        let daemon = start();
+        let (mut poster, me) = joiner(&daemon, "test", "Before restart");
+        poster.text("say", json!({"me": me, "text": "complete fixture"}));
+    }
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&file)
+        .unwrap()
+        .write_all(b"{\"text\":\"partial \xf0\x9f")
+        .unwrap();
+    {
+        let daemon = start();
+        let (mut poster, me) = joiner(&daemon, "test", "After restart");
+        poster.text("say", json!({"me": me, "text": "later fixture"}));
+    }
+    {
+        let daemon = start();
+        let mut observer = daemon.connect();
+        observer.open();
+        let welcome = observer.text("join", json!({"harness": "test"}));
+        assert!(welcome.contains("complete fixture"), "{welcome}");
+        assert!(welcome.contains("later fixture"), "{welcome}");
+        assert!(!welcome.contains("partial"), "{welcome}");
+    }
+    drop(held);
+}
+
+#[test]
+fn a_failed_write_does_not_change_a_name_or_consume_unread_messages() {
+    let daemon = daemon();
+    let (mut first, one) = joiner(&daemon, "test", "Original");
+    let (mut second, two) = joiner(&daemon, "test", "Two");
+    second.text("say", json!({"me": two, "text": "unread fixture"}));
+    let file = data_dir().join("mcp-botparty/party.jsonl");
+    let saved = file.with_extension("saved");
+    std::fs::rename(&file, &saved).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    assert_eq!(
+        first.tool("set_name", json!({"me": one, "name": "Wrong"}))["result"]["isError"],
+        true
+    );
+    assert_eq!(
+        first.tool("say", json!({"me": one, "text": "failed fixture"}))["result"]["isError"],
+        true
+    );
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::rename(&saved, &file).unwrap();
+    let roster = first.text("roster", json!({"me": one}));
+    assert!(
+        roster.contains("Original") && !roster.contains("Wrong"),
+        "{roster}"
+    );
+    assert!(roster.contains("unread fixture"), "{roster}");
+}
+
+#[test]
+fn a_second_daemon_cannot_rewrite_the_live_room() {
+    let daemon = daemon();
+    let (_poster, _) = joiner(&daemon, "test", "First process");
+    let file = data_dir().join("mcp-botparty/party.jsonl");
+    let saved = std::fs::read(&file).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_botpartyd"))
+        .env("XDG_DATA_HOME", data_dir())
+        .env("XDG_RUNTIME_DIR", &daemon.dir)
+        .env_remove("LISTEN_FDS")
+        .env_remove("LISTEN_PID")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot lock the room"));
+    assert_eq!(std::fs::read(file).unwrap(), saved);
+}
+
+#[test]
+fn seat_numbers_survive_compaction_and_repeated_restarts() {
+    let _held = serial();
+    let _ = std::fs::remove_dir_all(data_dir());
+    let highest;
+    {
+        let daemon = start();
+        let (mut writer, me) = joiner(&daemon, "test", "Writer");
+        let (_other, other) = joiner(&daemon, "test", "Last seat");
+        highest = other;
+        for _ in 0..1001 {
+            writer.text("say", json!({"me": me, "text": "retained fixture"}));
+        }
+    }
+    // Starting twice also checks the file after the first startup compacted it.
+    for _ in 0..2 {
+        let daemon = start();
+        let mut admin = daemon.door("admin");
+        admin.open();
+    }
+    let daemon = start();
+    let (_joined, new_seat) = joiner(&daemon, "test", "After compaction");
+    assert!(new_seat > highest);
+}

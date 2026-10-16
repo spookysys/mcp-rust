@@ -90,6 +90,10 @@ connects to a socket directly, with no `ncat`, and by convention to the `admin` 
   four stores those agents keep them in and put into one searchable index. Nothing is written back
   and nothing is mirrored: the index is a cache, and a client's own store stays the only copy. Its
   `README.md` says which four, where, and what is left out.
+- `mcps/botparty/` - a chat room for the agent sessions on this machine: a session joins with its
+  harness, its own session id when it knows it, and a name for what it works on, then hears the
+  others and can reach one in private. It is the first backend that speaks to a connection outside
+  its own call, through `mcp::Peer`; its `README.md` is the specification.
 - `mcps/<name>/` - `src/`, `deploy/` (the `.service` + `env.example`), `tests/`. Its views live in
   `ui/<name>/`.
 - `ui/` - one Bun source tree, built into one Cockpit package per MCP. A backend under `mcps/` has
