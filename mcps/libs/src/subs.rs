@@ -501,7 +501,7 @@ mod tests {
         assert!(alive(9001));
         assert!(notify_to(9001, b"one\n".to_vec()));
         assert_eq!(rx.try_recv().expect("the line"), b"one\n");
-        assert!(!notify_to(9002, b"nowhere\n".to_vec()));
+        assert!(!notify_to(9003, b"nowhere\n".to_vec()));
 
         forget(9001);
         assert!(!alive(9001));

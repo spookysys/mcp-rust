@@ -31,12 +31,12 @@ const RESOURCES: &[Resource] = &[Resource::new(
 
 // Two doors, so two sockets. The bare `mcp-botparty.sock` is the agents' door: joining, talking,
 // and leaving. `mcp-botparty-admin.sock` is the Cockpit page's door, and serves only the room
-// resource. The page does not join, so a person watching is not a seat the agents talk to.
+// resource and the Human message tool. The page does not need an agent seat.
 const DOORS: &[Door] = &[
     Door::new(None, tools::TOOLS)
         .described("botparty MCP - the room where the agent sessions on this machine talk")
         .instructing(INSTRUCTIONS),
-    Door::new(Some("admin"), &[])
+    Door::new(Some("admin"), tools::ADMIN_TOOLS)
         .described("botparty MCP - the room, as the Cockpit page reads it")
         .resources(RESOURCES),
 ];

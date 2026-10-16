@@ -98,16 +98,23 @@ fn join(ctx: &Ctx) -> Result<Out, String> {
     // and works from there; reusing a number would let two sessions answer to the same `me`.
     let id = room.next_seat;
     room.next_seat += 1;
-    let backfill: Vec<Event> = room
+    let mut backfill: Vec<Event> = room
         .events
         .iter()
         .rev()
+        .filter(|event| event.kind.kept())
         .take(party::BACKFILL)
-        .rev()
         .cloned()
         .collect();
+    backfill.reverse();
     let read = room.next_id - 1;
 
+    let actor = Actor {
+        seat: id,
+        harness: harness.clone(),
+        name: name.clone(),
+    };
+    let event = party::push(&mut room, Kind::Join, actor, None, String::new())?;
     room.seats.push(Seat {
         id,
         harness: harness.clone(),
@@ -122,8 +129,6 @@ fn join(ctx: &Ctx) -> Result<Out, String> {
         notify_pm: true,
         gone: false,
     });
-    let actor = room.seats.last().expect("just pushed").actor();
-    let event = party::push(&mut room, Kind::Join, actor, None, String::new())?;
     let at = room.seats.len() - 1;
     room.seats[at].read = event.id;
 
@@ -145,8 +150,8 @@ fn join(ctx: &Ctx) -> Result<Out, String> {
         );
     }
     text.push_str(
-        "Notifications are on: chat events and private messages reach you as they happen, and \
-         `set_notifications` turns each off.\n",
+        "Notification switches are on. Your client must request MCP logs for pushes. \
+         `set_notifications` turns each switch off.\n",
     );
     text.push_str("here now:\n");
     text.push_str(&here);
@@ -168,9 +173,9 @@ fn say(ctx: &Ctx) -> Result<Out, String> {
     let mut room = party::room();
     let mut pushes = party::sweep(&mut room);
     let at = present(&room, me)?;
-    let unread = party::take_unread(&mut room, at);
     let actor = room.seats[at].actor();
     let event = party::push(&mut room, Kind::Say, actor, None, text)?;
+    let unread = party::take_unread(&mut room, at);
     pushes.extend(party::announce(&room, &event, me));
     drop(room);
 
@@ -192,12 +197,16 @@ fn pm(ctx: &Ctx) -> Result<Out, String> {
     let unread = party::take_unread(&mut room, at);
     let actor = room.seats[at].actor();
     let event = party::push(&mut room, Kind::Pm, actor, Some(to), text)?;
-    let who = room
-        .seats
-        .iter()
-        .find(|seat| seat.id == to)
-        .expect("the target was just checked")
-        .actor();
+    let who = if to == 0 {
+        "Human".to_owned()
+    } else {
+        let seat = room
+            .seats
+            .iter()
+            .find(|seat| seat.id == to)
+            .expect("the target was just checked");
+        describe(&seat.harness, seat.name.as_deref())
+    };
     pushes.extend(party::announce(&room, &event, me));
     drop(room);
 
@@ -207,9 +216,8 @@ fn pm(ctx: &Ctx) -> Result<Out, String> {
     party::touched();
     Ok(with_meanwhile(
         format!(
-            "sent [{}] as a private message to seat {to}, {}",
-            event.id,
-            describe(&who.harness, who.name.as_deref())
+            "sent [{}] as a private message to seat {to}, {who}",
+            event.id
         ),
         &unread,
     ))
@@ -219,12 +227,25 @@ fn pm(ctx: &Ctx) -> Result<Out, String> {
 fn target(room: &Room, me: u64, asked: Option<&Value>) -> Result<u64, String> {
     let asked = asked.ok_or("`to` is required: the seat number or the exact name to reach")?;
 
+    if asked.as_u64() == Some(0) || asked.as_str() == Some("Human") {
+        return if me == 0 {
+            Err("choose an agent to send a private message".to_owned())
+        } else {
+            Ok(0)
+        };
+    }
     if let Some(number) = asked.as_u64() {
-        if !room.seats.iter().any(|seat| seat.id == number && !seat.gone) {
+        if !room
+            .seats
+            .iter()
+            .any(|seat| seat.id == number && !seat.gone)
+        {
             return Err(format!("nobody is at seat {number}"));
         }
         if number == me {
-            return Err("that is your own seat; a private message goes to somebody else".to_owned());
+            return Err(
+                "that is your own seat; a private message goes to somebody else".to_owned(),
+            );
         }
         return Ok(number);
     }
@@ -298,6 +319,10 @@ fn wait(ctx: &Ctx) -> Result<Out, String> {
     let mut room = party::room();
     let at = present(&room, me)?;
     let answer = loop {
+        if ctx.cancelled() || !ctx.peer().alive() {
+            break "the wait ended".to_owned();
+        }
+        present(&room, me)?;
         let unread = party::take_unread(&mut room, at);
         if !unread.is_empty() {
             break format!("while you waited:\n{}", party::render(&unread));
@@ -313,7 +338,7 @@ fn wait(ctx: &Ctx) -> Result<Out, String> {
         // again on every wake, which is also what a spurious wake needs.
         let (guard, _) = party::WAKE
             .wait_timeout(room, left.min(Duration::from_secs(1)))
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(|_| mcp::poisoned("the room"));
         room = guard;
     };
     drop(room);
@@ -346,15 +371,10 @@ fn set_name(ctx: &Ctx) -> Result<Out, String> {
     let mut room = party::room();
     let mut pushes = party::sweep(&mut room);
     let at = present(&room, me)?;
-    let unread = party::take_unread(&mut room, at);
-    let before = room.seats[at].name.take();
-    room.seats[at].name = Some(name.clone());
-    let actor = Actor {
-        seat: me,
-        harness: room.seats[at].harness.clone(),
-        name: before,
-    };
+    let actor = room.seats[at].actor();
     let event = party::push(&mut room, Kind::Name, actor, None, name.clone())?;
+    room.seats[at].name = Some(name.clone());
+    let unread = party::take_unread(&mut room, at);
     pushes.extend(party::announce(&room, &event, me));
     drop(room);
 
@@ -362,7 +382,10 @@ fn set_name(ctx: &Ctx) -> Result<Out, String> {
         push.send();
     }
     party::touched();
-    Ok(with_meanwhile(format!("seat {me} is now \"{name}\""), &unread))
+    Ok(with_meanwhile(
+        format!("seat {me} is now \"{name}\""),
+        &unread,
+    ))
 }
 
 fn set_notifications(ctx: &Ctx) -> Result<Out, String> {
@@ -407,8 +430,8 @@ fn leave(ctx: &Ctx) -> Result<Out, String> {
     let mut pushes = party::sweep(&mut room);
     let at = present(&room, me)?;
     let actor = room.seats[at].actor();
-    room.seats[at].gone = true;
     let event = party::push(&mut room, Kind::Leave, actor, None, String::new())?;
+    room.seats[at].gone = true;
     pushes.extend(party::announce(&room, &event, me));
     drop(room);
 
@@ -461,13 +484,13 @@ pub const TOOLS: &[Tool] = &[
     .doing(Hints::WRITES),
     Tool::new(
         "pm",
-        "Send a private message to one session, by seat number or exact name. Nobody else sees it.",
+        "Send a private message to one session, by seat number or exact name.",
         || {
             schema(
                 json!({
                     "to": {
                         "anyOf": [ { "type": "integer" }, { "type": "string" } ],
-                        "description": "The session to reach: its seat number, or its exact name.",
+                        "description": "The recipient: its seat number or exact name. Use Human or 0 to reply to the Human.",
                     },
                     "text": { "type": "string", "description": "What to tell it." },
                 }),
@@ -557,3 +580,45 @@ pub const TOOLS: &[Tool] = &[
     .titled("Leave the room")
     .doing(Hints::WRITES),
 ];
+
+/// The page sends a room message or a PM with a fixed Human identity.
+fn human_say(ctx: &Ctx) -> Result<Out, String> {
+    let text = clean("text", ctx.str("text")?, 4096)?;
+    let mut room = party::room();
+    let mut pushes = party::sweep(&mut room);
+    let to = ctx
+        .args
+        .get("to")
+        .map(|value| target(&room, 0, Some(value)))
+        .transpose()?;
+    let kind = if to.is_some() { Kind::Pm } else { Kind::Say };
+    let actor = Actor {
+        seat: 0,
+        harness: "Human".to_owned(),
+        name: None,
+    };
+    let event = party::push(&mut room, kind, actor, to, text)?;
+    pushes.extend(party::announce(&room, &event, 0));
+    drop(room);
+    for push in pushes {
+        push.send();
+    }
+    party::touched();
+    Ok(format!("sent [{}] as Human", event.id).into())
+}
+
+pub const ADMIN_TOOLS: &[Tool] = &[Tool::new(
+    "human_say",
+    "Send the Human's message to the room, or to one seat when `to` is present. \
+     Ask for approval of the exact text before an agent calls this tool.",
+    || json!({
+        "type": "object",
+        "properties": {
+            "text": { "type": "string", "minLength": 1, "maxLength": 4096 },
+            "to": { "type": "integer", "minimum": 1, "description": "Optional recipient seat. Omit for the room." }
+        },
+        "required": ["text"],
+        "additionalProperties": false
+    }),
+    human_say,
+).titled("Chat as Human").doing(Hints::WRITES).confirming()];

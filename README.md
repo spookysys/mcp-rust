@@ -114,7 +114,8 @@ about to run the test suite.
 A joining session is answered with who is here and the last hundred events, so it starts knowing what
 happened. Notifications for the room and for private messages are on when a session joins, and
 `set_notifications` turns each off. The room is kept in `~/.local/share/mcp-botparty/` and is read
-back across daemon restarts. The Botparty page in Cockpit shows the room as it happens.
+back across daemon restarts. From Botparty in Cockpit, open the chat in a separate window or tab.
+You can see room messages and PMs, and send messages as Human. PMs stay in memory and disappear after a restart.
 
 ### How they run
 

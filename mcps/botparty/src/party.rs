@@ -11,6 +11,7 @@
 use std::collections::VecDeque;
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Condvar;
 use std::sync::Mutex;
@@ -66,7 +67,7 @@ impl Kind {
     }
 
     /// Whether the file keeps this kind. A private message stays in memory, where the seats are.
-    fn kept(self) -> bool {
+    pub fn kept(self) -> bool {
         !matches!(self, Kind::Pm)
     }
 }
@@ -121,6 +122,16 @@ impl Event {
                 .ok_or_else(|| format!("`{field}` is missing and must be a whole number"))
         };
 
+        let optional_text = |field: &str| -> Result<Option<String>, String> {
+            match value.get(field) {
+                Some(Value::Null) => Ok(None),
+                Some(Value::String(text)) => Ok(Some(text.clone())),
+                _ => Err(format!("`{field}` must be a string or null")),
+            }
+        };
+        if value.get("to") != Some(&Value::Null) {
+            return Err("a saved room event must have a null `to` field".to_owned());
+        }
         Ok(Event {
             id: number("id")?,
             at: text("at")?,
@@ -131,7 +142,7 @@ impl Event {
                 .ok_or("`kind` is missing and must be an event kind")?,
             seat: number("seat")?,
             harness: text("harness")?,
-            name: value.get("name").and_then(Value::as_str).map(str::to_owned),
+            name: optional_text("name")?,
             to: value.get("to").and_then(Value::as_u64),
             text: text("text")?,
         })
@@ -157,7 +168,10 @@ impl Event {
             Kind::Pm => format!("[{}] {} PM from {who}: {}", self.id, self.at, self.text),
             Kind::Join => format!("[{}] {} -!- {who} joined", self.id, self.at),
             Kind::Leave => format!("[{}] {} -!- {who} left", self.id, self.at),
-            Kind::Name => format!("[{}] {} -!- {who} is now \"{}\"", self.id, self.at, self.text),
+            Kind::Name => format!(
+                "[{}] {} -!- {who} is now \"{}\"",
+                self.id, self.at, self.text
+            ),
         }
     }
 }
@@ -213,6 +227,8 @@ pub struct Room {
     /// Where the room is written. `None` only before [`load`], which `main` runs before any socket
     /// accepts.
     file: Option<PathBuf>,
+    // Keep another process from rewriting the room before it attempts to bind its sockets.
+    _data_lock: Option<fs::File>,
 }
 
 impl Room {
@@ -223,6 +239,7 @@ impl Room {
             events: VecDeque::new(),
             seats: Vec::new(),
             file: None,
+            _data_lock: None,
         }
     }
 }
@@ -245,25 +262,56 @@ pub fn room() -> std::sync::MutexGuard<'static, Room> {
 /// one that stops and says why.
 pub fn load() -> Result<(), String> {
     let dir = mcp::xdg::data("botparty")?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
+    let data_lock = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(dir.join("party.lock"))
+        .map_err(|e| format!("cannot open the room lock: {e}"))?;
+    data_lock
+        .try_lock()
+        .map_err(|e| format!("cannot lock the room; another daemon may own it: {e}"))?;
     let file = dir.join("party.jsonl");
-    let text = match fs::read_to_string(&file) {
+    let bytes = match fs::read(&file) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(format!("cannot read {}: {e}", file.display())),
     };
 
-    let complete = match text.ends_with('\n') {
-        true => text.as_str(),
-        false => &text[..text.rfind('\n').map_or(0, |at| at + 1)],
-    };
+    let complete_len = bytes
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |at| at + 1);
+    let complete = std::str::from_utf8(&bytes[..complete_len])
+        .map_err(|e| format!("{}: invalid UTF-8: {e}", file.display()))?;
 
     let mut events = VecDeque::new();
     for (at, line) in complete.lines().enumerate() {
         let value: Value = serde_json::from_str(line)
             .map_err(|e| format!("{} line {}: {e}", file.display(), at + 1))?;
-        events.push_back(
-            Event::read(&value).map_err(|e| format!("{} line {}: {e}", file.display(), at + 1))?,
-        );
+        let event =
+            Event::read(&value).map_err(|e| format!("{} line {}: {e}", file.display(), at + 1))?;
+        if !event.kind.kept()
+            || event.id == 0
+            || event.id == u64::MAX
+            || event.seat == u64::MAX
+            || events
+                .back()
+                .is_some_and(|previous: &Event| previous.id >= event.id)
+        {
+            return Err(format!(
+                "{} line {}: invalid event kind or number",
+                file.display(),
+                at + 1
+            ));
+        }
+        events.push_back(event);
     }
 
     // A number is never given to a second session, and that holds across a restart: the new numbers
@@ -280,12 +328,13 @@ pub fn load() -> Result<(), String> {
 
     let mut room = room();
     room.next_id = events.back().map_or(1, |event| event.id + 1);
-    room.next_seat = highest_seat + 1;
+    room.next_seat = (highest_seat + 1).max(room.next_id);
     room.events = events;
     room.file = Some(file.clone());
+    room._data_lock = Some(data_lock);
     drop(room);
 
-    if dropped > 0 {
+    if dropped > 0 || complete_len != bytes.len() {
         rewrite(&file)?;
     }
     Ok(())
@@ -297,7 +346,7 @@ pub fn load() -> Result<(), String> {
 fn rewrite(file: &Path) -> Result<(), String> {
     let room = room();
     let mut text = String::new();
-    for event in &room.events {
+    for event in room.events.iter().filter(|event| event.kind.kept()) {
         text.push_str(&event.json().to_string());
         text.push('\n');
     }
@@ -326,8 +375,19 @@ fn append(room: &Room, event: &Event) -> Result<(), String> {
         .append(true)
         .open(file)
         .map_err(|e| format!("cannot write {}: {e}", file.display()))?;
-    out.write_all(line.as_bytes())
-        .map_err(|e| format!("cannot write {}: {e}", file.display()))
+    let length = out
+        .metadata()
+        .map_err(|e| format!("cannot inspect {}: {e}", file.display()))?
+        .len();
+    if let Err(error) = out.write_all(line.as_bytes()) {
+        // Remove a partial append before another request can write after it.
+        if let Err(rollback) = out.set_len(length) {
+            eprintln!("botparty: cannot undo a partial write: {rollback}");
+            std::process::exit(2);
+        }
+        return Err(format!("cannot write {}: {error}", file.display()));
+    }
+    Ok(())
 }
 
 /// Write one event: the file first, then the room's memory, and ring the bell the waiters sleep on.

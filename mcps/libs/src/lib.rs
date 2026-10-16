@@ -798,7 +798,9 @@ impl Ctx<'_> {
     /// in its own state. Holding it keeps nothing open; when the peer goes away, [`Peer::alive`] says
     /// so.
     pub fn peer(&self) -> Peer {
-        Peer { conn: self.wire.conn }
+        Peer {
+            conn: self.wire.conn,
+        }
     }
 
     /// True once the caller has cancelled this request with `notifications/cancelled`.
