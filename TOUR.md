@@ -13,15 +13,14 @@ agent gets tools and data. Each backend here is a daemon: a long-running process
 state and answers tool calls against it.
 
 We run a daemon per user, rather than a server per agent session, because of what the state is. A mail
-account belongs to one person, and so does a calendar. We want one connection to the mail server,
-shared by every chat window, and we want it gone when nobody is asking. Socket activation gives us
-both: systemd starts the daemon on the first connection, and the daemon may exit when idle.
+account belongs to one person, and so does a calendar. Agent sessions share the same daemon.
+Systemd starts it on the first connection. The runtime has no idle-exit timer.
 
 The pieces:
 
 - `mcps/libs/` (the `mcp` crate): the runtime every backend is built on.
-- `mcps/imap/` and `mcps/caldav/`: the two backends a person installs, mail and calendar.
-- `net/`: TLS, HTTP/1.1, and the date and zone code the two backends share. It knows nothing of MCP.
+- `mcps/<backend>/`: the installed backends, listed in the [README](README.md#the-mcp-servers).
+- `net/`: TLS, HTTP/1.1, and the date and zone code the backends share. It knows nothing of MCP.
 - `mcps/examples/demo/`: the backend to copy when you want an example of every feature.
 - `mcps/examples/hello/`: the backend to copy when tools are all you need.
 - `xtask/`: install, uninstall, status, and verify, as `cargo xtask`.
@@ -52,7 +51,7 @@ Three properties of this shape come up again and again:
 1. **One daemon per user.** Every agent session and the Cockpit page talk to the same process.
 2. **A connection is not a session.** MCP is stateless here: a connection carries no conversation and
    no identity, one client may open several, and unrelated work may share one. So the figure the
-   status card reports is `connections`, the thing we can actually count.
+   status card reports is `connections`, the thing we can actually count. Botparty assigns its own seats through `join`.
 3. **Per-user by the kernel.** `$XDG_RUNTIME_DIR` is `0700` and belongs to the user, so only that uid
    can reach a socket inside it. We add no auth of our own, and there is no network route in.
 
@@ -75,7 +74,7 @@ There are two ways in, and we keep both working.
 
 **systemd.** The `.socket` units own the listening sockets. A connection wakes the `.service`, which
 starts the daemon with the already-open sockets handed over as file descriptors. The daemon starts when
-it is needed and may exit when idle without losing anything: the sockets outlive the process.
+it is needed. The sockets outlive the process, so a later connection can start it again.
 
 One detail in the handover took care to get right. The daemon receives one socket per door and has to
 tell them apart, and the order systemd passes descriptors in is not something we wanted to depend on.
@@ -336,7 +335,10 @@ behind "New", the form behind a picked record, and the buttons beside the dropdo
 is a form built from its JSON Schema, under the heading the backend gave it with `Tool::grouped`. A
 form starts at what the status reports under the same names and sends what changed. At the foot, a
 closed fold lists every door with its handshake, tools, resources and prompts, as the agent sees them.
-`ui/README.md` has the details.
+[ui/README.md](ui/README.md) has the details.
+
+Botparty adds a separate chat window, subscribed to `mcp://party` on its admin door.
+History adds source settings and index controls. Its settings use the admin door; refreshes use the bare door.
 
 The status card watches `mcp://status` and redraws when the daemon pushes; nothing polls. The client
 in `libs/mcp.ts` probes for the protocol the way Claude Code does, so one page works against either
@@ -385,12 +387,14 @@ cargo test --workspace --features modern
   millisecond.
 - `mcps/examples/hello/tests/daemon.rs`: the same for the tools-only backend, asserting the empty lists
   come back as lists and the two doors do not share their tools.
+- `mcps/botparty/tests/daemon.rs`: room delivery, PMs, Human messages, presence, and storage recovery.
+- `mcps/history/tests/daemon.rs`: synthetic client stores, searches, refreshes, continuation files, and cache permissions.
 - `xtask/src/main.rs`: the parsers that read `claude mcp list` and `opencode mcp list`.
 - `cargo xtask verify`: the real clients, against each build.
 
 `cargo test` drives the daemon with a client of ours, so it cannot see what a third-party client makes
 of the bytes. The faults we have actually shipped were of that kind, and `cargo xtask verify` is what
-closes the gap.
+checks this boundary. A failed or omitted client check remains unverified; see the [current result](README.md#managing-an-installation).
 
 ---
 
@@ -423,6 +427,10 @@ closes the gap.
 | `mcps/caldav/` | calendar: `dav.rs` speaks CalDAV, `ical.rs` reads and writes iCalendar, `tools.rs` is both doors |
 | `mcps/gdrive/` | Google Drive and Sheets: `api.rs` is the nine requests, `tools.rs` is both doors |
 | `mcps/browser/` | Chrome and the apps built on it: `chrome.rs` starts and stops a program, `cdp.rs` and `ws.rs` speak the DevTools Protocol, `snapshot.rs` writes a page out, `act.rs` clicks and types, `config.rs` holds the programs and their tabs |
+| `mcps/botparty/` | local agent chat, connection-bound seats, and retained room events |
+| `mcps/history/` | read-only client history readers and a searchable SQLite cache |
+| `mcps/mediacaption/` | media preparation, provider requests, and stored captions |
+| `mcps/teamup/` | Teamup calendar requests and settings |
 | `net/src/` | `tls.rs`, `http.rs`, `date.rs`, `tz.rs`: the network and the clock, with no MCP in them |
 | `mcps/examples/demo/` | the backend with an example of every feature |
 | `mcps/examples/hello/` | the tools-only backend, over a bare door and an admin door |

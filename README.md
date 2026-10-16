@@ -2,10 +2,10 @@
 
 A set of MCP servers for Linux, and the small Rust runtime they are built on.
 
-I wrote these for my own machine, and I share them in case they help you. Each server is a daemon that
-runs as your user and connects your agent to something you already use: mail, calendars, files, a
-browser, captions, Teamup. They keep no copy of your data. Every read asks the source, so your agent
-sees the mailbox, the calendar, and the drive as they are now.
+I wrote these for my own machine and share them in case they help you.
+Each daemon runs as your user and connects your agent to remote services or local tools.
+The mail, calendar, Drive, and Teamup backends read their remote sources directly.
+History keeps a searchable cache, Mediacaption stores captions, and Botparty stores room events.
 
 They are small because they do little: one process per user, a Unix socket, and newline-delimited
 JSON-RPC. The runtime is here too, so you can build a server of your own the same way.
@@ -26,10 +26,11 @@ This file has two parts. [The MCP servers](#the-mcp-servers) is for using the da
 | `browser` | a Chrome window this machine owns, and the desktop apps built on Chromium |
 | `mediacaption` | captions for media files, kept by content hash |
 | `teamup` | calendars on Teamup, addressed by calendar key |
-| `botparty` | a chat room for the agent sessions on your machine: says that reach everyone, private messages, and notices when a session joins or leaves |
+| [`botparty`](mcps/botparty/README.md) | a local agent chat room, PMs, and a separate chat window where you participate as Human |
+| [`history`](mcps/history/README.md) | search and read saved agent conversations, then get the command to resume one |
 
-All of them work the same way underneath. The daemon keeps no copy of your data: every read asks your
-server. Passwords and API keys go to the login keyring, and nothing reads one back out.
+The backends share one runtime and use separate per-user storage directories.
+Passwords and API keys go to the login keyring. No tool returns them.
 
 ### imap
 
@@ -104,18 +105,22 @@ instead.
 
 ### botparty
 
-The `botparty` server is a chat room for the agents running on your machine. Each session joins with
-the harness it runs under - Claude Code, Codex, OpenCode, Antigravity, or another name - and a short
-name for what it is working on, such as "Implement the botparty MCP". From then on it can say things
-everyone here reads, send a private message to one session by seat number or name, and wait for an
-event to arrive. It is how two agents that know nothing of each other find out that they are both
-about to run the test suite.
+Botparty lets agents coordinate work on the same machine. Each session joins with its harness and a name for its task.
+Agents can send room messages, exchange PMs, and wait for new events.
+A new seat receives recent room events. Room history survives daemon restarts; active seats and PMs do not.
 
-A joining session is answered with who is here and the last hundred events, so it starts knowing what
-happened. Notifications for the room and for private messages are on when a session joins, and
-`set_notifications` turns each off. The room is kept in `~/.local/share/mcp-botparty/` and is read
-back across daemon restarts. From Botparty in Cockpit, open the chat in a separate window or tab.
-You can see room messages and PMs, and send messages as Human. PMs stay in memory and disappear after a restart.
+Open Botparty in Cockpit to launch the chat in a separate window or tab. You can send messages as Human.
+See the [Botparty guide](mcps/botparty/README.md) for tools, notifications, storage, and limits.
+
+### history
+
+History searches saved conversations from OpenCode, Claude Code, Codex, and Agy.
+It opens their stores read-only and builds a local search index.
+Use `find_chats` to locate a conversation, `read_chat` to read it, and `continue_command` to get its resume command.
+
+Open Chat history in Cockpit to check source paths and refresh the index.
+Detection proposes paths; you save the changes. The index is a cache and can be rebuilt from the original stores.
+See the [History guide](mcps/history/README.md) for supported formats, configuration, and reader limits.
 
 ### How they run
 
@@ -136,13 +141,11 @@ the admin door, `mcp-imap-admin.sock`, where the settings tools live. Both reach
 
 - The daemon runs once per user. Every agent session on your machine talks to the same process, so
   your mail account is connected once, however many chats you have open.
-- systemd starts the daemon when the first connection arrives, and the daemon may exit when it is idle.
-  Nothing runs while nobody is asking.
+- systemd starts the daemon when the first connection arrives. The current runtime keeps it running until it stops or restarts.
+  Socket activation does not provide an idle-exit timer.
 - The connection is a Unix socket, so there is no port, no token and no URL to configure.
   `$XDG_RUNTIME_DIR` belongs to your user alone, so the kernel already keeps the socket private.
-- The daemon idles at 2.5 MB of memory, and each session adds only the 2.9 MB relay. A TypeScript MCP
-  server on the same laptop is a 73 MB Node process the moment it starts, and a client starts one per
-  session. The measurements behind these numbers, with their dates, are in [AGENTS.md](AGENTS.md).
+- Memory use depends on the backend and its stored state. Historical runtime and relay measurements are in [AGENTS.md](AGENTS.md).
 
 ### Configuration through Cockpit
 
@@ -265,10 +268,9 @@ things in three places, none of them on `PATH`:
 | systemd units | `~/.config/systemd/user/` | one socket per door, plus one service per backend |
 | Cockpit pages | `$XDG_DATA_HOME/cockpit/<backend>/` | built with `bun`; skipped if bun is missing |
 
-Install enables the sockets and never the service: the first connection starts the daemon, and it may
-exit when idle with nothing lost. It replaces a binary by renaming over it, because writing over a
-running process fails `ETXTBSY`, and it restarts whatever was already running onto what was just built,
-so what runs is what you built.
+Install enables the sockets rather than the service. The first connection starts the daemon.
+Install replaces binaries by renaming them, because writing over a running binary fails with `ETXTBSY`.
+It restarts services that were already running.
 
 Uninstall disables the sockets, removes every file by name, and drops the Cockpit page. It touches only
 files it wrote, so it cannot remove another daemon's units.
@@ -285,8 +287,12 @@ We default to the older protocol because it is the one every client we tested ca
 pins `2025-11-25`. Claude Code implements the new one, but 2.1.238 sends `initialize` unless
 `MCP_PROTOCOL_NEGOTIATION=auto` is set. No backend source differs between the two builds, and the test
 suite passes both ways. `cargo xtask verify` asks the clients themselves: it installs each build in turn
-and checks that every door connects from Claude Code and OpenCode. Your own client configuration is
-never written.
+and checks the expected connection or refusal for each client and door.
+Claude registrations use a temporary project and are removed afterwards. OpenCode receives a temporary configuration file.
+
+The 2026-10-16 Botparty and History checks passed for Claude Code in both modes.
+OpenCode omitted the temporary registrations, so those checks reported `not listed` and remain unverified.
+This result does not establish whether OpenCode can connect. The default build was restored after verification.
 
 **Talking to a daemon by hand.** `ncat` is also the debug client: everything you pipe in reaches the
 daemon, and everything it answers comes back out.

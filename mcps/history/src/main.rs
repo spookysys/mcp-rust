@@ -12,11 +12,11 @@
 //! The two doors are sorted the way every door here is, by what they do to the world. The bare door
 //! reads: it looks things up, reads them back, and says how to open a conversation again. It writes
 //! nothing anywhere, except its own index, which is a cache in its own cache directory and can be
-//! deleted at any moment. The admin door is what a person sets: where each client keeps its history,
+//! rebuilt from the source stores. The admin door is what a person sets: where each client keeps its history,
 //! and what to do when the index has gone wrong.
 //!
 //! Nothing here changes what the agents themselves have. These are other programs' files, read
-//! read-only, and the one thing this daemon writes is the index it built from them.
+//! read-only. This daemon writes its source settings and search index.
 
 mod admin;
 mod index;
@@ -409,7 +409,7 @@ fn main() -> ! {
     // `--doors` only reports and binds nothing, so the startup work is skipped: it asks the daemon
     // what it serves, and a walk over four histories is not part of that answer.
     if !std::env::args().any(|arg| arg == "--doors") {
-        // Once, at install: a client nobody has pointed anywhere is looked for where it usually
+        // On first start: a client nobody has pointed anywhere is looked for where it usually
         // keeps its history. After that the file is a person's and this does nothing.
         match settings::seed() {
             Ok(seeded) if !seeded.is_empty() => {

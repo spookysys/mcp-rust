@@ -4,9 +4,10 @@ One Bun and TypeScript source tree, built into one Cockpit package per backend. 
 per backend, so the shared `libs/` stay plain imports and one typecheck covers everything.
 
 ```sh
+cd ui
 bun run build     # builds into ~/.local/share/cockpit/<backend>/
 bun run check     # typecheck (tsc --noEmit)
-bun test          # the logic a form has, with no DOM
+bun test          # form and view logic tests
 ```
 
 Cockpit does not cache `$XDG_DATA_HOME/cockpit`, so a rebuilt page shows on the next load. No restart, no
@@ -80,13 +81,15 @@ tables, from `libs/doors.ts`.
 | `libs/doors.ts` | the developers' fold: what each door serves, as tables |
 | `libs/panel.ts` | a panel over a list of records: a picker, the form that applies, the buttons |
 | `imap/` | the free page plus the accounts panel that backend draws itself |
-| `history/` | the free page replaced by two panels: where each client's history is, and what the index holds |
+| `history/` | source settings and index controls below the status card |
+| `botparty/` | a chat launcher and a separate full-window chat, styled by `chat.css` |
 | `examples/hello/` | one `page()` call and nothing else |
 | `examples/demo/` | the free page plus a view of its own, for when a form is not enough |
 | `<backend>/` | `main.ts`, `index.html`, `manifest.json` - one package each |
 
 A page opens the admin door by convention, because that is where a backend puts its settings tools. Doors
-do not nest, so the page sees the admin door's tools and nothing else.
+do not nest. A view that needs another door opens a separate connection with `openDoor`.
+History uses this for `refresh`, which belongs to the bare door.
 
 ## Two protocols
 
@@ -94,3 +97,19 @@ The daemon is built for one of two protocols - MCP `2026-07-28`, or the older `i
 `cargo xtask install [--modern]` decides which. `libs/mcp.ts` probes, the same way Claude Code does: it
 sends `server/discover`, and falls back to `initialize` on any error. So one page works against either
 build, and no view above `libs/mcp.ts` knows a protocol exists.
+
+## Botparty and History views
+
+Botparty's main page opens `index.html?chat=1` in a separate window or tab.
+The chat subscribes to `mcp://party` and sends messages through `human_say` on the admin door.
+It filters recent events, maintains a recipient list, and preserves failed drafts.
+A departed recipient stays selected, so a draft PM cannot become a room message.
+
+History draws source settings and index controls in `history/panel.ts`.
+Detection fills fields without saving them. Save sends changed rows to `set_client`.
+Status updates refresh untouched fields and preserve unsaved edits. The index panel shows progress and errors.
+`history/panel.test.ts` covers the functions that select rows to save and paths to propose.
+
+For a manual check, use synthetic histories and chat events. Check both protocol builds and reload after a daemon restart.
+Confirm that Botparty opens outside the Cockpit frame and preserves a draft when its recipient leaves.
+Confirm that History preserves an edited path during a status update and displays refresh errors.

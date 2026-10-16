@@ -86,10 +86,8 @@ connects to a socket directly, with no `ncat`, and by convention to the `admin` 
 - `mcps/mediacaption/` - captions for media files: prepared with ffmpeg, asked of a multimodal model
   at a provider, kept in SQLite by content hash, so a client can delete the file once the daemon
   holds the caption or the promise of one. Its `README.md` is the specification.
-- `mcps/history/` - the conversations the coding agents on this machine have had, read out of the
-  four stores those agents keep them in and put into one searchable index. Nothing is written back
-  and nothing is mirrored: the index is a cache, and a client's own store stays the only copy. Its
-  `README.md` says which four, where, and what is left out.
+- `mcps/history/` - reads local agent conversations into a searchable cache. It never writes to the source stores.
+  Its `README.md` describes supported formats, settings, refreshes, and reader limits.
 - `mcps/botparty/` - a chat room for the agent sessions on this machine: a session joins with its
   harness, its own session id when it knows it, and a name for what it works on, then hears the
   others and can reach one in private. It is the first backend that speaks to a connection outside

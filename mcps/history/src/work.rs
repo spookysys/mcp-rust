@@ -1,6 +1,6 @@
 //! What the reading door serves: find where something was said, read it back, and say how to carry on.
 //!
-//! Nothing on this door writes anywhere. The one exception to that is [`refresh`], which fills the
+//! Nothing on this door writes anywhere. The one exception to that is [`refresh_now`], which fills the
 //! search index - and the index is a cache in this daemon's own cache directory, so a call to it
 //! changes nothing that anybody else owns and nothing that cannot be built again.
 //!
@@ -369,7 +369,7 @@ pub fn list_chats(ctx: &Ctx) -> Result<Out, String> {
     Ok(json!({ "chats": chats }).into())
 }
 
-/// The two lines that open one conversation again, from its own directory.
+/// The shell command that resumes a conversation in its working directory.
 pub fn continue_command(ctx: &Ctx) -> Result<Out, String> {
     let client = client(ctx)?;
     let id = ctx.str("session")?;
@@ -550,7 +550,7 @@ fn short(path: &Path) -> String {
     }
 }
 
-/// The lines that carry on with a conversation: where it ran, and what opens it there.
+/// Build the resume command with its working directory and quoted arguments.
 fn resume_line(client: Client, found: &Found, id: &str) -> String {
     let command = client.resume().replace("{id}", &shell_word(id));
     match found.dir.trim() {

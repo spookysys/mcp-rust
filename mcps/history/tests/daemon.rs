@@ -1,14 +1,8 @@
 //! Integration tests for the history backend, each driving the real binary over a real socket.
 //!
-//! The daemon keeps its settings under `$XDG_CONFIG_HOME` and its index under `$XDG_CACHE_HOME`, and
-//! it looks for each client's history under `$HOME`, so this binary points all three at a directory
-//! of its own before starting anything. That is not only tidiness: without it the startup walk would
-//! find the developer's own four histories and index gigabytes of them, and every assertion here
-//! would be about somebody's real conversations.
-//!
-//! The four stores in `fixtures.rs` are then in the places each client really uses, so the daemon
-//! finds them by the same autodetection an install runs, and the settings file is written by the
-//! daemon rather than by the test.
+//! Each child receives isolated home and XDG directories through `Daemon::with_env`.
+//! The parent process keeps its environment unchanged. Startup detection reads only the synthetic stores from `fixtures.rs`.
+//! The daemon writes its own settings, so tests exercise the same detection path as a first start.
 
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, Once};
@@ -26,9 +20,7 @@ use fixtures::{
 
 /// A daemon, and the lock that makes this test the only one running.
 ///
-/// Every daemon here reads the same settings file and the same index, because the XDG directories
-/// are per process, not per test. Holding one lock for the whole of each test makes them run one at
-/// a time, and each fresh daemon starts from a wiped tree, so the order does not matter.
+/// Tests share a fixture directory. Hold the lock until the daemon stops so another test cannot replace its files.
 struct Alone {
     daemon: Daemon,
     stores: Stores,
@@ -62,8 +54,6 @@ fn spawn(wipe: bool, before: impl FnOnce()) -> Alone {
     let root = scratch();
     PREPARED.call_once(|| {
         let _ = std::fs::remove_dir_all(&root);
-        // SAFETY: the lock above means no other thread of this binary is running a test, so none is
-        // spawning a process or reading the environment. `Once` means this runs exactly once.
     });
 
     if wipe {
@@ -206,7 +196,7 @@ fn an_install_finds_every_client_where_it_keeps_its_history() {
     }
 }
 
-/// The settings the daemon writes at install are its own file, and what it found is what it wrote:
+/// The settings the daemon writes on first start are its own file, and what it found is what it wrote:
 /// pointing a client at a path nobody chose is how a search later answers about the wrong store.
 #[test]
 fn the_paths_it_found_are_the_ones_it_saved() {

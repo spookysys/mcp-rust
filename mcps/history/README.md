@@ -1,101 +1,132 @@
 # History
 
-Every conversation this machine's coding agents have had with you, in one place, searchable.
+Search conversations from OpenCode, Claude Code, Codex, and Agy in one local index.
+Find a conversation, read its turns, and get the command that resumes it in its working directory.
 
-Four agents keep a history here and none of them can search the others:
+History opens the client stores read-only. It keeps searchable copies in its own cache and never changes the original conversations.
 
-| client | where it keeps it | shape |
-|---|---|---|
-| OpenCode | `~/.local/share/opencode/opencode.db` | SQLite: a `session_v2` row, then one `session_message` row per turn |
-| Claude Code | `~/.claude/projects/<directory>/<session-id>.jsonl` | one JSON object per line, one file per conversation |
-| Codex | `~/.codex/sessions/<year>/<month>/<day>/rollout-*.jsonl` | the same, with a `session_meta` line first |
-| Agy (Antigravity) | `~/.gemini/antigravity-cli/conversations/<id>.db` | SQLite, with each turn a protobuf message |
+## Install and configure
 
-This daemon reads all four, puts what was said into one index, and answers three questions: where was
-this talked about, what was said there, and how do I carry on with that conversation.
+From the repository root:
 
-```text
-agent  --> ncat -U  --> mcp-history.sock        --> searching and reading
-person --> the page --> mcp-history-admin.sock  --> where each history is
+```sh
+cargo xtask install history
 ```
 
-## What it does not do
+The command installs the daemon, enables its sockets, and builds the Cockpit page when Bun is available.
+Use the registration command it prints to connect your agent to `mcp-history.sock`.
+The Cockpit page uses `mcp-history-admin.sock` for settings and the bare door for refreshes.
 
-It does not write to any of those four stores, and it opens every one of them read-only. Those are
-other programs' files, and one of them is probably running while you read this.
+On its first start, History looks in the default locations below and saves the paths it finds.
+Later starts use the saved settings. They do not run detection again.
 
-The index in `~/.cache/mcp-history` stores searchable copies of the turns. The original files stay in each client's store.
-Delete the index and call `refresh` to rebuild it. Only its owner can read the index and enter its directory.
+| Client | Default source | Format |
+|---|---|---|
+| OpenCode | `~/.local/share/opencode/opencode.db` | SQLite tables `session_v2` and `session_message` |
+| Claude Code | `~/.claude/projects/` | JSONL transcripts under project directories |
+| Codex | `~/.codex/sessions/` | JSONL transcripts under year, month, and day directories |
+| Agy (Antigravity) | `~/.gemini/antigravity-cli/conversations/` | SQLite files with protobuf turns; metadata in the adjacent `conversation_summaries.db` |
 
-## The tools
+Detection also checks `XDG_DATA_HOME` for OpenCode, `CLAUDE_CONFIG_DIR` for Claude Code,
+`CODEX_HOME` for Codex, and `ANTIGRAVITY_HOME` for Agy. These variables must reach the daemon's environment.
+When several candidates contain conversations, detection selects the candidate with the most conversations.
 
-On the reading door, which is what an agent uses:
+Open **Chat history** in Cockpit to change a path. **Autodetect checked** fills the checked rows without saving them.
+**Save changes** saves the rows you changed. Then select **Read what is new** to update the index.
+Use a full path; the daemon does not expand `~`. An empty path disables that source on the next refresh.
+The Autodetect checkbox controls the button, not whether History reads that client.
 
-- **`find_chats`** - the words you remember, answered as the conversations that talked about them,
-  with how many times each came up. This is the first call: it turns "somewhere we discussed this"
-  into a list of conversations to choose from.
-- **`search`** - the same search without the roll-up, when what you want is the turns themselves.
-- **`read_chat`** - one conversation, a window at a time, read from the client's own store rather
-  than from the index, so what comes back is what is on disk now. Every conversation a search finds
-  can be read with it.
-- **`list_chats`** - the conversations that changed most recently, for when you remember when rather
-  than what.
-- **`continue_command`** - the two lines that carry one on: `cd <where it ran> && <the agent>
-  --resume <id>`, spelled for whichever client it was. Paths and session IDs are quoted for the shell.
-- **`refresh`** - read what has changed since the last time. The optional `wait` accepts 0 to 60 seconds.
-  The read continues after that wait ends.
+## Agent tools
 
-On the admin door, which is what the page uses: `who`, `detect`, `set_client`, `forget_index`.
+| Tool | Use |
+|---|---|
+| `find_chats` | Find matching conversations, with match counts and an opening excerpt |
+| `search` | Find individual matching turns |
+| `read_chat` | Read a window of turns from the current source files |
+| `list_chats` | List conversations by their most recent turn |
+| `continue_command` | Return a shell command to resume a conversation; it does not run the command |
+| `refresh` | Update the search index and optionally wait for completion |
 
-## Where each history is
+Start with `find_chats`, then use its `client` and `session` values with `read_chat`.
+For a result from `search`, pass its `turn` value as `around` to read the surrounding turns.
 
-The daemon looks for the four stores in the places each client uses, once, when it is first started,
-and writes down what it found in `~/.config/mcp-history/clients.json`. From then on that file is the
-answer: a daemon that quietly changed its mind about where your history is would be a bad thing to
-find on a machine where a client has just been moved.
+Both searches require every query word to match. The last word can be a prefix.
+They accept `client`, `directory`, `since`, `until`, `role`, and `sub` filters.
+`directory` matches part of the working-directory path. Dates use local midnight; full times can include an offset.
+The default excludes subagent turns. Set `sub: true` to include them.
 
-The page is where you change it. Each client has a path and a checkbox; **Autodetect checked** looks
-for the clients you ticked and fills in their boxes without saving anything, and **Save changes** is
-what keeps. A path that is not a client's store is saved anyway and answered about, because a store
-on another disk is a reasonable thing to have, and a wrong path is usually a typo the answer names.
+`search` returns 25 turns by default. `find_chats` returns 15 conversations, and `list_chats` returns 20.
+Each accepts `limit`, capped at 200 results. Conversation match counts include all matching turns, before that result limit.
 
-## The index
+`read_chat` starts at turn 1 unless you give `first` or `around`. It defaults to 30 turns and 4,000 characters per turn.
+Use `count` and `chars` to change those limits. Turn numbers start at 1.
+Source readers retain at most 64 KiB of text per turn, followed by a truncation marker.
+Raising `chars` cannot recover text beyond that source-reader limit.
 
-One SQLite file with an FTS5 table in it, in `~/.cache/mcp-history`. It is a cache in the strict
-sense: every row can be built again from the stores it describes, so it is safe to delete at any
-moment when no refresh is running. `forget_index` refuses deletion during a refresh.
+`continue_command` uses the client's resume option and quotes paths and IDs where the shell requires it.
+The command includes `cd -- <directory> &&` when the source records a working directory.
 
-A walk reads the conversations whose source has changed since the last time, one at a time, and only
-holds the index for the length of one conversation's write. So a search that arrives while the index
-is being built waits for at most one conversation and answers from what is already in. A first walk
-over years of history takes about two minutes on the machine this was written on, and it happens in
-the background while the daemon answers.
+`refresh` accepts `wait` from 0 to 60 seconds, with a default of 60.
+If the wait ends first, the refresh continues in the background. Another call waits for the running refresh.
 
-A refresh replaces each changed conversation in one transaction. Readers see either the old turns or the new turns.
-The change marker includes the source path, file list, and source timestamps. SQLite file markers also include the WAL for Agy.
-An unreadable store keeps its previous search results and reports an error. An empty path removes that client's results on the next refresh.
-`read_chat` reads the current source files, including new continuation files that have not been indexed.
-Each turn is limited to 64 KiB. A marker shows where longer text was cut.
+## Cockpit tools
 
-## What is left out
+The admin door provides these tools:
 
-Four things, and each of them is a decision rather than an oversight:
+- `who`: report paths, detection settings, and index counts.
+- `detect`: propose source paths without saving them.
+- `set_client`: save a path, an Autodetect setting, or both.
+- `forget_index`: delete the cache after confirmation. It refuses while a refresh runs.
 
-- **The harness's own words.** Every one of these agents sends its instructions, its permission
-  rules, and the environment to the model as a turn spoken by the user, because to the model that is
-  what they are. Indexing them would put the same AGENTS.md in every conversation on the machine, and
-  a search for anything in it would answer with the whole machine.
-- **The reasoning.** The model's thinking is in all four, it is longer than what it said, and it is
-  not anything anybody said to anybody.
-- **The pictures.** A tool's output can carry an image as base64, which is not text and is enormous.
-- **The subagents, by default.** A subagent's turns are marked, and a search leaves them out unless
-  it is asked for them with `sub: true`. There are a great many of them and they are rarely what a
-  person means.
+The page shows refresh progress and errors. Status updates preserve unsaved edits.
+If a connection fails after a daemon restart, reload the page.
 
-## Agy, in particular
+## Storage and refreshes
 
-Agy keeps each turn as a protobuf message in a blob, and nothing on this machine describes that
-message: there is no `.proto` file and no generated code. What the daemon reads was worked out from
-the bytes, and the field numbers, and how each was settled, are in `src/source/agy.rs` beside the
-reader. A field that is not in that table is skipped rather than guessed at, so a later Agy adding a
-field costs nothing, and the two fields that carry what was said are read by number.
+| Data | Default path |
+|---|---|
+| Source settings | `~/.config/mcp-history/clients.json` |
+| Search index | `~/.cache/mcp-history/index.sqlite` |
+| Optional service environment | `~/.config/mcp-history/env` |
+
+Settings follow `XDG_CONFIG_HOME`; the index follows `XDG_CACHE_HOME`.
+The systemd environment file stays at the default path above.
+The index directory has mode `0700`, and the index file has mode `0600`.
+Only the owner can read the cached conversations.
+
+A refresh starts when the daemon starts. Further refreshes happen when you call `refresh` or select **Read what is new**.
+There is no periodic refresh. A large initial index can take several minutes; searches can use completed entries during the refresh.
+
+Each changed conversation replaces its old entries in one transaction.
+Change markers include source paths, transcript files, and timestamps. Agy markers also track its SQLite write-ahead log.
+A conversation split across continuation files has one index entry with the turns from those files.
+`read_chat` reads current files, so it can include turns that a search has not indexed yet.
+
+An unreadable store keeps its previous search results and reports an error.
+A successful scan removes conversations that no longer exist. An empty source path removes that client's results on refresh.
+Malformed settings report an error instead of clearing the index.
+
+Use **Throw the index away** if the cache needs rebuilding, then select **Read what is new**.
+Deleting the index does not delete source conversations. Search alone does not rebuild it.
+
+## Reader limits
+
+Claude Code and Codex readers remove recognized harness instructions from user turns.
+The readers omit model reasoning and image payloads. They retain tool calls and text output.
+Format changes in a client can require changes to its reader.
+
+The OpenCode reader requires `session_v2` and `session_message`. It reports an error for older database schemas.
+The Agy reader uses observed protobuf fields, documented in [src/source/agy.rs](src/source/agy.rs).
+Unknown fields are skipped.
+
+## Tests
+
+Tests create synthetic client stores and start an isolated daemon. They do not read your saved conversations.
+
+```sh
+cargo test -p history
+cargo test -p history --features modern
+cd ui
+bun run check
+bun test history/panel.test.ts
+```

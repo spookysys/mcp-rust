@@ -1,10 +1,7 @@
 //! The search index: what was said, where, and when, in one SQLite file that can be thrown away.
 //!
-//! Every conversation this daemon can read is on this machine already, in the client's own store. So
-//! the index holds no conversation of its own: it holds the turns, in a form that can be searched by
-//! term and ranked, and every row carries enough to point back at the turn it came from. Deleting
-//! this file loses a rebuild and nothing else, which is why it lives in the cache directory and why
-//! the daemon rebuilds it without asking when it is not there.
+//! The index caches text from client-owned stores. Each hit identifies its source conversation and turn.
+//! A refresh rebuilds missing entries; a search alone only opens the index.
 //!
 //! ```text
 //! session   one row per conversation: its client, its id, its name, where it ran, when, and the
@@ -22,12 +19,10 @@
 //! conversation, and answers from what is already in. A search that arrives before the first
 //! conversation has been read answers with nothing and says so, which is the truth.
 //!
-//! # What is not here
+//! # Reading current conversations
 //!
-//! The turns, not the conversations. A search hit names the conversation and the turn, and reading
-//! the whole of it back is `crate::work::read_chat`, which goes to the client's own store rather than
-//! to this one. That is what keeps the index honest: it can be wrong about nothing, because it is
-//! never the thing that answers with the words.
+//! Search excerpts come from the cache and can be older than the source.
+//! `crate::work::read_chat` reads current source files, including continuation files added since the last refresh.
 
 use std::collections::HashMap;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};

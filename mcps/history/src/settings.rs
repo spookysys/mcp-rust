@@ -11,7 +11,7 @@
 //! in the index, which is thrown away and rebuilt.
 //!
 //! Nothing looks for the stores on its own at read time. The guess in [`Client::candidates`] is made
-//! once, at install, and written down; from then on the answer is the one in this file. A daemon that
+//! once, at first start, and written down; from then on the answer is the one in this file. A daemon that
 //! silently changed its mind about where your history is would be a bad thing to find on a machine
 //! where a client has just been moved.
 
@@ -114,9 +114,8 @@ pub fn set(client: Client, path: Option<&str>, autodetect: Option<bool>) -> Resu
 /// Fill in the clients nobody has pointed anywhere, by looking where each one usually keeps its
 /// history.
 ///
-/// This runs once, at install, and never again: from then on the file says where everything is, and a
-/// person who moves a store changes it on the page rather than having the daemon quietly follow it.
-/// The `path` written for a client found nowhere is empty, and stays that way until somebody says.
+/// Detection runs when no settings file exists. Later starts use the saved paths.
+/// A client that detection cannot find gets an empty path until the person sets one.
 pub fn seed() -> Result<Vec<(Client, Option<String>)>, String> {
     let dir = directory()?;
     if mcp::store::load(&dir, FILE)?.is_some() {

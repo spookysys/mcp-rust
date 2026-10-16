@@ -5,7 +5,7 @@
 //!
 //! | client | where it keeps it | shape |
 //! |---|---|---|
-//! | OpenCode | `~/.local/share/opencode/opencode.db` | SQLite: a `session` row, `message` rows, `part` rows holding JSON |
+//! | OpenCode | `~/.local/share/opencode/opencode.db` | SQLite: `session_v2` and `session_message` rows |
 //! | Claude Code | `~/.claude/projects/<dir>/<id>.jsonl` | one JSON object per line, one file per session |
 //! | Codex | `~/.codex/sessions/<year>/<month>/<day>/rollout-*.jsonl` | the same, with a `session_meta` line first |
 //! | Agy | `~/.gemini/antigravity-cli/conversations/<id>.db` | SQLite, with each turn a protobuf message |
@@ -20,9 +20,9 @@
 //!
 //! - **Nothing writes.** These are other programs' files, open read-only, and a daemon that open a
 //!   second process's database for writing would be a surprising thing to find on your machine.
-//! - **A conversation is re-read whole, or not at all.** The sources append and never rewrite a line,
-//!   but a session is small enough to read again, and reading it whole is what makes a partially
-//!   written file impossible to half-index. What says whether to read it again is [`Found::stamp`].
+//! - **Refreshes replace complete indexed conversations.** A changed source is read again before its index rows are replaced.
+//!   JSONL readers skip malformed lines, including an incomplete final line. A later refresh reads new completed lines.
+//!   [`Found::stamp`] determines whether a conversation needs another read.
 
 pub mod agy;
 pub mod claude;
