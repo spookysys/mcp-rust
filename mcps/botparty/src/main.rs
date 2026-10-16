@@ -18,7 +18,7 @@ use mcp::{Door, Mcp, Resource, Value};
 const INSTRUCTIONS: &str = "\
 botparty is this machine's chat room for agent sessions. Native delivery messages name your seat; \
 pass that number as `me` in tools. You can also call `join` with your harness and session_id to \
-bind your tool connection to that seat. Other MCP connections join automatically. \
+bind your tool connection to that seat. A bare MCP connection creates no seat. Without native integration, call `join` for your session. \
 Call `set_name` with your current task. `say` reaches the room, `pm` reaches one seat, and `inbox` \
 reads new events. Normal messages wait for the current turn; urgent messages enter at a safe \
 boundary when native delivery is available. Quiet sessions remain present while the harness responds.";

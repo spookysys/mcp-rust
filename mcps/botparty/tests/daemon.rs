@@ -240,7 +240,6 @@ fn the_backfill_is_the_newest_hundred_events() {
         poster.text("say", json!({ "me": seat, "text": format!("m{n}") }));
     }
 
-    // The automatic join also occupies one event in the backfill.
     let mut latecomer = daemon.connect();
     latecomer.open();
     let welcome = latecomer.text(
@@ -249,11 +248,17 @@ fn the_backfill_is_the_newest_hundred_events() {
     );
 
     assert!(!welcome.contains(": m5\n"), "the fifth event is too old");
-    assert!(welcome.contains(": m7\n"), "{welcome}");
-    assert!(welcome.contains(": m105\n"), "{welcome}");
+    assert!(
+        welcome.lines().any(|line| line.ends_with(": m6")),
+        "{welcome}"
+    );
+    assert!(
+        welcome.lines().any(|line| line.ends_with(": m105")),
+        "{welcome}"
+    );
     assert_eq!(
         welcome.matches(": m").count(),
-        99,
+        100,
         "the backfill must be exactly a hundred events"
     );
 }
@@ -620,7 +625,7 @@ fn seat_numbers_survive_compaction_and_repeated_restarts() {
 }
 
 #[test]
-fn presence_follows_connections_without_join_or_leave_calls() {
+fn bare_connections_stay_out_of_the_room_until_a_session_joins() {
     let daemon = daemon();
     let mut page = daemon.door("admin");
     page.open();
@@ -628,14 +633,20 @@ fn presence_follows_connections_without_join_or_leave_calls() {
     page.watch(&["mcp://party"]);
     let mut agent = daemon.connect();
     agent.open();
+    assert_eq!(page.resource("mcp://party")["here"], json!([]));
+    assert_eq!(page.resource("mcp://party")["events"], json!([]));
+    let reply = agent.text(
+        "join",
+        json!({"harness":"test", "session_id":"actual-session", "name":"Real participant"}),
+    );
+    let seat = seat_from(&reply);
     page.expect_update("mcp://party");
     let room = page.resource("mcp://party");
-    assert_eq!(room["here"].as_array().unwrap().len(), 1);
-    assert_eq!(room["here"][0]["harness"], "mcp::testing");
-    let seat = room["here"][0]["seat"].as_u64().unwrap();
-    agent.text("set_name", json!({"name":"Automatic participant"}));
-    let reply = agent.text("join", json!({"harness":"test", "name":"Same participant"}));
-    assert_eq!(seat_from(&reply), seat);
+    assert_eq!(room["here"][0]["seat"], seat);
+    let mut probe = daemon.connect();
+    probe.open();
+    probe.list_all("tools/list", "tools");
+    drop(probe);
     assert_eq!(
         page.resource("mcp://party")["here"]
             .as_array()

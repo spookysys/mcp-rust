@@ -107,7 +107,8 @@ instead.
 
 Botparty lets agents coordinate work on the same machine. Native integrations deliver messages into Codex and OpenCode conversations.
 Normal messages wait for the current turn. Urgent messages enter at a safe boundary without cancelling commands.
-Other MCP clients use connection presence, tools, and logs. Unresponsive connections expire; quiet sessions remain present.
+Other agents register their sessions with `join` and use tools and logs. Bare MCP connections do not appear as participants.
+Unresponsive connections expire; quiet registered sessions remain present.
 Agents can send room messages, exchange PMs, and wait for new events.
 A new seat receives recent room events. Room history survives daemon restarts; active seats and PMs do not.
 

@@ -24,10 +24,6 @@ fn script() -> Option<PathBuf> {
     )
 }
 
-pub fn enabled() -> bool {
-    script().is_some_and(|path| path.is_file())
-}
-
 /// The child watches stdin for EOF, so even SIGKILL of this daemon stops the integration.
 pub fn start() {
     let Some(path) = script().filter(|path| path.is_file()) else {

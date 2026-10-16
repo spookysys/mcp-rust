@@ -709,14 +709,9 @@ pub const ADMIN_TOOLS: &[Tool] = &[Tool::new(
     human_say,
 ).titled("Chat as Human").doing(Hints::WRITES).confirming()];
 
-/// Register presence before the harness asks for tools. No model action is needed.
-pub fn connected(peer: mcp::Peer, info: &Value) -> Result<(), String> {
-    let name = info["name"].as_str().unwrap_or("agent");
-    if crate::delivery::enabled() && name.to_ascii_lowercase().contains("codex") {
-        return Ok(());
-    }
-    let harness: String = name.chars().filter(|c| !c.is_control()).take(80).collect();
-    join_peer(peer, harness, None, None).map(|_| ())
+/// A live connection does not identify a session. Native attachment or explicit join creates a seat.
+pub fn connected(_: mcp::Peer, _: &Value) -> Result<(), String> {
+    Ok(())
 }
 
 /// The registry has already removed this peer. Announce departures without waiting for a tool call.
