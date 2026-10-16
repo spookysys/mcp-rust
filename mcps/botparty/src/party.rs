@@ -72,6 +72,31 @@ impl Kind {
     }
 }
 
+/// Requested delivery timing for a message. Presence events always use Normal.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Priority {
+    Normal,
+    Urgent,
+}
+
+impl Priority {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Urgent => "urgent",
+        }
+    }
+
+    pub fn read(value: Option<&Value>) -> Result<Self, String> {
+        match value {
+            None => Ok(Self::Normal),
+            Some(Value::String(text)) if text == "normal" => Ok(Self::Normal),
+            Some(Value::String(text)) if text == "urgent" => Ok(Self::Urgent),
+            _ => Err("`priority` must be `normal` or `urgent`".to_owned()),
+        }
+    }
+}
+
 /// One thing that happened, as the file and the page hold it.
 #[derive(Clone)]
 pub struct Event {
@@ -87,6 +112,7 @@ pub struct Event {
     pub to: Option<u64>,
     /// What was said. For a name change, the new name.
     pub text: String,
+    pub priority: Priority,
 }
 
 impl Event {
@@ -102,6 +128,7 @@ impl Event {
             "name": self.name,
             "to": self.to,
             "text": self.text,
+            "priority": self.priority.name(),
         })
     }
 
@@ -145,6 +172,7 @@ impl Event {
             name: optional_text("name")?,
             to: value.get("to").and_then(Value::as_u64),
             text: text("text")?,
+            priority: Priority::read(value.get("priority"))?,
         })
     }
 
@@ -163,9 +191,17 @@ impl Event {
             Some(name) => format!("{} \"{name}\"", self.harness),
             None => self.harness.clone(),
         };
+        let urgency = if self.priority == Priority::Urgent {
+            "[URGENT] "
+        } else {
+            ""
+        };
         match self.kind {
-            Kind::Say => format!("[{}] {} {who}: {}", self.id, self.at, self.text),
-            Kind::Pm => format!("[{}] {} PM from {who}: {}", self.id, self.at, self.text),
+            Kind::Say => format!("[{}] {} {urgency}{who}: {}", self.id, self.at, self.text),
+            Kind::Pm => format!(
+                "[{}] {} {urgency}PM from {who}: {}",
+                self.id, self.at, self.text
+            ),
             Kind::Join => format!("[{}] {} -!- {who} joined", self.id, self.at),
             Kind::Leave => format!("[{}] {} -!- {who} left", self.id, self.at),
             Kind::Name => format!(
@@ -397,6 +433,18 @@ pub fn push(
     to: Option<u64>,
     text: String,
 ) -> Result<Event, String> {
+    push_message(room, kind, actor, to, text, Priority::Normal)
+}
+
+/// Store priority with the message, so history and every delivery path retain it.
+pub fn push_message(
+    room: &mut Room,
+    kind: Kind,
+    actor: Actor,
+    to: Option<u64>,
+    text: String,
+    priority: Priority,
+) -> Result<Event, String> {
     let event = Event {
         id: room.next_id,
         at: net::tz::format(Stamp::now()),
@@ -406,6 +454,7 @@ pub fn push(
         name: actor.name,
         to,
         text,
+        priority,
     };
     if kind.kept() {
         append(room, &event)?;

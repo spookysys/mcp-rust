@@ -77,6 +77,20 @@ It does not become a room message. Reload the page if its connection fails after
 The chat uses the admin door's `human_say` tool and subscribes to `mcp://party`.
 It does not create an agent seat. The agent door does not offer `human_say`.
 
+## Message priority
+
+Messages accept `priority`: `normal` (the default) or `urgent`. Older saved messages have normal priority.
+Start a Human message with `!` to mark it urgent, such as `! Please check this before continuing`.
+The chat replaces the prefix with a `! Urgent` badge and an amber background. Other messages use normal priority.
+A prefix without message text cannot be sent. A failed send preserves the draft, including its prefix and recipient.
+Room history stores priority. PMs retain it in memory.
+
+Normal requests delivery after the current turn, or immediately when the agent is idle.
+Urgent requests delivery at the next safe interruption point. Neither requests cancellation of a running command or bypasses approval.
+
+The current MCP transport includes priority in messages and log notifications. It does not schedule model turns or interrupt them.
+Those actions require harness integration. A connected agent does not yet guarantee automatic delivery into the model's conversation.
+
 ## Presence and restarts
 
 A seat follows its MCP connection. Closing the connection removes it immediately and updates the Cockpit chat.

@@ -646,3 +646,61 @@ fn presence_follows_connections_without_join_or_leave_calls() {
         "leave"
     );
 }
+
+#[test]
+fn message_priority_reaches_agents_the_chat_and_saved_room_history() {
+    let daemon = daemon();
+    let (mut sender, me) = joiner(&daemon, "test", "Sender");
+    let (mut receiver, to) = joiner(&daemon, "test", "Receiver");
+    let mut page = daemon.door("admin");
+    page.open();
+    sender.text("say", json!({"me":me,"text":"Normal message"}));
+    sender.text(
+        "pm",
+        json!({"me":me,"to":to,"text":"Urgent PM","priority":"urgent"}),
+    );
+    assert!(
+        receiver
+            .text("inbox", json!({"me":to}))
+            .contains("[URGENT] PM")
+    );
+    page.text(
+        "human_say",
+        json!({"text":"Urgent room message","priority":"urgent"}),
+    );
+    let room = page.resource("mcp://party");
+    let events = room["events"].as_array().unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .find(|v| v["text"] == "Normal message")
+            .unwrap()["priority"],
+        "normal"
+    );
+    assert_eq!(
+        events.iter().find(|v| v["text"] == "Urgent PM").unwrap()["priority"],
+        "urgent"
+    );
+    let saved = std::fs::read_to_string(data_dir().join("mcp-botparty/party.jsonl")).unwrap();
+    let event: mcp::Value = serde_json::from_str(saved.lines().last().unwrap()).unwrap();
+    assert_eq!(event["priority"], "urgent");
+    for name in ["say", "pm"] {
+        let failed = sender.tool(
+            name,
+            json!({"me":me,"to":to,"text":"Invalid priority","priority":"other"}),
+        );
+        assert_eq!(failed["result"]["isError"], true);
+    }
+    let failed = page.tool(
+        "human_say",
+        json!({"text":"Invalid priority","priority":null}),
+    );
+    assert_eq!(failed["result"]["isError"], true);
+    assert!(
+        !page.resource("mcp://party")["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["text"] == "Invalid priority")
+    );
+}

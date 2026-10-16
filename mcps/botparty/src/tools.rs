@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use mcp::{Ctx, Hints, Out, Tool, Value, json};
 use net::Stamp;
 
-use crate::party::{self, Actor, Event, Kind, Room, Seat};
+use crate::party::{self, Actor, Event, Kind, Priority, Room, Seat};
 
 /// The schema of a tool that takes `me` and its own arguments besides.
 fn schema(properties: Value, required: &[&str]) -> Value {
@@ -200,12 +200,13 @@ fn join_peer(
 fn say(ctx: &Ctx) -> Result<Out, String> {
     let me = seat_id(ctx)?;
     let text = clean("text", ctx.str("text")?, 4096)?;
+    let priority = Priority::read(ctx.args.get("priority"))?;
 
     let mut room = party::room();
     let mut pushes = party::sweep(&mut room);
     let at = present(&room, me)?;
     let actor = room.seats[at].actor();
-    let event = party::push(&mut room, Kind::Say, actor, None, text)?;
+    let event = party::push_message(&mut room, Kind::Say, actor, None, text, priority)?;
     let unread = party::take_unread(&mut room, at);
     pushes.extend(party::announce(&room, &event, me));
     drop(room);
@@ -220,6 +221,7 @@ fn say(ctx: &Ctx) -> Result<Out, String> {
 fn pm(ctx: &Ctx) -> Result<Out, String> {
     let me = seat_id(ctx)?;
     let text = clean("text", ctx.str("text")?, 4096)?;
+    let priority = Priority::read(ctx.args.get("priority"))?;
 
     let mut room = party::room();
     let mut pushes = party::sweep(&mut room);
@@ -227,7 +229,7 @@ fn pm(ctx: &Ctx) -> Result<Out, String> {
     let to = target(&room, me, ctx.args.get("to"))?;
     let unread = party::take_unread(&mut room, at);
     let actor = room.seats[at].actor();
-    let event = party::push(&mut room, Kind::Pm, actor, Some(to), text)?;
+    let event = party::push_message(&mut room, Kind::Pm, actor, Some(to), text, priority)?;
     let who = if to == 0 {
         "Human".to_owned()
     } else {
@@ -507,7 +509,7 @@ pub const TOOLS: &[Tool] = &[
     Tool::new(
         "say",
         "Say something to every session in the room.",
-        || schema(json!({ "text": { "type": "string", "description": "What to say." } }), &["text"]),
+        || schema(json!({ "text": { "type": "string", "description": "What to say." }, "priority": priority_schema() }), &["text"]),
         say,
     )
     .titled("Say something")
@@ -523,6 +525,7 @@ pub const TOOLS: &[Tool] = &[
                         "description": "The recipient: its seat number or exact name. Use Human or 0 to reply to the Human.",
                     },
                     "text": { "type": "string", "description": "What to tell it." },
+                    "priority": priority_schema(),
                 }),
                 &["to", "text"],
             )
@@ -614,6 +617,7 @@ pub const TOOLS: &[Tool] = &[
 /// The page sends a room message or a PM with a fixed Human identity.
 fn human_say(ctx: &Ctx) -> Result<Out, String> {
     let text = clean("text", ctx.str("text")?, 4096)?;
+    let priority = Priority::read(ctx.args.get("priority"))?;
     let mut room = party::room();
     let mut pushes = party::sweep(&mut room);
     let to = ctx
@@ -627,7 +631,7 @@ fn human_say(ctx: &Ctx) -> Result<Out, String> {
         harness: "Human".to_owned(),
         name: None,
     };
-    let event = party::push(&mut room, kind, actor, to, text)?;
+    let event = party::push_message(&mut room, kind, actor, to, text, priority)?;
     pushes.extend(party::announce(&room, &event, 0));
     drop(room);
     for push in pushes {
@@ -645,6 +649,7 @@ pub const ADMIN_TOOLS: &[Tool] = &[Tool::new(
         "type": "object",
         "properties": {
             "text": { "type": "string", "minLength": 1, "maxLength": 4096 },
+            "priority": priority_schema(),
             "to": { "type": "integer", "minimum": 1, "description": "Optional recipient seat. Omit for the room." }
         },
         "required": ["text"],
@@ -669,4 +674,9 @@ pub fn disconnected(_: mcp::Peer) {
         push.send();
     }
     party::touched();
+}
+
+fn priority_schema() -> Value {
+    json!({ "type": "string", "enum": ["normal", "urgent"], "default": "normal",
+        "description": "Requested delivery timing: normal after the current turn; urgent at the next safe interruption point. Harness support determines delivery timing." })
 }

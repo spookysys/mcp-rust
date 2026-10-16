@@ -1,4 +1,5 @@
 import "./chat.css";
+import { message } from "./message.ts";
 import { el, fill } from "../libs/dom.ts";
 import { Mcp } from "../libs/mcp.ts";
 import { page } from "../libs/page.ts";
@@ -21,6 +22,7 @@ interface ChatEvent {
     name: string | null;
     to: number | null;
     text: string;
+    priority?: "normal" | "urgent";
 }
 
 interface Room {
@@ -39,13 +41,15 @@ function eventRow(event: ChatEvent, seats: Seat[]): HTMLElement {
         const target = event.to === 0 ? "Human"
             : `#${event.to}${recipient?.name ? ` ${recipient.name}` : ""}`;
         const destination = event.kind === "pm" ? ` -> ${target} (PM)` : "";
-        words = el("span", {}, el("strong", {}, `${who(event)}${destination}: `), event.text);
+        words = el("span", {},
+            ...(event.priority === "urgent" ? [el("span", { class: "chat-priority" }, "! Urgent ")] : []),
+            el("strong", {}, `${who(event)}${destination}: `), event.text);
     } else {
         const action = event.kind === "join" ? "joined" : event.kind === "leave" ? "left"
             : `is now called "${event.text}"`;
         words = `${who(event)} ${action}`;
     }
-    return el("li", { class: `chat-event ${event.kind}`, "data-event": event.id },
+    return el("li", { class: `chat-event ${event.kind}${event.priority === "urgent" ? " urgent" : ""}`, "data-event": event.id },
         el("time", { datetime: event.at, title: event.at }, event.at.slice(11, 19)), words);
 }
 
@@ -62,7 +66,7 @@ async function chat(): Promise<void> {
     const roster = el("ul", { class: "chat-roster" });
     const recipient = el("select", { id: "recipient", "aria-label": "Message recipient" },
         el("option", { value: "" }, "#room"));
-    const input = el("textarea", { rows: 2, maxlength: 4096, placeholder: "Message as Human...",
+    const input = el("textarea", { rows: 2, maxlength: 4096, placeholder: "Message as Human... Start with ! for urgent.",
         "aria-label": "Message as Human", required: true });
     const send = el("button", { type: "submit", disabled: true }, "Send");
     const error = el("p", { class: "chat-error", role: "alert", hidden: true });
@@ -75,7 +79,7 @@ async function chat(): Promise<void> {
         el("div", { class: "chat-body" }, log,
             el("aside", {}, el("h2", {}, "Here"), roster)),
         error, form,
-        el("footer", {}, "Recent 200 events. Enter sends; Shift+Enter adds a line."));
+        el("footer", {}, "Start with ! for urgent. Enter sends; Shift+Enter adds a line. Recent 200 events."));
     document.body.append(root);
     let room: Room = { here: [], events: [] };
     let mcp: Mcp;
@@ -115,14 +119,15 @@ async function chat(): Promise<void> {
     form.addEventListener("submit", async (event) => {
         event.preventDefault();
         if (sending || !mcp || !input.value.trim()) return;
-        const text = input.value;
+        const outgoing = message(input.value);
+        if (!outgoing.text) { fail("Write a message after !."); return; }
         sending = true;
         send.disabled = true;
         input.disabled = true;
         recipient.disabled = true;
         error.hidden = true;
         try {
-            const args: Record<string, unknown> = { text };
+            const args: Record<string, unknown> = { ...outgoing };
             if (recipient.value) args.to = Number(recipient.value);
             const result = await mcp.call("human_say", args);
             if (result.failed) throw new Error(result.text);
