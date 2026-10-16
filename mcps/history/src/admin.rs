@@ -17,7 +17,6 @@
 use mcp::{Ctx, Out, Value, json};
 use net::Stamp;
 
-use crate::index;
 use crate::settings;
 use crate::source::Client;
 
@@ -118,8 +117,11 @@ pub fn set_client(ctx: &Ctx) -> Result<Out, String> {
 }
 
 /// Throw the search index away, so that the next walk builds it again from the clients' own stores.
+///
+/// Refused while a read is running: see [`crate::work::forget_index`], which is where the rule lives,
+/// because the lock a read claims is the one that has to be held across this.
 pub fn forget_index(_: &Ctx) -> Result<Out, String> {
-    let said = index::forget()?;
+    let said = crate::work::forget_index()?;
     mcp::changed(mcp::STATUS);
     Ok(said.into())
 }

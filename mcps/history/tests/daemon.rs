@@ -20,8 +20,8 @@ use mcp::{Value, json};
 mod fixtures;
 
 use fixtures::{
-    AGY_ANSWERED, AGY_SAID, CLAUDE_ANSWERED, CLAUDE_SAID, CODEX_ANSWERED, CODEX_SAID, CODEX_SUB,
-    OPENCODE_ANSWERED, OPENCODE_SAID, Stores,
+    AGY_ANSWERED, AGY_SAID, CLAUDE_ANSWERED, CLAUDE_SAID, CODEX_ANSWERED, CODEX_CONTINUED,
+    CODEX_SAID, CODEX_SUB, OPENCODE_ANSWERED, OPENCODE_SAID, Stores,
 };
 
 /// A daemon, and the lock that makes this test the only one running.
@@ -521,6 +521,37 @@ fn an_empty_index_says_it_is_empty_rather_than_that_nothing_matched() {
     assert!(note.contains("Nothing has been indexed"), "{note}");
 }
 
+/// A conversation Codex continued lives in more than one file: the file after the first carries the
+/// same id and only the turns from where that one stopped. All of them are the conversation, so a
+/// search finds what was said in any of them and reading it shows all of it.
+///
+/// Both halves of this are the same bug. Reading each file as a conversation of its own put them in
+/// one row by id, so the row held whichever file was read last, and a search for something said in
+/// the other file found nothing. It also meant the conversation was read again on every walk, since
+/// each file was newer than the stamp the file before it had just been written under; that half is
+/// what `a_second_read_with_nothing_changed_finds_nothing_to_do` catches now that this conversation
+/// is in the fixture.
+#[test]
+fn a_conversation_continued_into_another_file_is_one_conversation() {
+    let alone = daemon();
+    let mut conn = alone.connect();
+    conn.open();
+    indexed(&mut conn);
+
+    for said in [CODEX_SAID, CODEX_CONTINUED] {
+        let found = hits(&mut conn, said, json!({ "client": "codex" }));
+        assert_eq!(found.len(), 1, "`{said}`: {found:?}");
+        assert_eq!(found[0]["session"], "01a00000-fixture", "`{said}`: {found:?}");
+    }
+
+    let read = conn.text(
+        "read_chat",
+        json!({ "client": "codex", "session": "01a00000-fixture", "chars": 400 }),
+    );
+    assert!(read.contains(CODEX_SAID), "{read}");
+    assert!(read.contains(CODEX_CONTINUED), "{read}");
+}
+
 // ---- which conversation it was --------------------------------------------------------------------
 
 /// The roll-up is the answer to "where did we talk about this": one row per conversation, with how
@@ -768,6 +799,33 @@ fn a_conversation_no_walk_has_read_can_still_be_carried_on_with() {
         said,
         "cd /home/you/work/app && claude --resume brand-new-fixture"
     );
+}
+
+/// Throwing the index away while a read is running is refused. A read that lost the index half way
+/// would fill the new file with the conversations it had left to do and leave the ones it had
+/// already done missing, and nothing would say so until the next read filled the gaps.
+///
+/// The store this uses has one conversation in it big enough that reading it takes a moment, which
+/// is what makes the window in the middle of a read wide enough to call into.
+#[test]
+fn throwing_the_index_away_while_a_read_is_running_is_refused() {
+    let alone = daemon();
+    alone.stores.a_long_read();
+    let mut reading = alone.connect();
+    reading.open();
+    let mut admin = alone.door("admin");
+    admin.open();
+
+    // Either the walk the daemon started with is still going, or this starts one: either way a read
+    // is running when the next line runs, and neither may have the index taken out from under it.
+    let started = reading.text("refresh", json!({ "wait": 0 }));
+    let reply = admin.tool("forget_index", json!({}));
+
+    assert_eq!(reply["result"]["isError"], true, "answered `{started}`, then {reply}");
+    let said = reply["result"]["content"][0]["text"]
+        .as_str()
+        .expect("a message");
+    assert!(said.contains("being read right now"), "{said}");
 }
 
 // ---- the index is a cache -------------------------------------------------------------------------

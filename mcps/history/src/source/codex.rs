@@ -17,13 +17,14 @@
 //! own, with `parent_thread_id` pointing at the conversation that started it. Those are marked, and
 //! they stay out of a search unless somebody asks for them.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::{Found, Message, Role, tidy, unix_at};
+use super::{Found, Message, Role, files_of, join_files, tidy, unix_at};
 
 /// How much of a conversation's start is read to learn what it is called, and enough of it to hold
 /// the first thing a person said. The first line alone can be larger than this: Codex writes its own
@@ -31,6 +32,17 @@ use super::{Found, Message, Role, tidy, unix_at};
 const HEAD: u64 = 512 * 1024;
 
 /// Every conversation under one `sessions` directory.
+///
+/// One conversation can be more than one file. Codex starts a new file when a session is continued
+/// after a compaction: the new one carries the same id, names the file it continues in `history_base`,
+/// and holds only the turns from where that one stopped. So the files are gathered by id, and what
+/// comes back is one conversation per id whose turns are the turns of all of them.
+///
+/// Reading them as conversations of their own was wrong twice over. The index row for an id was
+/// written once per file, so it ended up holding whichever file was read last: a search saw part of
+/// the conversation and missed the rest, and which part depended on the order the filesystem listed
+/// them in. And every file was newer than the stamp it had just been written under, so the whole
+/// conversation - some of them thousands of turns - was read and tokenised again on every walk.
 pub(super) fn sessions(root: &Path) -> Result<Vec<Found>, String> {
     if !root.is_dir() {
         return Err(format!("{} is not there", root.display()));
@@ -48,49 +60,133 @@ pub(super) fn sessions(root: &Path) -> Result<Vec<Found>, String> {
             }
         }
     }
+    // A file's name begins with the time it was started, so sorting by name puts a conversation's
+    // files in the order their turns happened.
+    files.sort();
 
-    let mut found = Vec::new();
+    let mut held: BTreeMap<String, Vec<Part>> = BTreeMap::new();
     for path in files {
-        let Some(meta) = first_event(&path) else {
+        let Some(part) = Part::of(&path) else {
             // A file with no `session_meta` is not a conversation: it failed before it began. Its
             // name would say nothing about what it was, so it is left out rather than guessed at.
             continue;
         };
+        held.entry(part.id.clone()).or_default().push(part);
+    }
+
+    let mut found = Vec::new();
+    for (id, parts) in held {
+        let first = &parts[0];
+        let when = first.when;
+        found.push(Found {
+            id,
+            // The opening file is where the conversation started, so it is where the first thing
+            // somebody asked is. The files after it continue from part way through.
+            title: first.asked.clone(),
+            dir: first.cwd.clone(),
+            // A thread started inside another one says which one. That is what a subagent is here,
+            // and a continuation is the same conversation rather than one of those.
+            sub: parts.iter().any(|part| part.sub),
+            started: when,
+            updated: parts.iter().map(|part| part.modified).max().unwrap_or(when),
+            stamp: parts.iter().map(Part::stamp).collect::<Vec<_>>().join(","),
+            key: join_files(parts.iter().map(|part| part.path.to_string_lossy().into_owned())),
+        });
+    }
+    Ok(found)
+}
+
+/// One file of a conversation, and what stands in the index for it.
+struct Part {
+    path: PathBuf,
+    id: String,
+    /// The directory the file says the session ran in.
+    cwd: String,
+    /// When the session started, from the file's own opening line.
+    when: i64,
+    /// When the file was last written, and how big it is. Together, what says it has changed.
+    modified: i64,
+    len: u64,
+    /// Whether this file belongs to an agent that was started inside another conversation.
+    sub: bool,
+    /// The opening words of the first thing somebody asked, which is what a Codex conversation is
+    /// called: it never names one.
+    asked: String,
+}
+
+impl Part {
+    /// Read one file's opening, and the size of the file it opened.
+    ///
+    /// One pass, because there is one file and two things wanted from its start. Codex writes its
+    /// own instructions into the first line of every session, so this line alone can be half a
+    /// megabyte, and reading the file twice to learn two things about it doubled the cost of asking
+    /// whether anything had changed.
+    fn of(path: &Path) -> Option<Part> {
+        let file = fs::File::open(path).ok()?;
+        let mut meta: Option<Value> = None;
+        let mut asked = String::new();
+        for line in BufReader::new(file.take(HEAD)).lines().map_while(Result::ok) {
+            let Ok(value) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if meta.is_none() {
+                if value["type"] != "session_meta" {
+                    return None;
+                }
+                meta = Some(value);
+                continue;
+            }
+            if !asked.is_empty() {
+                break;
+            }
+            if value["type"] == "response_item"
+                && value["payload"]["type"] == "message"
+                && value["payload"]["role"] == "user"
+                && let Some(text) = spoken(&text_of(&value["payload"]["content"]))
+            {
+                asked = text.replace('\n', " ").chars().take(80).collect();
+            }
+        }
+        let meta = meta?;
         let payload = &meta["payload"];
         let id = payload["id"]
             .as_str()
             .or_else(|| payload["session_id"].as_str())
             .map(str::to_owned)
-            .or_else(|| id_from_name(&path))
+            .or_else(|| id_from_name(path))
             .unwrap_or_default();
         if id.is_empty() {
-            continue;
+            return None;
         }
         let when = payload["timestamp"]
             .as_str()
             .and_then(unix_at)
             .or_else(|| meta["timestamp"].as_str().and_then(unix_at))
             .unwrap_or(0);
-        let modified = fs::metadata(&path)
-            .and_then(|m| m.modified())
+        let written = fs::metadata(path).ok()?;
+        let modified = written
+            .modified()
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_secs() as i64)
             .unwrap_or(when);
-
-        found.push(Found {
+        Some(Part {
+            path: path.to_path_buf(),
             id,
-            title: first_question(&path),
-            dir: payload["cwd"].as_str().unwrap_or_default().to_owned(),
-            // A thread started inside another one says which one. That is what a subagent is here.
+            cwd: payload["cwd"].as_str().unwrap_or_default().to_owned(),
+            when,
+            modified,
+            len: written.len(),
             sub: payload["parent_thread_id"].as_str().is_some(),
-            started: when,
-            updated: modified.max(when),
-            stamp: format!("{}:{}", modified, when),
-            key: path.to_string_lossy().into_owned(),
-        });
+            asked,
+        })
     }
-    Ok(found)
+
+    /// What this file looks like now, for the change marker of the conversation it belongs to. Every
+    /// file of the conversation contributes, so a change to any of them is a change to all of it.
+    fn stamp(&self) -> String {
+        format!("{}-{}", self.len, self.modified)
+    }
 }
 
 /// The directories directly inside one, unsorted: the order a year's months are read in does not
@@ -113,59 +209,35 @@ fn id_from_name(path: &Path) -> Option<String> {
     (!rest.is_empty()).then(|| rest.to_owned())
 }
 
-/// The `session_meta` line, which is the first one.
-fn first_event(path: &Path) -> Option<Value> {
-    let file = fs::File::open(path).ok()?;
-    let mut line = String::new();
-    BufReader::new(file.take(8 * 1024 * 1024))
-        .read_line(&mut line)
-        .ok()?;
-    let value: Value = serde_json::from_str(&line).ok()?;
-    (value["type"] == "session_meta").then_some(value)
-}
-
 /// A turn whose text is the harness talking to the model rather than a person, or what is left of
 /// one once the harness's own blocks are cut away.
 ///
 /// Codex writes its instructions, its permission rules, the environment, its plugin list, and the
-/// person's own shell output as turns spoken by the user. A search for anything here must not find
-/// the same AGENTS.md in four hundred conversations, and the first one of these in a conversation is
-/// not what the conversation is about.
+/// person's own shell output as turns spoken by the user. A search must not find the same AGENTS.md
+/// in four hundred conversations, and the first of those in a conversation is not what the
+/// conversation is about.
 fn spoken(text: &str) -> Option<String> {
     super::as_a_person(text)
 }
 
-/// The opening words of the first thing somebody asked, which is what a Codex conversation is called:
-/// it never names one.
-fn first_question(path: &Path) -> String {
-    let Ok(file) = fs::File::open(path) else {
-        return String::new();
-    };
-    for line in BufReader::new(file.take(HEAD)).lines().map_while(Result::ok) {
-        let Ok(value) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        let payload = &value["payload"];
-        if value["type"] != "response_item" || payload["type"] != "message" {
-            continue;
-        }
-        if payload["role"] != "user" {
-            continue;
-        }
-        let Some(text) = spoken(&text_of(&payload["content"])) else {
-            continue;
-        };
-        return text.replace('\n', " ").chars().take(80).collect();
+/// Every turn of one conversation, in the order it happened.
+///
+/// A conversation can be several files, and they are in the order their turns happened, so reading
+/// them one after another is reading the conversation. A turn is repeated at the boundary between
+/// two of them - the file that continues repeats the last thing the one before it recorded - and
+/// that repeated turn is the compaction record, which is not a turn and is skipped anyway.
+pub(super) fn messages(_root: &Path, session: &Found) -> Result<Vec<Message>, String> {
+    let mut messages = Vec::new();
+    for file in files_of(session) {
+        turns_in(Path::new(file), session, &mut messages)?;
     }
-    String::new()
+    Ok(messages)
 }
 
-/// Every turn of one conversation, in the order it happened.
-pub(super) fn messages(_root: &Path, session: &Found) -> Result<Vec<Message>, String> {
-    let path = PathBuf::from(&session.key);
-    let file = fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+/// Every turn in one file of a conversation, appended in the order the file has them.
+fn turns_in(path: &Path, session: &Found, messages: &mut Vec<Message>) -> Result<(), String> {
+    let file = fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
 
-    let mut messages = Vec::new();
     for line in BufReader::new(file).lines() {
         let line = line.map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let Ok(value) = serde_json::from_str::<Value>(&line) else {
@@ -226,7 +298,7 @@ pub(super) fn messages(_root: &Path, session: &Found) -> Result<Vec<Message>, St
             text: super::capped(text),
         });
     }
-    Ok(messages)
+    Ok(())
 }
 
 /// The text of a `content` or an `output`, which is a list of typed parts. The parts that are not

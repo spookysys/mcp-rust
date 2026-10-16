@@ -158,16 +158,46 @@ pub fn card() -> Value {
         out["trouble"] = json!(now.trouble);
     }
     drop(now);
+
+    let mut trouble: Vec<String> = Vec::new();
     match index::counts() {
         Ok(counts) => {
             out["turns"] = counts["turns"].clone();
             out["by_client"] = counts["by_client"].clone();
         }
-        Err(why) => {
-            out["problem"] = json!(why);
-        }
+        Err(why) => trouble.push(why),
+    }
+    // What the index takes on disk. A `stat`, so the card can say it as often as the page asks.
+    match index::on_disk() {
+        Ok(Some(bytes)) => out["on_disk"] = json!(index::readable(bytes)),
+        Ok(None) => out["on_disk"] = json!("none yet"),
+        Err(why) => trouble.push(why),
+    }
+    if !trouble.is_empty() {
+        out["problem"] = json!(trouble.join("; "));
     }
     out
+}
+
+/// Throw the index away, unless something is reading it.
+///
+/// The check and the wipe happen under one lock, and it is the same lock a read takes to claim
+/// itself before its first conversation. So either a read had already begun and this refuses, or
+/// this wipes first and the read that starts afterwards begins from an empty index. The index is
+/// never taken out from under a read: a read that lost it half way would fill the new file with the
+/// conversations it had left to do, leaving the ones it had already done missing, and nothing would
+/// say so until the next read filled the gaps.
+pub fn forget_index() -> Result<String, String> {
+    let now = progress();
+    if now.running {
+        return Err(format!(
+            "the index is being read right now ({}). Throwing it away would leave that read writing \
+             into an index that no longer holds what it has already done. Wait for it to finish, or \
+             read what it has so far.",
+            now.saying
+        ));
+    }
+    index::forget()
 }
 
 // ---- the tools -------------------------------------------------------------------------------------

@@ -35,6 +35,9 @@ pub const AGY_SAID: &str = "which tile palette should the level use";
 pub const AGY_ANSWERED: &str = "the dawn palette, for the first three levels";
 /// A phrase in a Codex turn from a subagent, which a search must not find unless it is asked.
 pub const CODEX_SUB: &str = "guardian review of the proposed action";
+/// A phrase in the second file of a Codex conversation that was continued, which is the same
+/// conversation as the one the first file holds.
+pub const CODEX_CONTINUED: &str = "and after the compaction, does the save survive a brown-out";
 
 /// The directory each client is pointed at, as `clients.json` records it.
 impl Stores {
@@ -306,6 +309,36 @@ impl Stores {
             })),
         );
 
+        // What a compaction leaves behind: the conversation continued into a second file, carrying
+        // the same id, naming the file it continues in `history_base`, and holding only the turns
+        // from where that one stopped. The two files are one conversation.
+        fs::write(
+            at.join("rollout-2026-10-03T09-00-00-01a00000-fixture_01a00003-fixture.jsonl"),
+            [
+                json_line(&json!({
+                    "timestamp": "2026-10-03T09:00:00.000Z", "type": "session_meta",
+                    "payload": {
+                        "id": "01a00000-fixture", "session_id": "01a00000-fixture",
+                        "timestamp": "2026-10-03T09:00:00.000Z", "cwd": "/home/you/work/cart",
+                        "thread_source": "user",
+                        "history_base": {
+                            "thread_id": "01a00000-fixture",
+                            "end_ordinal_exclusive": 6,
+                            "end_byte_offset": 4096,
+                        },
+                    },
+                })),
+                json_line(&json!({
+                    "timestamp": "2026-10-03T09:00:01.000Z", "type": "response_item",
+                    "payload": { "type": "message", "role": "user", "content": [
+                        { "type": "input_text", "text": CODEX_CONTINUED },
+                    ] },
+                })),
+            ]
+            .join("\n"),
+        )
+        .expect("a transcript");
+
         // A subagent of that conversation: its own file, pointing at the one that started it. What
         // is in it must not be found by an ordinary search.
         fs::write(
@@ -328,6 +361,40 @@ impl Stores {
                 })),
             ]
             .join("\n"),
+        )
+        .expect("a transcript");
+    }
+
+    /// One more Codex conversation, large enough that reading it takes long enough to be caught.
+    ///
+    /// A test about what happens while a read is running needs a read that is still running a moment
+    /// later, and every conversation above this line is read in under a millisecond.
+    pub fn a_long_read(&self) {
+        let at = self.codex_dir().join("2026/10/05");
+        fs::create_dir_all(&at).expect("a directory");
+        let mut lines = vec![json_line(&json!({
+            "timestamp": "2026-10-05T08:00:00.000Z", "type": "session_meta",
+            "payload": {
+                "id": "01a00002-fixture", "session_id": "01a00002-fixture",
+                "timestamp": "2026-10-05T08:00:00.000Z", "cwd": "/home/you/work/big",
+                "thread_source": "user",
+            },
+        }))];
+        for turn in 0..40 {
+            let text = format!("turn {turn}: ") + &"the same long line again and again ".repeat(3000);
+            lines.push(json_line(&json!({
+                "timestamp": format!("2026-10-05T08:00:{turn:02}.000Z"),
+                "type": "response_item",
+                "payload": {
+                    "type": "custom_tool_call_output",
+                    "id": format!("ctco_big_{turn}"),
+                    "output": [{ "type": "input_text", "text": text }],
+                },
+            })));
+        }
+        fs::write(
+            at.join("rollout-2026-10-05T08-00-00-01a00002-fixture.jsonl"),
+            lines.join("\n"),
         )
         .expect("a transcript");
     }

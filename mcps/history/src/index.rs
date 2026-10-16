@@ -86,6 +86,37 @@ pub fn path() -> Result<PathBuf, String> {
     Ok(mcp::xdg::cache("history")?.join(FILE))
 }
 
+/// What the index takes on disk, or `None` when there is no file yet.
+///
+/// The whole file, free pages included: SQLite hands space back to a later write rather than to the
+/// filesystem, so a read that replaces a conversation reuses what the old one took. That is the
+/// number a person sees in a file manager, which is the one to show them.
+pub fn on_disk() -> Result<Option<u64>, String> {
+    let at = path()?;
+    match std::fs::metadata(&at) {
+        Ok(meta) => Ok(Some(meta.len())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("cannot measure {}: {e}", at.display())),
+    }
+}
+
+/// A size as a person reads one: `284 MB`, `1.4 GB`.
+///
+/// Powers of 1024 and the labels people use for them, which is what every file manager on this
+/// machine shows. One decimal above a gigabyte and none below it, because the second digit of a
+/// gigabyte is finer than anything a person does about it.
+pub fn readable(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * KB;
+    const GB: u64 = 1024 * MB;
+    match bytes {
+        n if n >= GB => format!("{:.1} GB", n as f64 / GB as f64),
+        n if n >= MB => format!("{} MB", n / MB),
+        n if n >= KB => format!("{} kB", n / KB),
+        n => format!("{n} bytes"),
+    }
+}
+
 /// Run something with the index, opening it first if this is the first time.
 ///
 /// The lock is taken for the whole of `work`, so keep the work short: one query, or one session's
@@ -614,6 +645,17 @@ fn expression(query: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The size is what a person reads, so the unit is one they use and the precision is one they
+    /// can act on.
+    #[test]
+    fn a_size_is_written_the_way_a_person_reads_one() {
+        assert_eq!(readable(0), "0 bytes");
+        assert_eq!(readable(900), "900 bytes");
+        assert_eq!(readable(4096), "4 kB");
+        assert_eq!(readable(298_708_992), "284 MB");
+        assert_eq!(readable(3_221_225_472), "3.0 GB");
+    }
 
     #[test]
     fn a_search_for_words_is_an_and_of_quoted_terms() {

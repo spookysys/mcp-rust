@@ -16,13 +16,14 @@
 //! subagent's turns are marked rather than left out: they are lines in the same file as the
 //! conversation that spawned them.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::{Found, Message, Role, tidy, unix_at};
+use super::{Found, Message, Role, files_of, join_files, tidy, unix_at};
 
 /// How much of a file's end is read for its title and its directory, and how much of its beginning
 /// when neither is there. A conversation can be hundreds of megabytes of tool output, and none of
@@ -31,6 +32,13 @@ const TAIL: u64 = 128 * 1024;
 const HEAD: u64 = 128 * 1024;
 
 /// Every conversation under one `projects` directory.
+///
+/// One conversation can be more than one file here too: Claude Code writes the conversation into the
+/// directory of the project it started in, and a session that was moved to another directory - which
+/// the client records as `relocatedCwd` - leaves a file in each. The files are gathered by the id
+/// they share, and the turns of the conversation are the turns of all of them, for the same two
+/// reasons as Codex above: half a conversation is not searchable, and a stamp that never settles
+/// means reading it again on every walk.
 pub(super) fn sessions(root: &Path) -> Result<Vec<Found>, String> {
     if !root.is_dir() {
         return Err(format!("{} is not there", root.display()));
@@ -55,23 +63,44 @@ pub(super) fn sessions(root: &Path) -> Result<Vec<Found>, String> {
         }
     }
 
-    let mut found = Vec::new();
+    let mut held: BTreeMap<String, Vec<Part>> = BTreeMap::new();
     for path in files {
         let Some(id) = path.file_stem().and_then(|s| s.to_str()).map(str::to_owned) else {
             continue;
         };
-        let meta = match fs::metadata(&path) {
-            Ok(meta) => meta,
-            Err(_) => continue,
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
         };
-        let when = meta
+        let modified = meta
             .modified()
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
+        held.entry(id).or_default().push(Part {
+            path,
+            len: meta.len(),
+            modified,
+        });
+    }
 
-        let (title, dir) = describe(&path, meta.len());
+    let mut found = Vec::new();
+    for (id, mut parts) in held {
+        // The file written last is the one the client is still writing into, so it is the one whose
+        // name and directory are current.
+        parts.sort_by_key(|part| part.modified);
+        let newest = parts.last().expect("a conversation has a file");
+        let (title, dir) = describe(&newest.path, newest.len);
+        let title = match title.is_empty() {
+            // A conversation the newest file never named may have been named in the file before it.
+            false => parts
+                .iter()
+                .rev()
+                .map(|part| describe(&part.path, part.len).0)
+                .find(|name| !name.is_empty())
+                .unwrap_or_default(),
+            true => title,
+        };
         found.push(Found {
             id,
             title,
@@ -79,24 +108,40 @@ pub(super) fn sessions(root: &Path) -> Result<Vec<Found>, String> {
             // Whether a conversation is a subagent's is decided by the turns read out of it: a file
             // whose every line is a sidechain is one, and most are not.
             sub: false,
-            started: when,
-            updated: when,
-            stamp: format!("{}:{}:{}", meta.len(), when, under_it(&path)),
-            key: path.to_string_lossy().into_owned(),
+            started: parts.iter().map(|part| part.modified).min().unwrap_or(0),
+            updated: newest.modified,
+            stamp: parts.iter().map(Part::stamp).collect::<Vec<_>>().join(","),
+            key: join_files(parts.iter().map(|part| part.path.to_string_lossy().into_owned())),
         });
     }
     Ok(found)
 }
 
-/// The subagent transcripts that belong to one conversation, in a stable order.
+/// One file of a conversation, and what stands in the index for it.
+struct Part {
+    path: PathBuf,
+    len: u64,
+    modified: i64,
+}
+
+impl Part {
+    /// What this file looks like now, for the change marker of the conversation it belongs to. The
+    /// subagent transcripts beside it are part of the same file's contribution, because a subagent's
+    /// turns are turns of this conversation.
+    fn stamp(&self) -> String {
+        format!("{}-{}-{}", self.len, self.modified, under_it(&self.path))
+    }
+}
+
+/// The subagent transcripts that belong to one conversation's file, in a stable order.
 ///
 /// Claude Code keeps a subagent's turns in files of its own, under
 /// `<session id>/subagents/agent-<id>.jsonl` beside the conversation that started it. They are the
 /// same conversation to a reader: a subagent was asked something in the middle of it and answered
 /// there, and a search that could not see that would be missing where a great deal of the work
 /// happened. Their turns are marked, and the search leaves marked turns out unless it is asked.
-fn subagent_files(session: &Found) -> Vec<PathBuf> {
-    let mut beside = PathBuf::from(&session.key);
+fn subagent_files(file: &Path) -> Vec<PathBuf> {
+    let mut beside = file.to_path_buf();
     beside.set_extension("");
     let dir = beside.join("subagents");
     let mut files: Vec<PathBuf> = fs::read_dir(&dir)
@@ -112,22 +157,11 @@ fn subagent_files(session: &Found) -> Vec<PathBuf> {
     files
 }
 
-/// What the subagent transcripts under one conversation look like now, for the change marker.
-fn under_it(path: &Path) -> String {
-    let mut beside = path.to_path_buf();
-    beside.set_extension("");
-    let dir = beside.join("subagents");
-    let mut files: Vec<PathBuf> = fs::read_dir(&dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|e| e == "jsonl"))
-        .collect();
-    files.sort();
-    files
+/// What the subagent transcripts beside one file look like now, for the change marker.
+fn under_it(file: &Path) -> String {
+    subagent_files(file)
         .iter()
-        .map(|file| match fs::metadata(file) {
+        .map(|sub| match fs::metadata(sub) {
             Ok(meta) => {
                 let when = meta
                     .modified()
@@ -284,14 +318,17 @@ fn read_chunk(path: &Path, size: u64, from_end: bool) -> Option<String> {
 
 /// Every turn of one conversation, in the order it happened.
 ///
-/// The conversation's own file comes first, and then each of its subagents' transcripts. The turns of
-/// both are merged by their times, so a subagent's answer lands where it happened rather than after
-/// the conversation it was working in.
+/// A conversation can be more than one file, and its subagent transcripts are more files again. All
+/// of them are merged by their times, so a subagent's answer lands where it happened rather than
+/// after the conversation it was working in.
 pub(super) fn messages(_root: &Path, session: &Found) -> Result<Vec<Message>, String> {
-    let path = PathBuf::from(&session.key);
-    let mut messages = turns_in(&path, session, false)?;
-    for file in subagent_files(session) {
-        messages.extend(turns_in(&file, session, true)?);
+    let mut messages = Vec::new();
+    for file in files_of(session) {
+        let file = PathBuf::from(file);
+        messages.extend(turns_in(&file, session, false)?);
+        for sub in subagent_files(&file) {
+            messages.extend(turns_in(&sub, session, true)?);
+        }
     }
     // Stable, so turns that share a second keep the order their files had them in.
     messages.sort_by_key(|message| message.at);

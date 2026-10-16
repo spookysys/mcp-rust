@@ -192,8 +192,13 @@ pub struct Found {
     /// own updated time, or the file's size and modification time. Equal stamps mean the messages in
     /// the index are still the ones on disk.
     pub stamp: String,
-    /// How the source opens this particular conversation, when an id is not enough: the file for the
-    /// two that keep one file per session. Empty when the id names it.
+    /// How the source opens this particular conversation, when an id is not enough: the files that
+    /// hold its turns, in the order they happened, one per line.
+    ///
+    /// Usually one file. Two of the four clients start a new file when a conversation is continued,
+    /// and the new one carries the same id and only the turns from where the last one stopped, so a
+    /// conversation's turns are the turns of every file that carries its id. The two clients that
+    /// keep a conversation in a database have nothing to name here.
     pub key: String,
 }
 
@@ -241,9 +246,18 @@ impl Role {
     }
 }
 
+/// The files that hold one conversation, in the order its turns happened.
+pub(crate) fn files_of(session: &Found) -> impl Iterator<Item = &str> {
+    session.key.split('\n').filter(|file| !file.is_empty())
+}
+
+/// The same list, joined for [`Found::key`].
+pub(crate) fn join_files(files: impl IntoIterator<Item = String>) -> String {
+    files.into_iter().collect::<Vec<_>>().join("\n")
+}
+
 /// Keep the head of something too long to keep whole, and say that it was cut.
-pub(crate) fn capped(text: String) -> String {
-    if text.len() <= LONGEST_TURN {
+pub(crate) fn capped(text: String) -> String {    if text.len() <= LONGEST_TURN {
         return text;
     }
     // Cut on a character boundary, so the result is still text a reader can show.
