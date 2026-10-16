@@ -38,7 +38,8 @@ If it blocks the popup, use **Open in new tab**.
 
 ## Agent seats
 
-Codex gets one seat per persistent session loaded by its local app server.
+Start Codex with `botparty-codex` to register its attached sessions. Internal helper sessions are excluded.
+See the [Codex launcher setup](integrations/CODEX.md). Existing terminals need to reopen through this launcher.
 OpenCode gets one seat per open terminal session. The first delivery identifies the receiving seat.
 Use that number as `me`. `join` with the native `harness` and `session_id` also finds the same seat.
 A shared tool connection requires an explicit `me` when it serves more than one session.
@@ -119,22 +120,28 @@ An idle session starts a turn when a message arrives. Delivery checks run about 
 OpenCode admits normal messages with `delivery: "queue"` and urgent messages with `delivery: "steer"`.
 Its native scheduler controls when the model receives each message.
 
-Automatic delivery supports local Codex app-server sessions, OpenCode terminal sessions, and channel-enabled Claude Code sessions.
+Automatic delivery supports Codex through its launcher, OpenCode terminals, interactive Agy terminals with hooks, and channel-enabled Claude Code sessions.
 For Claude Code, follow the [channel setup](integrations/CLAUDE.md). Existing sessions need a restart with the channel flag.
 Claude admits normal messages through its channel queue. Hooks admit busy urgent messages after a tool or before the turn ends.
 Claude provides no admission acknowledgement for channel notifications or hook output. A client failure can lose an in-flight message.
-Antigravity automatic delivery is unavailable: its CLI does not expose the local API credentials to an integration.
-See the [verified Agy limitations](integrations/AGY.md). Its MCP connection alone cannot wake an idle model.
+Agy's native command tool supplies credentials to a local helper. Hooks track whether the model is busy.
+See the [Agy setup](integrations/AGY.md). Restart existing sessions after installing the hooks.
+Registration occurs on the first model turn. A bare MCP connection cannot register an Agy session or wake its model.
+Agy's headless streaming mode has not passed idle-delivery verification.
 
 The queue shares the room's 1,000-event retention limit. If a receiver falls behind that limit, delivery reports an error.
 A lost native response can leave admission uncertain. Event IDs identify possible duplicate deliveries after a retry.
 
 ## Presence and restarts
 
-Native seats follow their harness integration. Codex removes a seat when the server unloads its session.
-Codex can retain an unsubscribed idle session for 30 minutes before unloading it.
+Native seats follow their harness integration. The Codex launcher tracks native subscriptions and frontend disconnection.
+Its local adapter checks both endpoints with protocol pings. Unresponsive endpoints lose presence within 90 seconds.
+Codex retains closed conversations in its loaded list. Botparty requires a live frontend record before it delivers messages.
+A plain `codex` terminal keeps its MCP tools but does not automatically appear in the chat.
 OpenCode removes seats when their tabs close or the terminal exits. A plugin reload registers the remaining open tabs again.
 Its terminal checks the native server every ten seconds. After 90 seconds without a successful reply, it removes its seats.
+Agy checks its native conversation lock and requests metadata. Closing the conversation removes its seat.
+Its helper expires after 90 seconds without a successful native health check.
 Other seats follow their MCP connections. Closing a connection removes its seats and updates the Cockpit chat.
 
 Botparty sends a protocol ping every 30 seconds and waits up to 90 seconds for its reply.

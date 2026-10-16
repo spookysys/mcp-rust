@@ -1,5 +1,6 @@
 """Admission and retry tests. Native model tests live in tests/live_delivery.py."""
 import unittest
+from unittest.mock import patch
 from delivery import Bridge, Codex
 
 
@@ -27,6 +28,29 @@ class DeliveryTests(unittest.TestCase):
         self.codex = Codex.__new__(Codex)
         self.codex.rpc = FakeRpc()
         self.codex.announced = {}
+
+    def test_internal_agents_do_not_become_chat_participants(self):
+        threads = {
+            "root": {"source": "vscode", "ephemeral": False},
+            "child": {"source": {"subAgent": {"thread_spawn": {"parent_thread_id": "root"}}}, "ephemeral": False},
+            "review": {"source": {"subAgent": "review"}, "ephemeral": False},
+            "synthetic": {"source": "vscode", "ephemeral": True},
+        }
+        class DiscoveryRpc:
+            def call(self, method, params):
+                if method == "thread/loaded/list":
+                    return {"data": list(threads), "nextCursor": None}
+                assert params["includeTurns"] is False
+                return {"thread": dict(threads[params["threadId"]], modelProvider="openai", status={"type": "idle"})}
+        self.codex.rpc = DiscoveryRpc()
+        self.codex.include_ephemeral = False
+        self.codex.native_path = "/tmp/synthetic-native.sock"
+        with patch("codex_presence.attached_threads", return_value={"root", "child", "review"}):
+            self.assertEqual(self.codex.sessions(), {"root": "idle"})
+        with patch("codex_presence.attached_threads", return_value=set()):
+            self.assertEqual(self.codex.sessions(), {})
+        self.codex.include_ephemeral = True
+        self.assertEqual(self.codex.sessions(), {"root": "idle", "synthetic": "idle"})
 
     def test_busy_session_receives_urgent_but_keeps_normal_queued(self):
         accepted = self.codex.deliver("session", 4, [event(1, "normal"), event(2, "urgent")], "active")

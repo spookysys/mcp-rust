@@ -81,6 +81,7 @@ class Codex:
 
     def __init__(self, path, include_ephemeral=False):
         self.include_ephemeral = include_ephemeral
+        self.native_path = Path(path)
         self.announced = {}
         stream = socket.socket(socket.AF_UNIX)
         stream.settimeout(10)
@@ -93,10 +94,20 @@ class Codex:
 
     def sessions(self):
         result, cursor = {}, None
+        attached = None
+        if not self.include_ephemeral:
+            from codex_presence import attached_threads
+            attached = attached_threads(self.native_path)
         while True:
             page = self.rpc.call("thread/loaded/list", {"cursor": cursor})
             for session in page["data"]:
+                if attached is not None and session not in attached:
+                    continue
                 thread = self.rpc.call("thread/read", {"threadId": session, "includeTurns": False})["thread"]
+                # Internal agents share their parent's frontend and must not create extra participants.
+                source = thread.get("source")
+                if isinstance(source, dict) and "subAgent" in source:
+                    continue
                 # Keep only status. Names, previews, and source paths never enter Botparty.
                 if (self.include_ephemeral or not thread.get("ephemeral")) and thread.get("modelProvider") == "openai" and thread["status"]["type"] in ("idle", "active"):
                     result[session] = thread["status"]["type"]

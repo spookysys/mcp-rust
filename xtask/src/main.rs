@@ -271,7 +271,10 @@ impl Check {
 /// running onto the fresh build, build the Cockpit pages, and print the registration lines.
 fn install(chosen: &[String], ui: bool, modern: bool) -> Result<(), String> {
     if chosen.iter().any(|name| name == "botparty") {
-        run("python3", &["-c", "import websocket"])?;
+        run(
+            "python3",
+            &["-c", "import websocket; import websockets.asyncio.server"],
+        )?;
     }
     match modern {
         true => {
@@ -314,6 +317,8 @@ fn install(chosen: &[String], ui: bool, modern: bool) -> Result<(), String> {
             for (source, installed) in [
                 ("delivery.py", "botparty-delivery.py"),
                 ("claude.py", "botparty-claude.py"),
+                ("agy.py", "botparty-agy.py"),
+                ("codex_presence.py", "codex_presence.py"),
             ] {
                 place(
                     &crate_dir(name).join("integrations").join(source),
@@ -321,6 +326,26 @@ fn install(chosen: &[String], ui: bool, modern: bool) -> Result<(), String> {
                     0o644,
                 )?;
             }
+            let launcher = libexec().join("codex_presence.py");
+            fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755))
+                .map_err(|error| error.to_string())?;
+            fs::create_dir_all(&bin).map_err(|error| error.to_string())?;
+            let command = bin.join("botparty-codex");
+            match fs::symlink_metadata(&command) {
+                Ok(_) if fs::read_link(&command).ok().as_ref() == Some(&launcher) => {}
+                Ok(_) => {
+                    return Err(format!(
+                        "{} already exists and is not our launcher",
+                        command.display()
+                    ));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    std::os::unix::fs::symlink(&launcher, &command)
+                        .map_err(|error| error.to_string())?;
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+            println!("  {}", command.display());
             let plugin = libexec().join("botparty-opencode");
             fs::create_dir_all(&plugin).map_err(|error| error.to_string())?;
             for file in ["index.mjs", "tui.mjs", "package.json"] {
@@ -817,6 +842,15 @@ fn uninstall(chosen: &[String]) -> Result<(), String> {
         if name == "botparty" {
             remove(&libexec().join("botparty-delivery.py"));
             remove(&libexec().join("botparty-claude.py"));
+            remove(&libexec().join("botparty-agy.py"));
+            let launcher = libexec().join("codex_presence.py");
+            let bin =
+                std::env::var_os("XDG_BIN_HOME").map_or(home().join(".local/bin"), PathBuf::from);
+            let command = bin.join("botparty-codex");
+            if fs::read_link(&command).ok().as_ref() == Some(&launcher) {
+                remove(&command);
+            }
+            remove(&launcher);
             remove(&libexec().join("botparty-opencode"));
         }
         remove(&cockpit().join(name));

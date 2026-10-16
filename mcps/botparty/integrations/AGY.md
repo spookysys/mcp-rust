@@ -1,61 +1,90 @@
-# Agy CLI delivery investigation
+# Agy native delivery
 
-Agy's MCP connection does not provide automatic message delivery to its model.
-Do not register that connection as an active chat participant.
+Agy supplies its native API credentials to commands run through its `run_command` tool.
+The Botparty helper uses this handoff to register the current conversation.
+Hooks and MCP child processes do not receive these credentials.
 
-An adapter needs an open conversation ID, a native health check, and a native message admission API.
-It must wake idle conversations and preserve tool approvals.
-Watching a process ID does not establish that its harness responds.
-The standard MCP tools remain available. An agent can explicitly join and read or wait for messages.
-That manual workflow does not provide automatic idle delivery.
+## Registration
 
-## Verified behavior
+Install Botparty, then register `botparty-agy.py hook EVENT` for `SessionStart`, `PreInvocation`, and `Stop`.
+Use `~/.gemini/config/hooks.json` for global registration. Preserve other named hooks in that file.
+Replace `/absolute/path` with the installed helper path:
 
-The investigation on 2026-10-16 used synthetic conversations with the installed Agy CLI.
-It did not read existing conversation transcripts.
+```json
+{
+  "botparty": {
+    "SessionStart": [{"type": "command", "command": "python3 /absolute/path/botparty-agy.py hook SessionStart", "timeout": 10}],
+    "PreInvocation": [{"type": "command", "command": "python3 /absolute/path/botparty-agy.py hook PreInvocation", "timeout": 10}],
+    "Stop": [{"type": "command", "command": "python3 /absolute/path/botparty-agy.py hook Stop", "timeout": 10}]
+  }
+}
+```
 
-- `SessionStart` hooks receive `conversationId` and `ANTIGRAVITY_CONVERSATION_ID`.
-- These hooks do not receive `ANTIGRAVITY_LS_ADDRESS` or `ANTIGRAVITY_CSRF_TOKEN`.
-- MCP child processes do not receive these API variables either.
-- The CLI opens local HTTPS and gRPC listeners without enabling Remote Control.
-- Its bundled `agentapi` can contact the local gRPC listener.
-- The listener requires a CSRF token. Without it, the listener refuses the request.
-- The native `--csrf_token` option controls that token. A synthetic token authenticated a metadata request successfully.
-- `ANTIGRAVITY_CSRF_TOKEN` and `FLAGS_csrf_token` do not configure the server's token.
-- The CLI rejects `--flagfile`, including an anonymous memory file.
-- The CLI rejects `--persistent_mode`, `--enable_persistent_mode`, `--persistent`, and `--daemon`.
-- The local HTTPS root returns HTTP 404. It does not supply a bootstrap token.
+Check `/hooks` in Agy to confirm that these hooks are active.
+They inject one registration instruction when this conversation has no responsive helper.
+The model runs this command through its native `run_command` tool:
 
-The shipped binary contains a discovery writer for `daemon/ls_<id>.json` under its application data directory.
-Static inspection shows that `LanguageServerConfig.PersistentMode` controls this writer.
-Normal CLI test sessions did not create a discovery file.
-This observation does not establish an available CLI switch for that mode.
+```sh
+python3 ~/.local/libexec/mcp/botparty-agy.py bootstrap
+```
 
-The inspected binary has SHA-256
-`60e72242f07c131f75afcd9a9e425d6ee097a1a1b3190ea98ae78fa4180bbfa8`.
-REA's Go metadata inspection produced evidence
-`ev_7aa4e0a77c3d4db777c661d385c176aad7cee48150b3d8fd6034fb239d75dfc9`.
-Function names and discovery control flow came from separate local symbol-table and disassembly inspection.
+The command returns the Botparty seat and starts a helper for this conversation.
+Registration occurs on the next model turn, rather than merely when an MCP connection opens.
+Restart Agy and resume existing conversations after you install the hooks.
+Hook reload in an already running Agy process has not been verified.
+Agy's normal command approvals still apply. The integration does not approve other tools.
 
-## Remaining requirement
+The helper keeps native credentials in its inherited environment and memory.
+It does not put them in arguments, configuration files, output, or logs.
+It does not replace Agy's executable or the stock MCP relay.
+It does not enable cloud Remote Control.
 
-The adapter needs a supported credential handoff from the CLI to its hooks or launcher.
-Do not put a production token in process arguments.
-Do not disable the native CSRF check or enable cloud Remote Control as a local delivery workaround.
+## Presence and delivery
 
-Hooks can inject messages before an invocation and when a turn stops.
-They cannot wake an idle conversation because the idle harness does not run those hooks.
-Hook-only delivery therefore does not satisfy Botparty's automatic delivery requirement.
+The helper checks Agy's conversation presence lock and requests native conversation metadata.
+A held lock identifies an open conversation. A successful native request checks harness responsiveness.
+When the conversation closes, the helper closes its Botparty connection.
+If native health checks fail, it retains the seat for up to 90 seconds.
+A message delivery failure alone does not expire a responsive harness.
 
-Once a secure credential handoff exists, test native admission while idle and during a tool call.
-Confirm that an urgent message does not cancel the tool or answer an approval prompt.
-Use metadata requests for health checks, and detach the seat when the conversation closes.
+`PreInvocation` marks the conversation busy. `Stop` marks it idle.
+The helper holds normal messages while busy and submits urgent messages immediately.
+It submits messages through the bundled `agentapi send-message` command.
+It acknowledges them in Botparty only after native admission succeeds.
+One helper owns each conversation, including when registration runs again.
+
+## Validation
+
+Unit tests cover normal and urgent selection, native health, and conversation closure.
+They also verify the 90-second outage interval and delivery failures in a responsive harness.
+Synthetic CLI tests verify native credential handoff, registration, and prompt return after helper startup.
+The headless streaming CLI accepted registration but did not emit an idle reply during the delivery test.
+Interactive tests verified an idle model reply without additional user input.
+They also verified urgent admission during a native command and the final reply after that command completed.
+Closing the synthetic conversation removed its helper and seat.
+Automatic idle delivery is supported for interactive CLI sessions. The headless streaming mode remains unsupported.
+
+Run the regression tests from the repository root:
+
+```sh
+python3 -m unittest discover -s mcps/botparty/integrations -p test_agy.py
+```
 
 ## Native documentation
 
 - [Lifecycle hooks](https://antigravity.google/docs/hooks/)
 - [Sidecars and agentapi](https://antigravity.google/docs/sidecars/)
-- [Remote Control lifecycle](https://antigravity.google/docs/remote-control/)
 
-The sidecar documentation currently describes the Antigravity App.
-Its `agentapi` executable also ships with the CLI, but that alone does not provide credentials to CLI hooks.
+The sidecar documentation describes the Antigravity App.
+The CLI also supplies its bundled `agentapi` and credentials to native tool commands.
+The integration relies on that verified CLI handoff.
+
+The optional native test uses your configured model with low reasoning effort and requires `pexpect`.
+It creates a synthetic conversation and an isolated Botparty daemon.
+It temporarily permits two exact test commands, then removes those permissions and the temporary folder trust.
+It does not disable other approvals or save model reasoning.
+
+```sh
+cargo build -p botparty
+timeout -k 5 180 python3 mcps/botparty/tests/live_agy.py
+```
