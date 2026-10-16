@@ -605,6 +605,45 @@ fn find_chats_rolls_the_matches_up_per_conversation() {
     assert_eq!(unique.len(), sessions.len(), "a conversation came up twice");
 }
 
+#[test]
+fn conversation_clues_can_span_turns_but_obey_role_filters() {
+    let alone = daemon();
+    let mut conn = alone.connect();
+    conn.open();
+    indexed(&mut conn);
+
+    // The user mentions power; the assistant mentions the handler in a separate turn.
+    let answer = data(&conn.tool(
+        "find_chats",
+        json!({"query":"power handler", "client":"codex"}),
+    ));
+    let chats = answer["chats"].as_array().expect("chats");
+    assert_eq!(chats.len(), 1, "{answer}");
+    assert!(chats[0]["evidence"].as_array().unwrap().len() >= 2);
+    assert!(hits(&mut conn, "power handler", json!({"client":"codex"})).is_empty());
+    let filtered = data(&conn.tool(
+        "find_chats",
+        json!({"query":"power handler", "client":"codex", "role":"user"}),
+    ));
+    assert!(filtered["chats"].as_array().unwrap().is_empty());
+    for response in [&answer, &filtered] {
+        assert!(
+            response["coverage"]["scope"]
+                .as_str()
+                .unwrap()
+                .contains("ChatGPT web")
+        );
+        assert_eq!(response["coverage"]["refresh_running"], false);
+        assert_eq!(response["coverage"]["clients"].as_array().unwrap().len(), 4);
+        assert!(
+            response["coverage"]["refresh_errors"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
 /// A conversation the client never named is called by its opening words, which is what somebody
 /// remembers about it.
 #[test]

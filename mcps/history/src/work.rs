@@ -206,6 +206,46 @@ pub fn forget_index() -> Result<String, String> {
 
 // ---- the tools -------------------------------------------------------------------------------------
 
+/// Report coverage without reading source conversations or exposing their paths.
+fn coverage() -> Result<Value, String> {
+    let counts = index::counts()?;
+    let (settings, settings_error) = match settings::all() {
+        Ok(settings) => (settings, None),
+        Err(error) => (Vec::new(), Some(error)),
+    };
+    let clients: Vec<Value> = settings
+        .into_iter()
+        .map(|(client, setting)| {
+            let held = &counts["by_client"][client.name()];
+            json!({
+                "client": client.name(),
+                "configured": !setting.path.trim().is_empty(),
+                "source_exists": !setting.path.trim().is_empty() && Path::new(&setting.path).exists(),
+                "sessions": held["sessions"].as_u64().unwrap_or(0),
+                "turns": held["turns"].as_u64().unwrap_or(0),
+            })
+        })
+        .collect();
+    let now = progress();
+    let mut out = json!({
+        "scope": "Configured local agent histories only; ChatGPT web conversations are not included.",
+        "clients": clients,
+        "refresh_running": now.running,
+        "refresh_errors": now.trouble,
+    });
+    if now.at > 0 {
+        out[if now.running {
+            "refresh_started"
+        } else {
+            "refresh_finished"
+        }] = json!(stamp(now.at));
+    }
+    if let Some(error) = settings_error {
+        out["settings_error"] = json!(error);
+    }
+    Ok(out)
+}
+
 /// Look for something, and say which conversations it was said in.
 pub fn search(ctx: &Ctx) -> Result<Out, String> {
     let wanted = wanted(ctx)?;
@@ -217,6 +257,8 @@ pub fn search(ctx: &Ctx) -> Result<Out, String> {
         "query": query,
         "hits": shown,
         "shown": hits.len(),
+        "coverage": coverage()?,
+        "matching": "All words in the same turn; the last word can be a prefix.",
     });
     if hits.is_empty() {
         out["note"] = json!(empty_note()?);
@@ -224,14 +266,14 @@ pub fn search(ctx: &Ctx) -> Result<Out, String> {
     Ok(Out::Data(out))
 }
 
-/// Roll the same matches up per conversation: the answer to "where did we talk about this".
+/// Find conversations containing every clue, including clues from separate turns.
 pub fn find_chats(ctx: &Ctx) -> Result<Out, String> {
     let query = ctx.str("query")?;
     let mut wanted = wanted(ctx)?;
     // Every match is needed to count them, and the grouping below cuts the answer down anyway. What
     // is capped is the answer, not the reading.
     wanted.limit = 0;
-    let hits = index::search(query, &wanted)?;
+    let hits = index::find_chats(query, &wanted)?;
 
     let mut order: Vec<(String, String)> = Vec::new();
     let mut grouped: std::collections::HashMap<(String, String), Vec<&index::Hit>> =
@@ -258,6 +300,9 @@ pub fn find_chats(ctx: &Ctx) -> Result<Out, String> {
                 "matches": hits.len(),
                 "when": stamp(first.at),
                 "first match": first.snippet,
+                "evidence": hits.iter().take(6).map(|hit| json!({
+                    "turn": hit.ordinal, "role": hit.role, "excerpt": hit.snippet,
+                })).collect::<Vec<_>>(),
             })
         })
         .collect();
@@ -268,6 +313,9 @@ pub fn find_chats(ctx: &Ctx) -> Result<Out, String> {
         "query": query,
         "chats": chats.iter().take(asked).cloned().collect::<Vec<Value>>(),
         "matched": hits.len(),
+        "matched_chats": order.len(),
+        "coverage": coverage()?,
+        "matching": "All words in the same conversation, possibly in separate turns; the last word can be a prefix.",
     });
     if order.len() > asked {
         out["note"] = json!(format!(
@@ -276,7 +324,9 @@ pub fn find_chats(ctx: &Ctx) -> Result<Out, String> {
         ));
     }
     if hits.is_empty() {
-        out["note"] = json!(empty_note()?);
+        out["note"] = json!(
+            "No indexed conversation matched every clue. Try one distinctive word, remove guessed filters, or try another spelling. Check coverage before concluding the conversation is absent."
+        );
     }
     Ok(Out::Data(out))
 }

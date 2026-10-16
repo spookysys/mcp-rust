@@ -450,6 +450,40 @@ pub struct Wanted {
 /// Search every indexed turn.
 pub fn search(query: &str, wanted: &Wanted) -> Result<Vec<Hit>, String> {
     let match_expression = expression(query)?;
+    search_expression(match_expression, wanted)
+}
+
+/// Match each clue within a conversation, while applying filters to every contributing turn.
+pub fn find_chats(query: &str, wanted: &Wanted) -> Result<Vec<Hit>, String> {
+    let terms = expressions(query)?;
+    let mut wanted = wanted.clone();
+    wanted.limit = 0;
+    let mut hits = search_expression(terms[0].clone(), &wanted)?;
+    for term in &terms[1..] {
+        let next = search_expression(term.clone(), &wanted)?;
+        let matching: std::collections::HashSet<_> = next
+            .iter()
+            .map(|hit| (hit.client.clone(), hit.session.clone()))
+            .collect();
+        hits.retain(|hit| matching.contains(&(hit.client.clone(), hit.session.clone())));
+        let retained: std::collections::HashSet<_> = hits
+            .iter()
+            .map(|hit| (hit.client.clone(), hit.session.clone()))
+            .collect();
+        hits.extend(
+            next.into_iter()
+                .filter(|hit| retained.contains(&(hit.client.clone(), hit.session.clone()))),
+        );
+        if hits.is_empty() {
+            break;
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    hits.retain(|hit| seen.insert((hit.client.clone(), hit.session.clone(), hit.ordinal)));
+    Ok(hits)
+}
+
+fn search_expression(match_expression: String, wanted: &Wanted) -> Result<Vec<Hit>, String> {
     let wanted = wanted.clone();
     with(move |index| {
         let mut query = index
@@ -612,6 +646,10 @@ pub fn now() -> i64 {
 /// `AND`, which is what a search box means. The last word keeps a `*`, so a search finds a word
 /// somebody is still typing.
 fn expression(query: &str) -> Result<String, String> {
+    Ok(expressions(query)?.join(" AND "))
+}
+
+fn expressions(query: &str) -> Result<Vec<String>, String> {
     let words: Vec<&str> = query
         .split_whitespace()
         .filter(|word| word.chars().any(char::is_alphanumeric))
@@ -637,8 +675,7 @@ fn expression(query: &str) -> Result<String, String> {
                 false => format!("\"{word}\""),
             }
         })
-        .collect::<Vec<_>>()
-        .join(" AND "))
+        .collect())
 }
 
 #[cfg(test)]

@@ -50,9 +50,10 @@ const MAIN_TOOLS: &[Tool] = &[
             "Look for words in every conversation this machine's coding agents have had, and answer \
              with the turns that match: which client, which conversation, what it is called, where it \
              ran, when it was said, and the words around the match.\n\n\
-             Every word given has to be in the turn, and the last one may be unfinished, so \
-             `socket path` finds a turn holding both. `find_chats` is the same search rolled up per \
-             conversation, which is the better first move when you do not yet know where to look."
+             Use `find_chats` first when you need a conversation. All query words must occur in one \
+             turn; the last word can be a prefix. Words in separate turns do not match together. \
+             This is keyword search, without synonyms or translation. Omit `role` unless you know \
+             who recorded the detail. ChatGPT web conversations are not included."
         ),
         || {
             json!({
@@ -70,7 +71,7 @@ const MAIN_TOOLS: &[Tool] = &[
                     "until": { "type": "string", "order": 5,
                                "description": "Only turns up to this time." },
                     "role": { "type": "string", "enum": ["user", "assistant", "tool"], "order": 6,
-                              "description": "Whose turns to look at." },
+                              "description": "Restrict to one role. Omit to search all roles." },
                     "sub": { "type": "boolean", "order": 7,
                              "description": "Include the turns of agents working inside a \
                                              conversation, which are left out by default." },
@@ -88,16 +89,22 @@ const MAIN_TOOLS: &[Tool] = &[
     Tool::new(
         "find_chats",
         reads_only!(
-            "The same search as `search`, rolled up per conversation: which conversations talked \
-             about this, how many times each, and their opening match. This is the answer to \"where \
-             did we discuss this\", and the one to call before reading anything."
+            "Find local agent conversations, with match counts and excerpts. ChatGPT web conversations \
+             are not included. Start with one distinctive word, such as a carrier or product name. \
+             Leave role, client, directory, and date filters unset unless the user supplied them. \
+             All query words must occur in the conversation; they can appear in separate turns. \
+             Search separate clues in parallel and compare their session IDs. Try another spelling \
+             or language when needed; this search does not infer synonyms. Use evidence turn numbers with \
+             `read_chat` for a small window. Refresh once only when freshness \
+             matters or the index is empty. If broad searches fail, explain local-only coverage and \
+             ask which app the user used. No match does not prove the conversation never existed."
         ),
         || {
             json!({
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "order": 1,
-                               "description": "Words to look for. All of them must be in the turn." },
+                               "description": "Words to look for. All must occur in the conversation, possibly in separate turns." },
                     "client": client_arg(2, false),
                     "directory": { "type": "string", "order": 3,
                                    "description": "Only conversations that ran in a directory \
@@ -106,7 +113,7 @@ const MAIN_TOOLS: &[Tool] = &[
                                "description": "Only turns from this time on." },
                     "until": { "type": "string", "order": 5, "description": "Only turns up to it." },
                     "role": { "type": "string", "enum": ["user", "assistant", "tool"], "order": 6,
-                              "description": "Whose turns to look at." },
+                              "description": "Restrict to one role. Omit to search all roles." },
                     "sub": { "type": "boolean", "order": 7,
                              "description": "Include agents working inside a conversation." },
                     "limit": { "type": "integer", "order": 8,
@@ -200,7 +207,7 @@ const MAIN_TOOLS: &[Tool] = &[
     Tool::new(
         "refresh",
         "Read what has changed in the four histories since the last time, and wait up to `wait` \
-         seconds for it. A first read of years of history takes a minute, so this may answer \
+         seconds for it. Use when the index is empty or recent messages may be missing. Search the existing index first. A first read can take a minute, so this may answer \
          `still reading`; call it again to follow it. It writes only this daemon's own search index, \
          which is a cache that can be deleted at any moment, and never a client's history.",
         || {
@@ -321,13 +328,14 @@ const DOORS: &[Door] = &[
     Door::new(None, MAIN_TOOLS)
         .described("history MCP - the conversations this machine's coding agents had, for an agent")
         .instructing(
-            "Every conversation the coding agents on this machine have had, in one place: OpenCode, \
-             Claude Code, Codex and Agy, searched together.\n\n\
-             Start with `find_chats`, which says which conversations talked about something, then \
-             `read_chat` to read the turn you want, then `continue_command` for the two lines that \
-             carry it on. `search` is the same search without the roll-up, for when you want the \
-             turns rather than the conversations. Nothing here writes to anybody's history: the four \
-             stores are opened read-only, and a time is reported as the wall clock it happened on.",
+            "Search configured local histories from OpenCode, Claude Code, Codex, and Agy. \
+             ChatGPT web conversations are not included. Start with `find_chats` and one distinctive \
+             keyword, without guessed filters. `find_chats` matches words across turns in one conversation. \
+             Search independent clues in parallel instead of combining them into a long query. \
+             Use evidence turn numbers with `read_chat`. `search` requires all words in one turn. \
+             Refresh once when freshness matters; repeated refreshes do not broaden coverage. \
+             Explain the coverage limit when broad searches fail. `continue_command` returns the \
+             command to resume a conversation. Source histories remain unchanged.",
         ),
     Door::new(Some("admin"), ADMIN_TOOLS)
         .described("history MCP - the admin door, where a person says where each history is")

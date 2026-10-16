@@ -50,7 +50,19 @@ The Autodetect checkbox controls the button, not whether History reads that clie
 Start with `find_chats`, then use its `client` and `session` values with `read_chat`.
 For a result from `search`, pass its `turn` value as `around` to read the surrounding turns.
 
-Both searches require every query word to match. The last word can be a prefix.
+`find_chats` requires every query word somewhere in the same conversation. The words can occur in separate turns.
+`search` requires every query word in the same turn. The last word can be a prefix in either tool.
+Neither tool infers synonyms or translates words.
+
+Start with one distinctive clue and leave filters unset unless you know they apply.
+Search independent clues in parallel, or combine them with `find_chats` when they belong to one conversation.
+Use the returned evidence turn numbers to read a small window with `read_chat`.
+If nothing matches, remove guessed filters and try another spelling or language.
+Refresh once if recent messages may be missing. Repeated refreshes do not broaden coverage.
+
+Both search responses include source counts, source availability, refresh status, and refresh errors.
+These describe the configured local stores. ChatGPT web conversations are not included.
+A missing result does not prove that a conversation never existed.
 They accept `client`, `directory`, `since`, `until`, `role`, and `sub` filters.
 `directory` matches part of the working-directory path. Dates use local midnight; full times can include an offset.
 The default excludes subagent turns. Set `sub: true` to include them.
