@@ -50,6 +50,11 @@ The hook stores process identity and session state under `$XDG_RUNTIME_DIR/botpa
 It does not read transcripts. The daemon checks the process start time, so a reused process ID cannot adopt an old marker.
 MCP heartbeats check whether the harness still responds. Quiet sessions remain present.
 
+Botparty reads the current native name from Claude Code's session registry every 250 milliseconds, including while idle.
+Use `/rename` in Claude Code to change it. Botparty preserves the seat and copies the new name without waking the model.
+A failed metadata read preserves the last name. The integration reads no transcripts.
+After upgrading the helper, existing sessions need one hook event before name synchronization starts.
+
 Claude Code channels provide no admission acknowledgement. A successful socket write does not prove that the model received the message.
 Urgent hook reads consume their queued messages. A hook killed after that read can lose its delivery.
 The session can use `inbox` to read retained events. Restarting the daemon clears pending channel state and PMs.

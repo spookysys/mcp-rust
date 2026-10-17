@@ -61,6 +61,15 @@ fn attach(ctx: &Ctx) -> Result<Out, String> {
     if harness.is_empty() || harness.len() > 40 || session.is_empty() || session.len() > 200 {
         return Err("invalid harness or session id".into());
     }
+    let name = ctx
+        .args
+        .get("name")
+        .map(|value| match value {
+            Value::Null => Ok(None),
+            Value::String(name) => Ok((!name.is_empty()).then(|| name.clone())),
+            _ => Err("`name` must be a string or null"),
+        })
+        .transpose()?;
     let mut room = party::room();
     let mut pushes = party::sweep(&mut room);
     if let Some(at) = room.seats.iter().position(|seat| {
@@ -83,7 +92,19 @@ fn attach(ctx: &Ctx) -> Result<Out, String> {
         if seat.peer != ctx.peer() {
             return Err("another connection owns this session".into());
         }
-        return Ok(json!({"seat": seat.id, "after": seat.delivery.as_ref().ok_or("session has no delivery queue")?.after}).into());
+        let result = json!({"seat": seat.id, "after": seat.delivery.as_ref().ok_or("session has no delivery queue")?.after});
+        let changed = match name {
+            Some(name) => party::native_name(&mut room, at, name)?,
+            None => false,
+        };
+        drop(room);
+        for push in pushes {
+            push.send();
+        }
+        if changed {
+            party::touched();
+        }
+        return Ok(result.into());
     }
     let after = match ctx.args.get("after") {
         None => room.next_id - 1,
@@ -92,7 +113,7 @@ fn attach(ctx: &Ctx) -> Result<Out, String> {
             .filter(|id| *id < room.next_id)
             .ok_or("invalid delivery cursor")?,
     };
-    let (id, name) = match party::remembered(&room, harness, Some(session)) {
+    let (id, remembered_name) = match party::remembered(&room, harness, Some(session)) {
         Some((id, name)) => (id, name),
         None => {
             let id = room.next_seat;
@@ -100,6 +121,8 @@ fn attach(ctx: &Ctx) -> Result<Out, String> {
             (id, None)
         }
     };
+    let name_from_harness = name.is_some();
+    let name = name.unwrap_or(remembered_name);
     let event = party::push(
         &mut room,
         Kind::Join,
@@ -119,6 +142,7 @@ fn attach(ctx: &Ctx) -> Result<Out, String> {
     {
         let seat = &mut room.seats[at];
         seat.name = name;
+        seat.name_from_harness = name_from_harness;
         seat.peer = ctx.peer();
         seat.aliases.clear();
         seat.joined = event.at.clone();
@@ -138,6 +162,7 @@ fn attach(ctx: &Ctx) -> Result<Out, String> {
             harness: harness.into(),
             session_id: Some(session.into()),
             name,
+            name_from_harness,
             peer: ctx.peer(),
             aliases: Vec::new(),
             joined: event.at.clone(),
@@ -329,7 +354,7 @@ pub fn connected(_: mcp::Peer, _: &Value) -> Result<(), String> {
 
 pub const TOOLS: &[Tool] = &[
     crate::claude::URGENT,
-    Tool::new("attach", "Register an open native session for automatic delivery.", || json!({"type":"object","properties":{"harness":{"type":"string"},"session_id":{"type":"string"},"after":{"type":"integer","minimum":0}},"required":["harness","session_id"],"additionalProperties":false}), attach).doing(Hints::WRITES),
+    Tool::new("attach", "Register or refresh an open native session. Name follows the harness; null clears it, omission preserves it. Refreshes do not count as activity.", || json!({"type":"object","properties":{"harness":{"type":"string"},"session_id":{"type":"string"},"name":{"type":["string","null"]},"after":{"type":"integer","minimum":0}},"required":["harness","session_id"],"additionalProperties":false}), attach).doing(Hints::WRITES),
     Tool::new("pending", "Read messages without consuming them. Report active only while the native session has a running turn.", || json!({"type":"object","properties":{"me":{"type":"integer"},"active":{"type":"boolean"}},"required":["me"],"additionalProperties":false}), pending).doing(Hints::READS),
     Tool::new("ack", "Acknowledge messages after the harness accepts them.", || json!({"type":"object","properties":{"me":{"type":"integer"},"ids":{"type":"array","items":{"type":"integer"}}},"required":["me","ids"],"additionalProperties":false}), ack).doing(Hints::WRITES),
     Tool::new("detach", "Remove a closed native session.", || json!({"type":"object","properties":{"me":{"type":"integer"}},"required":["me"],"additionalProperties":false}), detach).doing(Hints::WRITES),

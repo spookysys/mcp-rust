@@ -32,6 +32,9 @@ export function sessionReader(ctx, now = Date.now) {
 export async function setup(ctx, connect) {
   return delivery({
     openSessions: sessionReader(ctx),
+    name(sessionID) {
+      return ctx.data?.session?.get(sessionID)?.title;
+    },
     active: ctx.state?.session?.status ? (id) => {
       const status = ctx.state.session.status(id);
       return status !== undefined && status.type !== "idle";

@@ -47,6 +47,12 @@ When the conversation closes, the helper closes its Botparty connection.
 If native health checks fail, it retains the seat for up to 90 seconds.
 A message delivery failure alone does not expire a responsive harness.
 
+Each successful check also reads this conversation's title from `conversation_summaries.db` in `ANTIGRAVITY_APP_DATA_DIR`.
+The helper opens the index read-only and selects only the title for its conversation ID.
+It sends title changes to the existing Botparty seat, including while the conversation is idle.
+An empty title clears the Botparty name. A missing row, unavailable index, or query failure preserves the last known name.
+The native metadata command does not include the title.
+
 `PreInvocation` marks the conversation busy. `Stop` marks it idle.
 The helper holds normal messages while busy and submits urgent messages immediately.
 It submits messages through the bundled `agentapi send-message` command.
@@ -57,6 +63,9 @@ One helper owns each conversation, including when registration runs again.
 
 Unit tests cover normal and urgent selection, native health, and conversation closure.
 They also verify the 90-second outage interval and delivery failures in a responsive harness.
+Synthetic index tests cover idle title changes, cleared titles, missing rows, and a locked database.
+Static inspection shows that Agy's rename path publishes annotation changes and calls `UpdateSummaryForID`.
+A live `/rename` test remains necessary to verify the installed Agy's complete name update path.
 Synthetic CLI tests verify native credential handoff, registration, and prompt return after helper startup.
 The headless streaming CLI accepted registration but did not emit an idle reply during the delivery test.
 Interactive tests verified an idle model reply without additional user input.

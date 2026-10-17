@@ -828,6 +828,86 @@ fn native_delivery_preserves_normal_messages_when_urgent_passes_them() {
 }
 
 #[test]
+fn native_names_follow_renames_without_changing_identity_or_activity() {
+    let daemon = daemon();
+    let mut native = daemon.door("delivery");
+    native.open();
+    let mut page = daemon.door("admin");
+    page.open();
+    let args = json!({"harness":"synthetic","session_id":"named","name":"First native name"});
+    let seat = delivery_data(&mut native, "attach", args.clone())["seat"]
+        .as_u64()
+        .unwrap();
+    let initial = page.resource("mcp://party");
+    assert_eq!(initial["here"][0]["name"], "First native name");
+    delivery_data(&mut native, "attach", args);
+    assert_eq!(
+        page.resource("mcp://party")["event_count"],
+        initial["event_count"]
+    );
+    std::thread::sleep(Duration::from_millis(1100));
+    let name = "Renamed ".to_owned() + &"ø".repeat(100);
+    let renamed = delivery_data(
+        &mut native,
+        "attach",
+        json!({"harness":"synthetic","session_id":"named","name":name}),
+    );
+    assert_eq!(renamed["seat"], seat);
+    assert_eq!(page.resource("mcp://party")["here"][0]["name"], name);
+    assert_eq!(
+        delivery_data(&mut native, "pending", json!({"me":seat}))["events"],
+        json!([])
+    );
+    let preview = delivery_data(
+        &mut page,
+        "kick_inactive",
+        json!({"threshold_seconds":1,"preview":true}),
+    );
+    assert_eq!(preview["candidates"][0]["seat"], seat);
+    delivery_data(
+        &mut native,
+        "attach",
+        json!({"harness":"synthetic","session_id":"named"}),
+    );
+    assert_eq!(page.resource("mcp://party")["here"][0]["name"], name);
+    let mut agent = daemon.connect();
+    agent.open();
+    agent.text("join", json!({"harness":"synthetic","me":seat}));
+    for (tool, args) in [
+        ("set_name", json!({"name":"Wrong"})),
+        (
+            "join",
+            json!({"harness":"synthetic","me":seat,"name":"Wrong"}),
+        ),
+    ] {
+        let result = agent.tool(tool, args);
+        assert_eq!(result["result"]["isError"], true, "{result}");
+        assert!(
+            result["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("/rename")
+        );
+    }
+    delivery_data(
+        &mut native,
+        "attach",
+        json!({"harness":"synthetic","session_id":"named","name":null}),
+    );
+    assert!(page.resource("mcp://party")["here"][0]["name"].is_null());
+    delivery_data(&mut native, "detach", json!({"me":seat}));
+    let rejoined = delivery_data(
+        &mut native,
+        "attach",
+        json!({"harness":"synthetic","session_id":"named","name":null}),
+    );
+    assert_eq!(rejoined["seat"], seat);
+    let room = page.resource("mcp://party");
+    assert_eq!(room["here"].as_array().unwrap().len(), 1);
+    assert!(room["here"][0]["name"].is_null());
+}
+
+#[test]
 fn unidentified_joins_do_not_duplicate_native_seats() {
     let daemon = daemon();
     let mut bridge = daemon.door("delivery");

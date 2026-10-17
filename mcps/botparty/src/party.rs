@@ -238,8 +238,10 @@ pub struct Seat {
     pub harness: String,
     /// The harness's session ID. Native integrations match seats by harness and session ID.
     pub session_id: Option<String>,
-    /// What the session is working on, in its own words. A phrase, not a nickname.
+    /// The current native session name, or a manually supplied name without native integration.
     pub name: Option<String>,
+    /// Native metadata owns the name, including an explicitly unnamed session.
+    pub name_from_harness: bool,
     /// The connection that owns this seat. Its close callback removes the seat and announces departure.
     pub peer: Peer,
     /// Tool connections bound to this native session. They do not own its lifetime.
@@ -291,7 +293,7 @@ pub fn remembered(
         .find(|event| event.harness == harness && event.session_id.as_deref() == Some(session))
         .map(|event| {
             let name = match event.kind {
-                Kind::Name => Some(event.text.clone()),
+                Kind::Name => (!event.text.is_empty()).then(|| event.text.clone()),
                 _ => event.name.clone(),
             };
             (event.seat, name)
@@ -334,6 +336,25 @@ pub static WAKE: Condvar = Condvar::new();
 /// Take the room's lock. A panic that left the room half-written stops the daemon, as everywhere.
 pub fn room() -> std::sync::MutexGuard<'static, Room> {
     mcp::lock(&ROOM, "the room")
+}
+
+/// Refresh native metadata without reporting activity or sending messages to other sessions.
+pub fn native_name(room: &mut Room, at: usize, name: Option<String>) -> Result<bool, String> {
+    let name = name.filter(|name| !name.is_empty());
+    let changed = room.seats[at].name != name;
+    if changed {
+        let actor = room.seats[at].actor();
+        push(
+            room,
+            Kind::Name,
+            actor,
+            None,
+            name.clone().unwrap_or_default(),
+        )?;
+        room.seats[at].name = name;
+    }
+    room.seats[at].name_from_harness = true;
+    Ok(changed)
 }
 
 /// Read the room's file and remember where it is. `main` calls this before any socket accepts.

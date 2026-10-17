@@ -132,6 +132,49 @@ test("the server hook supplies identity without creating presence", async () => 
   assert.ok(disposed);
 });
 
+test("idle native renames refresh the same seat and failed reads preserve the name", async () => {
+  const { setup: setupTerminal } = await import("./tui.mjs");
+  let title = "First native name";
+  let offline = false;
+  const names = [];
+  const party = {
+    socket: { destroyed: false }, open: async () => {}, close() {},
+    async tool(name, args) {
+      if (name === "attach") { names.push(args.name); return { seat: 11, after: 0 }; }
+      if (name === "pending") { assert.equal(args.me, 11); return { events: [] }; }
+      throw new Error(name);
+    },
+  };
+  const ctx = {
+    ui: { tabs: { enabled: () => false }, router: { current: () => ({ type: "session", sessionID: "idle" }) } },
+    data: { session: { get(sessionID) {
+      assert.equal(sessionID, "idle");
+      return offline ? undefined : { title };
+    } } },
+    client: { server: { info: async () => ({}) }, session: {
+      async prompt() { throw new Error("Rename must not start a model turn"); },
+    } },
+  };
+  const waitForName = async (value) => {
+    const count = names.length;
+    const end = Date.now() + 3000;
+    while (names.length === count && Date.now() < end) await new Promise(resolve => setTimeout(resolve, 20));
+    assert.ok(names.length > count);
+    assert.equal(names.at(-1), value);
+  };
+  const stop = await setupTerminal(ctx, () => party);
+  try {
+    await waitForName(title);
+    title = "Renamed " + "x".repeat(100);
+    await waitForName(title);
+    offline = true;
+    await waitForName(undefined);
+    offline = false;
+    title = "";
+    await waitForName("");
+  } finally { await stop(); }
+});
+
 test("an unresponsive native server expires idle presence and recovery restores it", async () => {
   const { sessionReader } = await import("./tui.mjs");
   let time = 0;

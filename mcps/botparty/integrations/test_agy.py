@@ -4,6 +4,7 @@ import fcntl
 import io
 import json
 import os
+import sqlite3
 from pathlib import Path
 import tempfile
 import types
@@ -55,12 +56,36 @@ class IntegrationTest(unittest.TestCase):
         with native.presence.open('r') as owner:
             fcntl.flock(owner, fcntl.LOCK_EX)
             with patch.object(native, 'call', return_value={}) as call:
-                self.assertEqual({'synthetic': 'active'}, native.sessions())
+                self.assertEqual({'synthetic': {'status': 'active'}}, native.sessions())
                 call.assert_called_once_with('get-conversation-metadata', 'synthetic')
             with patch.object(native, 'call', side_effect=agy.NativeError('offline')):
                 with self.assertRaises(agy.NativeError):
                     native.sessions()
         self.assertFalse(native.open())
+
+    def test_idle_session_name_follows_summary_index(self):
+        native = self.native()
+        index = Path(self.temp.name) / 'conversation_summaries.db'
+        database = sqlite3.connect(index)
+        self.addCleanup(database.close)
+        database.execute('CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT)')
+        database.execute('INSERT INTO conversation_summaries VALUES (?, ?)', ('synthetic', 'First name'))
+        database.commit()
+        agy.save(native.path.with_suffix('.turn'), {'busy': False})
+        with patch.object(native, 'open', return_value=True), patch.object(native, 'call', return_value={}):
+            self.assertEqual({'synthetic': {'status': 'idle', 'name': 'First name'}}, native.sessions())
+            database.execute('UPDATE conversation_summaries SET title = ?', ('New name',))
+            database.commit()
+            self.assertEqual('New name', native.sessions()['synthetic']['name'])
+            database.execute('UPDATE conversation_summaries SET title = NULL')
+            database.commit()
+            self.assertIsNone(native.sessions()['synthetic']['name'])
+            database.execute('BEGIN EXCLUSIVE')
+            self.assertNotIn('name', native.sessions()['synthetic'])
+            database.rollback()
+            database.execute('DELETE FROM conversation_summaries')
+            database.commit()
+            self.assertNotIn('name', native.sessions()['synthetic'])
 
     def test_normal_waits_and_urgent_acknowledges_only_native_admission(self):
         native = self.native()

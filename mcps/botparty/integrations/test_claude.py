@@ -45,6 +45,16 @@ class Hooks(unittest.TestCase):
             self.assertEqual(claude.run(event), {})
             self.assertFalse(marker.exists())
 
+    def test_marker_points_to_native_metadata_without_reading_transcript(self):
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, XDG_RUNTIME_DIR=root,
+                CLAUDE_CONFIG_DIR=str(Path(root) / "custom-config")), \
+                patch.object(claude, "parent_session", return_value=(123, "99", True)):
+            claude.run({"session_id": "synthetic", "hook_event_name": "SessionStart",
+                        "transcript_path": "/not-read/private-transcript.jsonl"})
+            marker = json.loads((Path(root) / "botparty-claude/123.json").read_text())
+            self.assertEqual(marker["native_registry"], str(Path(root) / "custom-config/sessions/123.json"))
+            self.assertNotIn("transcript_path", marker)
+
     def test_delivery_failure_does_not_leave_a_stopped_session_busy(self):
         with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, XDG_RUNTIME_DIR=root), \
                 patch.object(claude, "parent_session", return_value=(123, "99", True)), \

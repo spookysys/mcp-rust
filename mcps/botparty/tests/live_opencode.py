@@ -1,6 +1,7 @@
 """Exercise idle delivery through a real OpenCode terminal and an isolated Botparty daemon.
 
-This optional test calls the configured OpenCode model. It deletes its synthetic session.
+This optional test calls the configured OpenCode model, unless --names-only is set.
+It deletes its synthetic session.
 """
 import json
 import os
@@ -74,17 +75,30 @@ try:
     else:
         raise RuntimeError('Idle terminal did not join')
     print('Idle terminal joined before its first prompt', flush=True)
-    result = admin.rpc.call('tools/call', {'_meta': admin.meta, 'name': 'human_say', 'arguments': {'text': 'Synthetic integration test. Reply with BP_TERMINAL_942 in this conversation. Do not call tools.'}})
-    if result.get('isError'):
-        raise RuntimeError(result['content'][0]['text'])
-    for _ in range(60):
-        time.sleep(1)
-        messages = api('session.context', session=sid).get('data', [])
-        if any((m.get('type') == 'assistant' and any((c.get('type') == 'text' and 'BP_TERMINAL_942' in c.get('text', '') for c in m.get('content', []))) for m in messages)):
-            break
+    if '--names-only' in sys.argv:
+        seat = next(s for s in roster() if s.get('session_id') == sid)
+        assert seat['name'] == 'Synthetic Botparty terminal test', seat
+        api('session.update', {'title': 'Synthetic renamed terminal'}, session=sid)
+        for _ in range(15):
+            renamed = next((s for s in roster() if s.get('session_id') == sid), None)
+            if renamed and renamed['name'] == 'Synthetic renamed terminal':
+                break
+            time.sleep(1)
+        assert renamed['name'] == 'Synthetic renamed terminal', renamed
+        assert renamed['seat'] == seat['seat']
+        print('OpenCode: Synthetic renamed terminal; Botparty: Synthetic renamed terminal; same seat', flush=True)
     else:
-        raise RuntimeError('Model did not receive message')
-    print('Idle model received the message and replied', flush=True)
+        result = admin.rpc.call('tools/call', {'_meta': admin.meta, 'name': 'human_say', 'arguments': {'text': 'Synthetic integration test. Reply with BP_TERMINAL_942 in this conversation. Do not call tools.'}})
+        if result.get('isError'):
+            raise RuntimeError(result['content'][0]['text'])
+        for _ in range(60):
+            time.sleep(1)
+            messages = api('session.context', session=sid).get('data', [])
+            if any((m.get('type') == 'assistant' and any((c.get('type') == 'text' and 'BP_TERMINAL_942' in c.get('text', '') for c in m.get('content', []))) for m in messages)):
+                break
+        else:
+            raise RuntimeError('Model did not receive message')
+        print('Idle model received the message and replied', flush=True)
     p.terminate()
     p.wait(timeout=5)
     time.sleep(1)

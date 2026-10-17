@@ -59,8 +59,8 @@ class Party:
                          "io.modelcontextprotocol/clientCapabilities": {}}
             self.rpc.call("server/discover", {"_meta": self.meta})
 
-    def tool(self, name, **arguments):
-        params = {"name": name, "arguments": arguments}
+    def tool(self, tool_name, **arguments):
+        params = {"name": tool_name, "arguments": arguments}
         if self.meta:
             params["_meta"] = self.meta
         result = self.rpc.call("tools/call", params)
@@ -101,9 +101,9 @@ class Codex:
                 source = thread.get("source")
                 if isinstance(source, dict) and "subAgent" in source:
                     continue
-                # Keep only status. Names, previews, and source paths never enter Botparty.
+                # Native names follow /rename. Conversation turns and previews are not needed.
                 if (self.include_ephemeral or not thread.get("ephemeral")) and thread.get("modelProvider") == "openai" and thread["status"]["type"] in ("idle", "active"):
-                    result[session] = thread["status"]["type"]
+                    result[session] = {"status": thread["status"]["type"], "name": thread.get("name")}
             cursor = page.get("nextCursor")
             if not cursor:
                 return result
@@ -155,9 +155,11 @@ class Bridge:
         sessions = self.native.sessions()
         for session in self.seats.keys() - sessions.keys():
             self.party.tool("detach", me=self.seats.pop(session))
-        for session, status in sessions.items():
-            if session not in self.seats:
-                self.seats[session] = self.party.tool("attach", harness=self.native.harness, session_id=session, **({"after": self.after[session]} if session in self.after else {}))["seat"]
+        for session, metadata in sessions.items():
+            status = metadata["status"]
+            self.seats[session] = self.party.tool("attach", harness=self.native.harness, session_id=session,
+                **({"name": metadata["name"]} if "name" in metadata else {}),
+                **({"after": self.after[session]} if session in self.after else {}))["seat"]
             seat = self.seats[session]
             if session in self.accepted:
                 result = self.party.tool("ack", me=seat, ids=self.accepted[session])

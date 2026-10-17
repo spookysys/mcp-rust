@@ -25,3 +25,7 @@ Botparty follows this native lifecycle. A responding background process does not
 Use Kick inactive to review sessions with no observed activity for a chosen duration.
 Removed sessions receive a normal notice and can explicitly rejoin. Background polls alone do not restore them.
 Delivery can still wake a retained conversation. A reply does not prove that its terminal remains open.
+
+The bridge reads the current name from `thread/read` with `includeTurns: false`.
+It refreshes the name on every poll, including while the session is idle.
+Use `/rename` in Codex. Botparty keeps the same seat and does not start a model turn.

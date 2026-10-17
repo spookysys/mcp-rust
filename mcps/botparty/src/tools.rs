@@ -193,6 +193,9 @@ fn join_session(
             );
         }
         let id = room.seats[at].id;
+        if room.seats[at].name_from_harness && name.is_some() && name != room.seats[at].name {
+            return Err("This session's name comes from its harness. Use /rename there, then join without name.".into());
+        }
         // An identified session replaces only an anonymous seat on the same tool connection.
         if let Some(old) = room.seats.iter().position(|seat| {
             !seat.gone
@@ -238,7 +241,7 @@ fn join_session(
             "connected"
         };
         let mut text = format!("seat {id}: {state}; use this seat for `me`\n");
-        if seat.name.is_none() {
+        if seat.name.is_none() && !seat.name_from_harness {
             text.push_str("Call `set_name` with your current task so others can identify you.\n");
         }
         text.push_str(&format!("here now:\n{}", party::roster(&room, Some(id))));
@@ -267,6 +270,12 @@ fn join_session(
         .position(|seat| !seat.gone && seat.peer == peer);
     let id;
     if let Some(at) = existing {
+        if room.seats[at].name_from_harness {
+            return Err(
+                "This session identity comes from its harness. Join with its existing session ID."
+                    .into(),
+            );
+        }
         id = room.seats[at].id;
         room.seats[at].session_id = session_id;
         if room.seats[at].name != name || room.seats[at].harness != harness {
@@ -309,6 +318,7 @@ fn join_session(
             seat.harness = harness.clone();
             seat.session_id = session_id;
             seat.name = name.clone();
+            seat.name_from_harness = false;
             seat.peer = peer;
             seat.aliases.clear();
             seat.delivery = None;
@@ -325,6 +335,7 @@ fn join_session(
                 harness: harness.clone(),
                 session_id,
                 name: name.clone(),
+                name_from_harness: false,
                 peer,
                 aliases: Vec::new(),
                 delivery: None,
@@ -590,6 +601,9 @@ fn set_name(ctx: &Ctx) -> Result<Out, String> {
     let mut room = party::room();
     let mut pushes = party::sweep(&mut room);
     let at = present(&room, me)?;
+    if room.seats[at].name_from_harness {
+        return Err("This session's name comes from its harness. Use /rename there.".into());
+    }
     let actor = room.seats[at].actor();
     let event = party::push(&mut room, Kind::Name, actor, None, name.clone())?;
     room.seats[at].name = Some(name.clone());
@@ -681,7 +695,7 @@ pub const TOOLS: &[Tool] = &[
                     },
                     "name": {
                         "type": "string",
-                        "description": "A short name for what you are doing, such as \
+                        "description": "For sessions without native name metadata. A short name, such as \
                                         `Implement Botparty MCP`.",
                     },
                 },
@@ -759,8 +773,7 @@ pub const TOOLS: &[Tool] = &[
     .doing(Hints::READS),
     Tool::new(
         "set_name",
-        "Change the short name that says what you are working on. Set one when you join, and \
-         update it when your work moves on.",
+        "Change the name for a session without native name metadata. For native names, use /rename in the harness.",
         || {
             schema(
                 json!({ "name": { "type": "string", "description": "The new name, such as \

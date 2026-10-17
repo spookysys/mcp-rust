@@ -43,9 +43,9 @@ class DeliveryTests(unittest.TestCase):
                 return {"thread": dict(threads[params["threadId"]], modelProvider="openai", status={"type": "idle"})}
         self.codex.rpc = DiscoveryRpc()
         self.codex.include_ephemeral = False
-        self.assertEqual(self.codex.sessions(), {"root": "idle"})
+        self.assertEqual(self.codex.sessions(), {"root": {"status": "idle", "name": None}})
         self.codex.include_ephemeral = True
-        self.assertEqual(self.codex.sessions(), {"root": "idle", "synthetic": "idle"})
+        self.assertEqual(self.codex.sessions(), {"root": {"status": "idle", "name": None}, "synthetic": {"status": "idle", "name": None}})
 
     def test_busy_session_receives_urgent_but_keeps_normal_queued(self):
         accepted = self.codex.deliver("session", 4, [event(1, "normal"), event(2, "urgent")], "active")
@@ -100,13 +100,62 @@ class DeliveryTests(unittest.TestCase):
         class Native:
             harness = "codex"
             count = 0
-            def sessions(self): return {"session": "idle"}
+            def sessions(self): return {"session": {"status": "idle"}}
             def deliver(self, *args): self.count += 1; return [1]
         native = Native()
         bridge = Bridge(Party(), native)
         with self.assertRaises(OSError): bridge.poll()
         bridge.poll()
         self.assertEqual(native.count, 1)
+
+    def test_party_tool_accepts_a_native_name_argument(self):
+        from delivery import Party
+        party = Party.__new__(Party)
+        party.meta = None
+        class Rpc:
+            def call(self, method, params):
+                assert method == "tools/call"
+                assert params == {"name": "attach", "arguments": {"name": "Native title"}}
+                return {"structuredContent": {"seat": 4}}
+        party.rpc = Rpc()
+        self.assertEqual(party.tool("attach", name="Native title"), {"seat": 4})
+
+    def test_idle_rename_and_clear_refresh_the_same_seat_without_a_model_turn(self):
+        class NativeRpc:
+            name = "First native name"
+            fail = False
+            def call(self, method, params):
+                if self.fail: raise OSError("offline")
+                if method == "thread/loaded/list": return {"data": ["session"]}
+                if method == "thread/read":
+                    self_params = {"threadId": "session", "includeTurns": False}
+                    assert params == self_params
+                    return {"thread": {"name": self.name, "source": "cli", "modelProvider": "openai",
+                                       "status": {"type": "idle"}}}
+                raise AssertionError("Unexpected native operation: " + method)
+        class Party:
+            names = []
+            def tool(self, operation, **args):
+                if operation == "attach":
+                    self.names.append(args["name"])
+                    return {"seat": 4}
+                assert operation == "pending"
+                return {"events": []}
+        self.codex.rpc = native = NativeRpc()
+        self.codex.include_ephemeral = False
+        party = Party()
+        bridge = Bridge(party, self.codex)
+        bridge.poll()
+        native.name = "Renamed " + "x" * 100
+        bridge.poll()
+        native.fail = True
+        with self.assertRaises(OSError): bridge.poll()
+        self.assertEqual(party.names, ["First native name", native.name])
+        native.fail = False
+        native.name = None
+        bridge.poll()
+        self.assertEqual(party.names[-1], None)
+        self.assertEqual(bridge.seats, {"session": 4})
 
 
 if __name__ == "__main__":

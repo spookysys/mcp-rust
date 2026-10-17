@@ -87,7 +87,9 @@ def run(event):
             text = urgent(session, pid)
         except (OSError, RuntimeError, ValueError) as error:
             print(f"Botparty Claude delivery: {type(error).__name__}", file=sys.stderr)
-    marker = {"session_id": session, "started": started, "channel": True, "busy": busy or bool(text)}
+    config = Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude"))
+    marker = {"session_id": session, "started": started, "channel": True, "busy": busy or bool(text),
+              "native_registry": str((config / "sessions" / f"{pid}.json").absolute())}
     temporary = path.with_suffix(f".{os.getpid()}.tmp")
     temporary.write_text(json.dumps(marker))
     temporary.chmod(0o600)

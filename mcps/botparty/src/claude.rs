@@ -61,6 +61,23 @@ fn busy(path: &PathBuf) -> bool {
         .unwrap_or(false)
 }
 
+// Claude updates this metadata file when /rename runs, including while the session is idle.
+fn native_name(marker: &PathBuf, session: &str) -> Option<Option<String>> {
+    let marker: Value = serde_json::from_slice(&std::fs::read(marker).ok()?).ok()?;
+    let path = marker["native_registry"].as_str()?;
+    let native: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    if native["sessionId"].as_str() != Some(session)
+        || native["procStart"].as_str()? != marker["started"].as_str()?
+    {
+        return None;
+    }
+    match native.get("name") {
+        None | Some(Value::Null) => Some(None),
+        Some(Value::String(name)) => Some((!name.is_empty()).then(|| name.clone())),
+        _ => None,
+    }
+}
+
 fn envelope(channel: &mut Channel, seat: u64, lines: &str) -> String {
     if channel.announced {
         return lines.into();
@@ -158,18 +175,31 @@ pub fn connected(peer: Peer, info: &Value) -> Result<(), String> {
                     }
                 }
             }
-            if let Some((marker, _, _)) = binding(peer) {
+            if let Some((marker, id, _)) = binding(peer) {
                 let active = busy(&marker);
+                let name = native_name(&marker, &id);
                 let mut room = party::room();
-                if let Some(seat) = room
+                let mut renamed = false;
+                if let Some(at) = room
                     .seats
-                    .iter_mut()
-                    .find(|seat| seat.peer == peer && !seat.gone)
+                    .iter()
+                    .position(|seat| seat.peer == peer && !seat.gone)
                 {
+                    let seat = &mut room.seats[at];
                     if active || seat.busy {
                         seat.last_activity = std::time::Instant::now();
                     }
                     seat.busy = active;
+                    if let Some(name) = name {
+                        match party::native_name(&mut room, at, name) {
+                            Ok(changed) => renamed = changed,
+                            Err(error) => eprintln!("botparty: cannot save native name: {error}"),
+                        }
+                    }
+                }
+                drop(room);
+                if renamed {
+                    party::touched();
                 }
             }
             // Stop hooks clear busy before the next idle poll. An urgent message then wakes the session.
@@ -224,3 +254,44 @@ fn urgent(ctx: &Ctx) -> Result<Out, String> {
 
 pub const URGENT: Tool = Tool::new("claude_urgent", "Read queued urgent messages at a Claude Code hook boundary.",
     || json!({"type":"object","properties":{"session_id":{"type":"string"},"pid":{"type":"integer","minimum":1}},"required":["session_id","pid"],"additionalProperties":false}), urgent).doing(Hints::WRITES);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_rename_reads_metadata_and_rejects_another_session() {
+        let root =
+            std::env::temp_dir().join(format!("botparty-claude-name-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let marker = root.join("marker.json");
+        let registry = root.join("native.json");
+        std::fs::write(
+            &marker,
+            json!({"native_registry": registry, "started": "42"}).to_string(),
+        )
+        .unwrap();
+        let write = |value: Value| std::fs::write(&registry, value.to_string()).unwrap();
+        write(json!({"sessionId":"synthetic", "procStart":"42", "name":"Before rename"}));
+        assert_eq!(
+            native_name(&marker, "synthetic"),
+            Some(Some("Before rename".into()))
+        );
+        write(json!({"sessionId":"synthetic", "procStart":"42", "name":"After rename"}));
+        assert_eq!(
+            native_name(&marker, "synthetic"),
+            Some(Some("After rename".into()))
+        );
+        write(json!({"sessionId":"other", "procStart":"42", "name":"Other"}));
+        assert_eq!(native_name(&marker, "synthetic"), None);
+        write(json!({"sessionId":"synthetic", "procStart":"43", "name":"Reused pid"}));
+        assert_eq!(native_name(&marker, "synthetic"), None);
+        write(json!({"sessionId":"synthetic", "procStart":"42"}));
+        assert_eq!(native_name(&marker, "synthetic"), Some(None));
+        std::fs::write(&registry, "{").unwrap();
+        assert_eq!(native_name(&marker, "synthetic"), None);
+        std::fs::remove_file(&registry).unwrap();
+        assert_eq!(native_name(&marker, "synthetic"), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import select
+import sqlite3
 import subprocess
 import sys
 import time
@@ -106,7 +107,21 @@ class Agy:
             return {}
         self.call('get-conversation-metadata', self.session)
         self.last_healthy = time.monotonic()
-        return {self.session: 'active' if read(self.path.with_suffix('.turn')).get('busy', True) else 'idle'}
+        session = {'status': 'active' if read(self.path.with_suffix('.turn')).get('busy', True) else 'idle'}
+        # The native metadata command omits titles. Agy keeps them in its summary index.
+        index = Path(self.env['ANTIGRAVITY_APP_DATA_DIR']) / 'conversation_summaries.db'
+        try:
+            database = sqlite3.connect(index.resolve().as_uri() + '?mode=ro', uri=True, timeout=0.1)
+            try:
+                row = database.execute('SELECT title FROM conversation_summaries WHERE conversation_id = ?',
+                                       (self.session,)).fetchone()
+            finally:
+                database.close()
+            if row is not None and (row[0] is None or isinstance(row[0], str)):
+                session['name'] = row[0] or None
+        except sqlite3.Error:
+            pass
+        return {self.session: session}
 
     def deliver(self, session, seat, events, status):
         if status != 'idle':

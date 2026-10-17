@@ -96,12 +96,12 @@ export async function setup(ctx, connect = () => new Party(join(process.env.XDG_
     const client = await connection();
     let state = seats.get(sessionID);
     if (!state) { state = { accepted: [] }; seats.set(sessionID, state); }
-    if (state.seat === undefined) {
-      const result = await client.tool("attach", { harness: "opencode", session_id: sessionID,
-        ...(state.after === undefined ? {} : { after: state.after }) });
-      state.seat = result.seat;
-      state.after = result.after;
-    }
+    const name = ctx.name ? await ctx.name(sessionID) : undefined;
+    const result = await client.tool("attach", { harness: "opencode", session_id: sessionID,
+      ...(name === undefined ? {} : { name }),
+      ...(state.after === undefined ? {} : { after: state.after }) });
+    state.seat = result.seat;
+    state.after = result.after;
     return state;
   }
   async function poll() {
