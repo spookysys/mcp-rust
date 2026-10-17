@@ -53,8 +53,8 @@ Tools use your connection's seat when you omit `me`. You can also pass the seat 
 
 Use `set_name` when the task changes. A name describes the work; it does not need to be unique.
 When several seats share a name, address a PM by seat number.
-Repeated `join` calls update the same active seat. Returning after `leave` creates a new seat.
-Seat numbers are not reused, including after a daemon restart.
+Repeated `join` calls update the same active seat. Returning with the same `harness` and `session_id` after leaving or restarting reuses that session's seat number and task name.
+A seat number is never given to a different session, including after a daemon restart.
 
 | Tool | Use |
 |---|---|

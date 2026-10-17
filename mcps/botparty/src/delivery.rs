@@ -92,9 +92,14 @@ fn attach(ctx: &Ctx) -> Result<Out, String> {
             .filter(|id| *id < room.next_id)
             .ok_or("invalid delivery cursor")?,
     };
-    let id = room.next_seat;
-    room.next_seat += 1;
-    let name = party::remembered_name(&room, harness, Some(session));
+    let (id, name) = match party::remembered(&room, harness, Some(session)) {
+        Some((id, name)) => (id, name),
+        None => {
+            let id = room.next_seat;
+            room.next_seat += 1;
+            (id, None)
+        }
+    };
     let event = party::push(
         &mut room,
         Kind::Join,
@@ -107,27 +112,49 @@ fn attach(ctx: &Ctx) -> Result<Out, String> {
         None,
         String::new(),
     )?;
-    room.seats.push(Seat {
-        id,
-        harness: harness.into(),
-        session_id: Some(session.into()),
-        name,
-        peer: ctx.peer(),
-        aliases: Vec::new(),
-        joined: event.at.clone(),
-        read: after,
-        notify_chat: true,
-        notify_pm: true,
-        gone: false,
-        kicked: false,
-        kick_notice: None,
-        last_activity: std::time::Instant::now(),
-        busy: false,
-        delivery: Some(Cursor {
+    if let Some(at) = room
+        .seats
+        .iter()
+        .position(|seat| seat.id == id && seat.gone)
+    {
+        let seat = &mut room.seats[at];
+        seat.name = name;
+        seat.peer = ctx.peer();
+        seat.aliases.clear();
+        seat.joined = event.at.clone();
+        seat.read = after;
+        seat.gone = false;
+        seat.kicked = false;
+        seat.kick_notice = None;
+        seat.last_activity = std::time::Instant::now();
+        seat.busy = false;
+        seat.delivery = Some(Cursor {
             after,
             accepted: BTreeSet::new(),
-        }),
-    });
+        });
+    } else {
+        room.seats.push(Seat {
+            id,
+            harness: harness.into(),
+            session_id: Some(session.into()),
+            name,
+            peer: ctx.peer(),
+            aliases: Vec::new(),
+            joined: event.at.clone(),
+            read: after,
+            notify_chat: true,
+            notify_pm: true,
+            gone: false,
+            kicked: false,
+            kick_notice: None,
+            last_activity: std::time::Instant::now(),
+            busy: false,
+            delivery: Some(Cursor {
+                after,
+                accepted: BTreeSet::new(),
+            }),
+        });
+    }
     pushes.extend(party::announce(&room, &event, id));
     drop(room);
     for push in pushes {

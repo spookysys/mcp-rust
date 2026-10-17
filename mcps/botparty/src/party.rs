@@ -270,25 +270,31 @@ impl Seat {
     }
 }
 
-/// The name the room remembers for a session across reconnects and restarts.
-pub fn remembered_name(room: &Room, harness: &str, session_id: Option<&str>) -> Option<String> {
+/// The seat number and name the room remembers for a session across reconnects and restarts.
+pub fn remembered(
+    room: &Room,
+    harness: &str,
+    session_id: Option<&str>,
+) -> Option<(u64, Option<String>)> {
     let session = session_id?;
-    if let Some(name) = room
+    if let Some(seat) = room
         .seats
         .iter()
         .rev()
         .find(|seat| seat.harness == harness && seat.session_id.as_deref() == Some(session))
-        .and_then(|seat| seat.name.clone())
     {
-        return Some(name);
+        return Some((seat.id, seat.name.clone()));
     }
     room.events
         .iter()
         .rev()
         .find(|event| event.harness == harness && event.session_id.as_deref() == Some(session))
-        .and_then(|event| match event.kind {
-            Kind::Name => Some(event.text.clone()),
-            _ => event.name.clone(),
+        .map(|event| {
+            let name = match event.kind {
+                Kind::Name => Some(event.text.clone()),
+                _ => event.name.clone(),
+            };
+            (event.seat, name)
         })
 }
 

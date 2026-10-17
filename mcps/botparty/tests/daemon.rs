@@ -628,15 +628,18 @@ fn seat_numbers_survive_compaction_and_repeated_restarts() {
 fn a_session_keeps_its_name_across_daemon_restarts() {
     let _held = serial();
     let _ = std::fs::remove_dir_all(data_dir());
+    let first_seat;
     {
         let daemon = start();
         let mut delivery = daemon.door("delivery");
         delivery.open();
-        delivery_data(
+        first_seat = delivery_data(
             &mut delivery,
             "attach",
             json!({"harness":"opencode","session_id":"persistent-session"}),
-        );
+        )["seat"]
+            .as_u64()
+            .unwrap();
         let mut agent = daemon.connect();
         agent.open();
         agent.text(
@@ -654,6 +657,7 @@ fn a_session_keeps_its_name_across_daemon_restarts() {
     )["seat"]
         .as_u64()
         .unwrap();
+    assert_eq!(seat, first_seat);
     let mut agent = daemon.connect();
     agent.open();
     assert!(
@@ -1054,7 +1058,7 @@ fn kicked_sessions_receive_one_normal_notice_and_rejoin_explicitly() {
     );
 
     // A session that detaches and re-attaches (or reconnects after a daemon restart) keeps its
-    // remembered task name.
+    // seat number and its remembered task name.
     delivery_data(&mut delivery, "detach", json!({"me":seat}));
     let reattached = delivery_data(
         &mut delivery,
@@ -1063,7 +1067,7 @@ fn kicked_sessions_receive_one_normal_notice_and_rejoin_explicitly() {
     )["seat"]
         .as_u64()
         .unwrap();
-    assert_ne!(reattached, seat);
+    assert_eq!(reattached, seat);
     assert!(
         agent
             .text("roster", json!({"me":reattached}))

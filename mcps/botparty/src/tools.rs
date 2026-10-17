@@ -200,7 +200,8 @@ pub(crate) fn join_peer(
 ) -> Result<Out, String> {
     let mut room = party::room();
     let mut pushes = party::sweep(&mut room);
-    let name = name.or_else(|| party::remembered_name(&room, &harness, session_id.as_deref()));
+    let remembered = party::remembered(&room, &harness, session_id.as_deref());
+    let name = name.or_else(|| remembered.as_ref().and_then(|(_, name)| name.clone()));
 
     let mut backfill: Vec<Event> = room
         .events
@@ -235,8 +236,14 @@ pub(crate) fn join_peer(
         room.seats[at].name = name.clone();
         room.seats[at].read = room.next_id - 1;
     } else {
-        id = room.next_seat;
-        room.next_seat += 1;
+        id = match remembered {
+            Some((id, _)) => id,
+            None => {
+                let id = room.next_seat;
+                room.next_seat += 1;
+                id
+            }
+        };
         let actor = Actor {
             seat: id,
             harness: harness.clone(),
@@ -244,24 +251,45 @@ pub(crate) fn join_peer(
             name: name.clone(),
         };
         let event = party::push(&mut room, Kind::Join, actor, None, String::new())?;
-        room.seats.push(Seat {
-            id,
-            harness: harness.clone(),
-            session_id,
-            name: name.clone(),
-            peer,
-            aliases: Vec::new(),
-            delivery: None,
-            joined: net::tz::format(Stamp::now()),
-            read: event.id,
-            notify_chat: true,
-            notify_pm: true,
-            gone: false,
-            kicked: false,
-            kick_notice: None,
-            last_activity: std::time::Instant::now(),
-            busy: false,
-        });
+        if let Some(at) = room
+            .seats
+            .iter()
+            .position(|seat| seat.id == id && seat.gone)
+        {
+            let seat = &mut room.seats[at];
+            seat.harness = harness.clone();
+            seat.session_id = session_id;
+            seat.name = name.clone();
+            seat.peer = peer;
+            seat.aliases.clear();
+            seat.delivery = None;
+            seat.joined = net::tz::format(Stamp::now());
+            seat.read = event.id;
+            seat.gone = false;
+            seat.kicked = false;
+            seat.kick_notice = None;
+            seat.last_activity = std::time::Instant::now();
+            seat.busy = false;
+        } else {
+            room.seats.push(Seat {
+                id,
+                harness: harness.clone(),
+                session_id,
+                name: name.clone(),
+                peer,
+                aliases: Vec::new(),
+                delivery: None,
+                joined: net::tz::format(Stamp::now()),
+                read: event.id,
+                notify_chat: true,
+                notify_pm: true,
+                gone: false,
+                kicked: false,
+                kick_notice: None,
+                last_activity: std::time::Instant::now(),
+                busy: false,
+            });
+        }
         pushes.extend(party::announce(&room, &event, id));
     }
 
