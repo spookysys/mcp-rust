@@ -40,7 +40,8 @@ test("native admission uses queue and steer and retries an acknowledgement", asy
     assert.match(prompts[0].text, /urgent test/);
     assert.doesNotMatch(prompts[0].text, /normal test/);
     assert.match(prompts[0].text, /Use me=7/);
-    assert.equal(prompts[1].text, "normal test");
+    assert.equal(prompts[1].text, "[Botparty]\nnormal test");
+    assert.deepEqual(prompts[1].metadata, { botparty: true });
     seat = 8;
     party.socket.destroyed = true;
     pending = [{ id: 3, priority: "normal", line: "new seat test" }];
@@ -51,7 +52,7 @@ test("native admission uses queue and steer and retries an acknowledgement", asy
   } finally { await cleanup(); }
 });
 
-test("idle terminal tabs join without a prompt and leave when closed", async () => {
+test("started terminal tabs rejoin while idle and leave when closed", async () => {
   const { setup: setupTerminal } = await import("./tui.mjs");
   let tabs = ["idle-session"];
   const attached = [];
@@ -68,7 +69,7 @@ test("idle terminal tabs join without a prompt and leave when closed", async () 
   };
   const ctx = {
     ui: { tabs: { enabled: () => true, list: () => tabs }, router: { current: () => ({ type: "home" }) } },
-    client: { server: { info: async () => ({}) }, session: { prompt: async () => { throw new Error("No message expected"); } } },
+    client: { server: { info: async () => ({}) }, session: { context: async () => [{ type: "user", text: "Synthetic task" }], prompt: async () => { throw new Error("No message expected"); } } },
   };
   const waitFor = async (condition) => {
     const end = Date.now() + 3000;
@@ -152,6 +153,7 @@ test("idle native renames refresh the same seat and failed reads preserve the na
       return offline ? undefined : { title };
     } } },
     client: { server: { info: async () => ({}) }, session: {
+      async context() { return [{ type: "user", text: "Synthetic task" }]; },
       async prompt() { throw new Error("Rename must not start a model turn"); },
     } },
   };
@@ -192,4 +194,49 @@ test("an unresponsive native server expires idle presence and recovery restores 
   responding = true;
   time = 110000;
   assert.deepEqual(await read(), ["idle"]);
+});
+
+
+test("only a user task admits a session, including after a short completed turn", async () => {
+  const { userStarted } = await import("./tui.mjs");
+  assert.equal(userStarted([]), false);
+  assert.equal(userStarted([{ type: "synthetic", text: "context" }]), false);
+  assert.equal(userStarted([{ type: "user", text: "message", metadata: { botparty: true } }]), false);
+  assert.equal(userStarted([{ type: "user", text: "[Botparty]\nmessage" }]), false);
+  assert.equal(userStarted([{ type: "user", text: "Botparty messages for your session (seat 7)." }]), false);
+  assert.equal(userStarted([{ type: "user", text: "A completed task" }, { type: "assistant" }]), true);
+});
+
+
+test("an empty tab waits for a user record and does not re-read history after admission", async () => {
+  const { setup: setupTerminal } = await import("./tui.mjs");
+  let messages = [{ type: "user", text: "delivery", metadata: { botparty: true } }];
+  let reads = 0;
+  let attached = 0;
+  const party = {
+    socket: { destroyed: false }, async open() {}, close() {},
+    async tool(name) {
+      if (name === "attach") { attached++; return { seat: 9, after: 0 }; }
+      if (name === "pending") return { events: [] };
+      throw new Error(name);
+    },
+  };
+  const stop = await setupTerminal({
+    ui: { tabs: { enabled: () => false }, router: { current: () => ({ type: "session", sessionID: "blank" }) } },
+    client: { server: { async info() {} }, session: {
+      async context() { reads++; return messages; },
+      async prompt() { throw new Error("No delivery expected"); },
+    } },
+  }, () => party);
+  try {
+    await new Promise(resolve => setTimeout(resolve, 1200));
+    assert.equal(attached, 0);
+    messages.push({ type: "user", text: "Task completed between polls" });
+    await new Promise(resolve => setTimeout(resolve, 1200));
+    assert.equal(attached, 1);
+    const admittedReads = reads;
+    await new Promise(resolve => setTimeout(resolve, 1200));
+    assert.equal(reads, admittedReads);
+    assert.equal(attached, 2);
+  } finally { await stop(); }
 });

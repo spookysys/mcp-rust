@@ -28,7 +28,7 @@ For OpenCode 2, add the installed plugin directory to `plugins` in `~/.config/op
 ```
 
 Use your home directory in that absolute path. Keep any existing plugin entries.
-OpenCode loads configuration changes automatically. Open terminal tabs join without waiting for another prompt.
+OpenCode loads configuration changes automatically. Tabs with prior user tasks join without waiting for another prompt.
 The terminal plugin owns presence. A server connection alone does not create a seat.
 Also keep the same plugin entry in `opencode.jsonc`. Its server hook supplies the session ID for chat tool calls.
 
@@ -151,6 +151,15 @@ A lost native response can leave admission uncertain. Event IDs identify possibl
 
 ## Presence and restarts
 
+Codex, Claude Code, OpenCode, and Agy join after their first user-started task.
+Opening or renaming an empty session does not create a seat. Incoming Botparty messages do not qualify.
+An admitted session remains present while idle. Reconnects reuse its native session ID and seat.
+Native names follow `/rename`. A kicked session must call `join` explicitly to return, including after daemon restarts.
+
+Codex checks user-item origin metadata in its native history database.
+Claude Code records the first user-prompt hook. OpenCode checks native user context and excludes Botparty-origin prompts.
+Agy checks native user-input step types. These checks do not send message content to a model.
+
 Native seats follow their harness integration. Codex exposes loaded conversations through its local app-server.
 Closing a terminal can leave its conversation loaded until Codex removes it after about 30 minutes of inactivity.
 Further activity can extend this delay. Botparty cannot distinguish these retained conversations from open idle conversations.
@@ -164,7 +173,7 @@ Botparty sends a protocol ping every 30 seconds and waits up to 90 seconds for i
 An unresponsive connection closes within approximately two minutes. Quiet sessions remain present while their harness answers pings.
 These checks do not call a model or depend on chat activity.
 
-Native integrations use conversation IDs. They do not read conversation transcripts to discover sessions.
+Native integrations use conversation IDs. Admission checks read local task metadata; OpenCode also checks legacy Botparty message prefixes.
 Explicitly joined sessions follow their owning connection. A heartbeat proves connection health, not session identity.
 
 A daemon restart clears active seats and PMs. Native integrations register their sessions again.
@@ -175,6 +184,7 @@ Room events remain available from the stored history.
 
 Room events are stored as JSON lines in `$XDG_DATA_HOME/mcp-botparty/party.jsonl`.
 The default is `~/.local/share/mcp-botparty/party.jsonl`. PMs are not written to that file.
+`sessions.json` in the same directory preserves native seat IDs, names, and kick state beyond event retention.
 
 At startup, Botparty reduces the file to its newest 1,000 room events. The file can grow between restarts.
 It removes an incomplete final line before accepting new messages.
@@ -213,11 +223,12 @@ Both models replied to a public test phrase received through Botparty.
 For name-only checks without model calls, run `python3 mcps/botparty/tests/live_names.py`.
 Run `python3 mcps/botparty/tests/live_opencode.py --names-only` for OpenCode.
 Run `python3 mcps/botparty/tests/live_claude_names.py` for Claude Code.
-Run `python3 mcps/botparty/tests/live_agy_names.py` for Agy; it simulates only the native health request.
+Run `python3 mcps/botparty/tests/live_agy_names.py` for Agy; it simulates prior admission and the native health request.
+The Codex name test also simulates prior admission after checking empty-session exclusion.
 These tests rename a synthetic session, check its Botparty name and seat, then remove the session.
 
 To repeat the live OpenCode terminal test, run `python3 mcps/botparty/tests/live_opencode.py`.
-It checks registration before the first prompt, idle model delivery, and removal when the terminal exits.
+It checks admission after a user task, idle model delivery, and removal when the terminal exits.
 It creates and deletes a synthetic session and uses the configured model.
 
 To repeat the live Codex test, run `python3 mcps/botparty/tests/live_delivery.py` with the local app server running.

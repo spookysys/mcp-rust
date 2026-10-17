@@ -39,6 +39,7 @@ fn binding(peer: Peer) -> Option<(PathBuf, String, u32)> {
             && let Ok(marker) = serde_json::from_slice::<Value>(&bytes)
             && marker["started"].as_str() == Some(&started)
             && marker["channel"].as_bool() == Some(true)
+            && marker["eligible"].as_bool() == Some(true)
             && let Some(session) = marker["session_id"].as_str()
             && !session.is_empty()
             && session.len() <= 200

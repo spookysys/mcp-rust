@@ -1081,7 +1081,7 @@ fn claude_channels_require_a_live_session_marker_and_deliver_at_hook_boundaries(
     let marker = |busy: bool, started: &str| {
         std::fs::write(
             &path,
-            json!({"session_id":"synthetic-claude", "channel":true,"started":started,"busy":busy})
+            json!({"session_id":"synthetic-claude", "channel":true,"eligible":true,"started":started,"busy":busy})
                 .to_string(),
         )
         .unwrap();
@@ -1251,5 +1251,88 @@ fn kicked_sessions_receive_one_normal_notice_and_rejoin_explicitly() {
         agent
             .text("roster", json!({"me":reattached}))
             .contains("Active again")
+    );
+}
+
+#[test]
+fn native_identity_and_kick_survive_compaction_and_repeated_restarts() {
+    let _held = serial();
+    let _ = std::fs::remove_dir_all(data_dir());
+    let identity = json!({"harness":"opencode","session_id":"quiet-native-session"});
+    let seat;
+    {
+        let daemon = start();
+        let mut delivery = daemon.door("delivery");
+        delivery.open();
+        seat = delivery_data(
+            &mut delivery,
+            "attach",
+            json!({"harness":"opencode","session_id":"quiet-native-session","name":"Quiet native task"}),
+        )["seat"].as_u64().unwrap();
+        let mut admin = daemon.door("admin");
+        admin.open();
+        std::thread::sleep(Duration::from_millis(1100));
+        assert_eq!(
+            delivery_data(
+                &mut admin,
+                "kick_inactive",
+                json!({"threshold_seconds":1,"seats":[seat]})
+            )["kicked"],
+            json!([seat])
+        );
+        // More than the retained event window must not erase the quiet session's identity or kick.
+        for _ in 0..1001 {
+            admin.text("human_say", json!({"text":"Compaction fixture"}));
+        }
+    }
+    for _ in 0..2 {
+        let daemon = start();
+        let mut delivery = daemon.door("delivery");
+        delivery.open();
+        assert_eq!(
+            delivery_data(&mut delivery, "attach", identity.clone())["seat"],
+            seat
+        );
+        let mut admin = daemon.door("admin");
+        admin.open();
+        assert_eq!(admin.resource("mcp://party")["here"], json!([]));
+        let pending = delivery_data(&mut delivery, "pending", json!({"me":seat,"active":true}));
+        assert_eq!(pending["kicked"], true);
+        assert_eq!(pending["events"], json!([]));
+    }
+    {
+        let daemon = start();
+        let mut delivery = daemon.door("delivery");
+        delivery.open();
+        assert_eq!(
+            delivery_data(&mut delivery, "attach", identity.clone())["seat"],
+            seat
+        );
+        let mut agent = daemon.connect();
+        agent.open();
+        assert_eq!(seat_from(&agent.text("join", identity.clone())), seat);
+        let mut admin = daemon.door("admin");
+        admin.open();
+        let here = admin.resource("mcp://party")["here"].clone();
+        assert_eq!(here.as_array().unwrap().len(), 1);
+        assert_eq!(here[0]["seat"], seat);
+        assert_eq!(here[0]["name"], "Quiet native task");
+    }
+    let daemon = start();
+    let mut delivery = daemon.door("delivery");
+    delivery.open();
+    assert_eq!(
+        delivery_data(&mut delivery, "attach", identity)["seat"],
+        seat
+    );
+    let mut admin = daemon.door("admin");
+    admin.open();
+    let here = admin.resource("mcp://party")["here"].clone();
+    assert_eq!(here.as_array().unwrap().len(), 1);
+    assert_eq!(here[0]["seat"], seat);
+    assert_eq!(here[0]["name"], "Quiet native task");
+    assert_ne!(
+        delivery_data(&mut delivery, "pending", json!({"me":seat}))["kicked"],
+        true
     );
 }

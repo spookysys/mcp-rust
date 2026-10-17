@@ -106,6 +106,7 @@ fn attach(ctx: &Ctx) -> Result<Out, String> {
         }
         return Ok(result.into());
     }
+    let kicked = party::was_kicked(&room, harness, Some(session));
     let after = match ctx.args.get("after") {
         None => room.next_id - 1,
         Some(value) => value
@@ -123,18 +124,26 @@ fn attach(ctx: &Ctx) -> Result<Out, String> {
     };
     let name_from_harness = name.is_some();
     let name = name.unwrap_or(remembered_name);
-    let event = party::push(
-        &mut room,
-        Kind::Join,
-        Actor {
-            seat: id,
-            harness: harness.into(),
-            session_id: Some(session.into()),
-            name: name.clone(),
-        },
-        None,
-        String::new(),
-    )?;
+    let event = if kicked {
+        None
+    } else {
+        Some(party::push(
+            &mut room,
+            Kind::Join,
+            Actor {
+                seat: id,
+                harness: harness.into(),
+                session_id: Some(session.into()),
+                name: name.clone(),
+            },
+            None,
+            String::new(),
+        )?)
+    };
+    let joined = event
+        .as_ref()
+        .map(|event| event.at.clone())
+        .unwrap_or_else(|| net::tz::format(net::Stamp::now()));
     if let Some(at) = room
         .seats
         .iter()
@@ -145,10 +154,10 @@ fn attach(ctx: &Ctx) -> Result<Out, String> {
         seat.name_from_harness = name_from_harness;
         seat.peer = ctx.peer();
         seat.aliases.clear();
-        seat.joined = event.at.clone();
+        seat.joined = joined.clone();
         seat.read = after;
-        seat.gone = false;
-        seat.kicked = false;
+        seat.gone = kicked;
+        seat.kicked = kicked;
         seat.kick_notice = None;
         seat.last_activity = std::time::Instant::now();
         seat.busy = false;
@@ -165,12 +174,12 @@ fn attach(ctx: &Ctx) -> Result<Out, String> {
             name_from_harness,
             peer: ctx.peer(),
             aliases: Vec::new(),
-            joined: event.at.clone(),
+            joined,
             read: after,
             notify_chat: true,
             notify_pm: true,
-            gone: false,
-            kicked: false,
+            gone: kicked,
+            kicked,
             kick_notice: None,
             last_activity: std::time::Instant::now(),
             busy: false,
@@ -180,7 +189,9 @@ fn attach(ctx: &Ctx) -> Result<Out, String> {
             }),
         });
     }
-    pushes.extend(party::announce(&room, &event, id));
+    if let Some(event) = event {
+        pushes.extend(party::announce(&room, &event, id));
+    }
     drop(room);
     for push in pushes {
         push.send();

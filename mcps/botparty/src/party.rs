@@ -8,7 +8,7 @@
 //! The file is the room's memory across restarts. It holds every room-visible event and nothing else: a
 //! private message is meant for one seat and lives only as long as the daemon does.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -287,17 +287,53 @@ pub fn remembered(
     {
         return Some((seat.id, seat.name.clone()));
     }
-    room.events
-        .iter()
-        .rev()
-        .find(|event| event.harness == harness && event.session_id.as_deref() == Some(session))
-        .map(|event| {
-            let name = match event.kind {
-                Kind::Name => (!event.text.is_empty()).then(|| event.text.clone()),
-                _ => event.name.clone(),
-            };
-            (event.seat, name)
-        })
+    room.identities
+        .get(&(harness.to_owned(), session.to_owned()))
+        .map(|identity| (identity.seat, identity.name.clone()))
+}
+
+#[derive(Clone)]
+struct Identity {
+    event: u64,
+    seat: u64,
+    name: Option<String>,
+    kicked: bool,
+}
+
+fn remember(identities: &mut BTreeMap<(String, String), Identity>, event: &Event) {
+    let Some(session) = &event.session_id else {
+        return;
+    };
+    let key = (event.harness.clone(), session.clone());
+    let previous = identities.get(&key);
+    if previous.is_some_and(|old| old.event >= event.id) {
+        return;
+    }
+    let kicked = match event.kind {
+        Kind::Join => false,
+        Kind::Leave if event.text == "kicked" => true,
+        _ => previous.is_some_and(|old| old.kicked),
+    };
+    let name = if event.kind == Kind::Name {
+        (!event.text.is_empty()).then(|| event.text.clone())
+    } else {
+        event.name.clone()
+    };
+    identities.insert(
+        key,
+        Identity {
+            event: event.id,
+            seat: event.seat,
+            name,
+            kicked,
+        },
+    );
+}
+
+pub fn was_kicked(room: &Room, harness: &str, session: Option<&str>) -> bool {
+    session
+        .and_then(|id| room.identities.get(&(harness.to_owned(), id.to_owned())))
+        .is_some_and(|identity| identity.kicked)
 }
 
 /// Who is here, what happened, and where the memory of it lives.
@@ -308,6 +344,7 @@ pub struct Room {
     pub next_seat: u64,
     pub events: VecDeque<Event>,
     pub seats: Vec<Seat>,
+    identities: BTreeMap<(String, String), Identity>,
     /// Where the room is written. `None` only before [`load`], which `main` runs before any socket
     /// accepts.
     file: Option<PathBuf>,
@@ -322,6 +359,7 @@ impl Room {
             next_seat: 1,
             events: VecDeque::new(),
             seats: Vec::new(),
+            identities: BTreeMap::new(),
             file: None,
             _data_lock: None,
         }
@@ -394,6 +432,42 @@ pub fn load() -> Result<(), String> {
     let complete = std::str::from_utf8(&bytes[..complete_len])
         .map_err(|e| format!("{}: invalid UTF-8: {e}", file.display()))?;
 
+    // Save identities before compacting the event log, so quiet sessions retain seats and kicks.
+    let mut identities = BTreeMap::new();
+    if let Some(value) = mcp::store::load(file.parent().unwrap(), "sessions.json")? {
+        let entries = value
+            .as_array()
+            .ok_or("invalid Botparty session registry")?;
+        for entry in entries {
+            let harness = entry["harness"].as_str().ok_or("invalid session harness")?;
+            let session = entry["session_id"].as_str().ok_or("invalid session ID")?;
+            let event = entry["event"]
+                .as_u64()
+                .filter(|id| *id > 0 && *id < u64::MAX)
+                .ok_or("invalid session event")?;
+            let seat = entry["seat"]
+                .as_u64()
+                .filter(|id| *id > 0 && *id < u64::MAX)
+                .ok_or("invalid session seat")?;
+            let name = match entry.get("name") {
+                Some(Value::Null) => None,
+                Some(Value::String(name)) => Some(name.clone()),
+                _ => return Err("invalid session name".into()),
+            };
+            let kicked = entry["kicked"]
+                .as_bool()
+                .ok_or("invalid session kick flag")?;
+            identities.insert(
+                (harness.to_owned(), session.to_owned()),
+                Identity {
+                    event,
+                    seat,
+                    name,
+                    kicked,
+                },
+            );
+        }
+    }
     let mut events = VecDeque::new();
     for (at, line) in complete.lines().enumerate() {
         let value: Value = serde_json::from_str(line)
@@ -414,13 +488,19 @@ pub fn load() -> Result<(), String> {
                 at + 1
             ));
         }
+        remember(&mut identities, &event);
         events.push_back(event);
     }
 
     // A number is never given to a second session, and that holds across a restart: the new numbers
     // start above every seat number the file still remembers. Measured before the trim below, so a
     // busy low-numbered seat cannot hide a high number that fell off the end.
-    let highest_seat = events.iter().map(|event| event.seat).max().unwrap_or(0);
+    let highest_seat = events
+        .iter()
+        .map(|event| event.seat)
+        .chain(identities.values().map(|identity| identity.seat))
+        .max()
+        .unwrap_or(0);
 
     // The room is smaller than the file when the file grew past what the room keeps. The newest
     // events win: a session that joins later wants the recent room, not its beginning.
@@ -430,8 +510,15 @@ pub fn load() -> Result<(), String> {
     }
 
     let mut room = room();
-    room.next_id = events.back().map_or(1, |event| event.id + 1);
+    room.next_id = events
+        .iter()
+        .map(|event| event.id)
+        .chain(identities.values().map(|identity| identity.event))
+        .max()
+        .unwrap_or(0)
+        + 1;
     room.next_seat = (highest_seat + 1).max(room.next_id);
+    room.identities = identities;
     room.events = events;
     room.file = Some(file.clone());
     room._data_lock = Some(data_lock);
@@ -448,6 +535,10 @@ pub fn load() -> Result<(), String> {
 /// room behind.
 fn rewrite(file: &Path) -> Result<(), String> {
     let room = room();
+    let identities: Vec<Value> = room.identities.iter().map(|((harness, session), identity)| {
+        json!({"harness":harness,"session_id":session,"event":identity.event,"seat":identity.seat,"name":identity.name,"kicked":identity.kicked})
+    }).collect();
+    mcp::store::save(file.parent().unwrap(), "sessions.json", &json!(identities))?;
     let mut text = String::new();
     for event in room.events.iter().filter(|event| event.kind.kept()) {
         text.push_str(&event.json().to_string());
@@ -527,6 +618,7 @@ pub fn push_message(
     };
     if kind.kept() {
         append(room, &event)?;
+        remember(&mut room.identities, &event);
     }
     room.next_id += 1;
     room.events.push_back(event.clone());

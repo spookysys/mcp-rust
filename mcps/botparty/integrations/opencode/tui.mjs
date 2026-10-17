@@ -29,9 +29,35 @@ export function sessionReader(ctx, now = Date.now) {
   };
 }
 
+// Native user records survive short turns and client restarts. Botparty marks its own input.
+export function userStarted(messages) {
+  return messages.some(message => message.type === "user"
+    && message.metadata?.botparty !== true
+    && !message.text?.startsWith("Botparty messages for your session (seat ")
+    && !message.text?.startsWith("[Botparty]")
+    // Older deliveries did not carry metadata after the first message.
+    && !/^\[\d+\] \d{4}-\d{2}-\d{2}T/.test(message.text ?? ""));
+}
+
 export async function setup(ctx, connect) {
+  const present = sessionReader(ctx);
+  const started = new Set();
   return delivery({
-    openSessions: sessionReader(ctx),
+    async openSessions() {
+      const open = await present();
+      const eligible = [];
+      for (const id of open) {
+        if (!started.has(id)) {
+          try {
+            const messages = await ctx.client.session.context({ sessionID: id },
+              { signal: AbortSignal.timeout(3000) });
+            if (userStarted(messages)) started.add(id);
+          } catch { /* An unknown session must not join. Retry after the native server recovers. */ }
+        }
+        if (started.has(id)) eligible.push(id);
+      }
+      return eligible;
+    },
     name(sessionID) {
       return ctx.data?.session?.get(sessionID)?.title;
     },

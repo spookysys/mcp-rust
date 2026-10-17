@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Bind Claude Code sessions to their channel connection and admit urgent messages at hooks."""
+"""Join Claude Code sessions after user work starts and admit urgent messages at hooks."""
+import hashlib
 import importlib.util
 import json
 import os
@@ -60,6 +61,27 @@ def urgent(session, pid):
         party.close()
 
 
+def task_started(event):
+    if event.get("hook_event_name") != "UserPromptSubmit":
+        return False
+    prompt = event.get("prompt")
+    if not isinstance(prompt, str):
+        return False
+    prompt = prompt.strip()
+    # Native channel inputs have this envelope but no origin field in the hook payload.
+    return bool(prompt) and not prompt.startswith('<channel source="')
+
+
+def eligible(event):
+    state = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
+    key = hashlib.sha256(event["session_id"].encode()).hexdigest()
+    path = state / "mcp-botparty" / "claude-started" / key
+    if task_started(event):
+        path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        path.touch(mode=0o600, exist_ok=True)
+    return path.is_file()
+
+
 def run(event):
     parent = parent_session()
     if parent is None:
@@ -88,7 +110,7 @@ def run(event):
         except (OSError, RuntimeError, ValueError) as error:
             print(f"Botparty Claude delivery: {type(error).__name__}", file=sys.stderr)
     config = Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude"))
-    marker = {"session_id": session, "started": started, "channel": True, "busy": busy or bool(text),
+    marker = {"session_id": session, "started": started, "channel": True, "eligible": eligible(event), "busy": busy or bool(text),
               "native_registry": str((config / "sessions" / f"{pid}.json").absolute())}
     temporary = path.with_suffix(f".{os.getpid()}.tmp")
     temporary.write_text(json.dumps(marker))

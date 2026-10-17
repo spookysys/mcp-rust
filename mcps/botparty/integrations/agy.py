@@ -34,15 +34,41 @@ def read(path):
         return {}
 
 
+def user_task_started(app, session):
+    if not session or Path(session).name != session:
+        return False
+    path = Path(app) / 'conversations' / (session + '.db')
+    try:
+        database = sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=0.1)
+        try:
+            # Native USER_INPUT is 14. System messages, including agent messages, are separate steps.
+            return bool(database.execute('SELECT EXISTS(SELECT 1 FROM steps WHERE step_type = 14)').fetchone()[0])
+        finally:
+            database.close()
+    except sqlite3.Error:
+        return False
+
+
 def hook(event, payload):
     session = payload.get('conversationId')
     if not session:
         return {}
     path = directory(session)
-    if event in ('SessionStart', 'PreInvocation', 'Stop'):
-        save(path.with_suffix('.turn'), {'busy': event != 'Stop'})
+    if event == 'SessionStart':
+        if path.with_suffix('.turn').exists():
+            save(path.with_suffix('.turn'), {'busy': False})
+        return {}
+    if event == 'Stop':
+        save(path.with_suffix('.turn'), {'busy': not payload.get('fullyIdle', True)})
+        return {}
+    artifacts = Path(payload.get('artifactDirectoryPath', ''))
+    if event != 'PreInvocation' or artifacts.name != session or artifacts.parent.name != 'brain':
+        return {}
+    if not user_task_started(artifacts.parent.parent, session):
+        return {}
+    save(path.with_suffix('.turn'), {'busy': True})
     ready = read(path.with_suffix('.ready'))
-    if event == 'Stop' or time.time() - ready.get('healthy_at', 0) < 90:
+    if time.time() - ready.get('healthy_at', 0) < 90:
         return {}
     import shlex
     command = 'python3 ' + shlex.quote(str(Path(__file__).resolve())) + ' bootstrap'
@@ -77,6 +103,7 @@ class Agy:
         self.presence = Path(self.env['ANTIGRAVITY_APP_DATA_DIR']) / 'presence' / (self.session + '.lock')
         self.announced = None
         self.last_healthy = time.monotonic()
+        self.started = False
 
     def call(self, operation, *arguments):
         try:
@@ -105,9 +132,13 @@ class Agy:
     def sessions(self):
         if not self.open():
             return {}
+        if not self.started:
+            self.started = user_task_started(self.env['ANTIGRAVITY_APP_DATA_DIR'], self.session)
+            if not self.started:
+                return {}
         self.call('get-conversation-metadata', self.session)
         self.last_healthy = time.monotonic()
-        session = {'status': 'active' if read(self.path.with_suffix('.turn')).get('busy', True) else 'idle'}
+        session = {'status': 'active' if read(self.path.with_suffix('.turn')).get('busy', False) else 'idle'}
         # The native metadata command omits titles. Agy keeps them in its summary index.
         index = Path(self.env['ANTIGRAVITY_APP_DATA_DIR']) / 'conversation_summaries.db'
         try:
@@ -218,6 +249,8 @@ def serve():
 def bootstrap():
     # Native run_command supplies these credentials. Hooks and MCP children do not receive them.
     native = Agy()
+    if not user_task_started(native.env['ANTIGRAVITY_APP_DATA_DIR'], native.session):
+        raise NativeError('Botparty waits for a user-started task in this conversation')
     child = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), 'serve'],
                              env=native.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                              stderr=subprocess.DEVNULL, start_new_session=True, text=True)

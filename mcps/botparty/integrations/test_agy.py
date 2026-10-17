@@ -28,9 +28,27 @@ class IntegrationTest(unittest.TestCase):
                    ANTIGRAVITY_APP_DATA_DIR=self.temp.name)
         return agy.Agy(env)
 
-    def test_hook_requests_bootstrap_until_helper_has_native_health(self):
-        payload = {'conversationId': 'synthetic'}
-        result = agy.hook('SessionStart', payload)
+    def steps(self, *kinds):
+        directory = Path(self.temp.name) / 'conversations'
+        directory.mkdir(exist_ok=True)
+        with contextlib.closing(sqlite3.connect(directory / 'synthetic.db')) as database:
+            with database:
+                database.execute('CREATE TABLE IF NOT EXISTS steps (step_type INTEGER)')
+                database.executemany('INSERT INTO steps VALUES (?)', [(kind,) for kind in kinds])
+
+    def payload(self):
+        return {'conversationId': 'synthetic',
+                'artifactDirectoryPath': str(Path(self.temp.name) / 'brain/synthetic')}
+
+    def test_hook_waits_for_user_task_then_requests_bootstrap(self):
+        payload = self.payload()
+        self.assertEqual({}, agy.hook('SessionStart', payload))
+        self.assertEqual({}, agy.hook('PreInvocation', payload))
+        self.steps(101, 90)
+        self.assertEqual({}, agy.hook('PreInvocation', payload))
+        self.steps(14)
+        self.assertEqual({}, agy.hook('SessionStart', payload))
+        result = agy.hook('PreInvocation', payload)
         self.assertIn('native run_command', result['injectSteps'][0]['systemMessage']['systemMessage'])
         path = agy.directory('synthetic')
         agy.save(path.with_suffix('.ready'), {'healthy_at': agy.time.time(), 'seat': 7})
@@ -38,6 +56,28 @@ class IntegrationTest(unittest.TestCase):
         self.assertTrue(agy.read(path.with_suffix('.turn'))['busy'])
         self.assertEqual({}, agy.hook('Stop', payload))
         self.assertFalse(agy.read(path.with_suffix('.turn'))['busy'])
+        self.assertEqual({}, agy.hook('Stop', dict(payload, fullyIdle=False)))
+        self.assertTrue(agy.read(path.with_suffix('.turn'))['busy'])
+
+    def test_bootstrap_refuses_session_without_user_task(self):
+        with patch.object(agy, 'Agy', return_value=self.native()), patch.object(agy.subprocess, 'Popen') as spawn:
+            with self.assertRaisesRegex(agy.NativeError, 'user-started task'):
+                agy.bootstrap()
+            spawn.assert_not_called()
+
+    def test_native_polling_admits_user_task_and_keeps_idle_session(self):
+        native = self.native()
+        self.steps(101)
+        with patch.object(native, 'open', return_value=True), patch.object(native, 'call', return_value={}) as call:
+            self.assertEqual({}, native.sessions())
+            call.assert_not_called()
+            self.steps(14)
+            self.assertEqual({'synthetic': {'status': 'idle'}}, native.sessions())
+            with patch.object(agy, 'user_task_started', side_effect=AssertionError('Must retain admission')):
+                self.assertEqual({'synthetic': {'status': 'idle'}}, native.sessions())
+            resumed = self.native()
+            with patch.object(resumed, 'open', return_value=True), patch.object(resumed, 'call', return_value={}):
+                self.assertEqual({'synthetic': {'status': 'idle'}}, resumed.sessions())
 
     def test_native_credentials_stay_in_the_inherited_environment(self):
         native = self.native()
@@ -50,13 +90,14 @@ class IntegrationTest(unittest.TestCase):
 
     def test_presence_requires_native_lock_and_protocol_response(self):
         native = self.native()
+        self.steps(14)
         native.presence.parent.mkdir()
         native.presence.touch()
         self.assertEqual({}, native.sessions())
         with native.presence.open('r') as owner:
             fcntl.flock(owner, fcntl.LOCK_EX)
             with patch.object(native, 'call', return_value={}) as call:
-                self.assertEqual({'synthetic': {'status': 'active'}}, native.sessions())
+                self.assertEqual({'synthetic': {'status': 'idle'}}, native.sessions())
                 call.assert_called_once_with('get-conversation-metadata', 'synthetic')
             with patch.object(native, 'call', side_effect=agy.NativeError('offline')):
                 with self.assertRaises(agy.NativeError):
@@ -65,6 +106,7 @@ class IntegrationTest(unittest.TestCase):
 
     def test_idle_session_name_follows_summary_index(self):
         native = self.native()
+        self.steps(14)
         index = Path(self.temp.name) / 'conversation_summaries.db'
         database = sqlite3.connect(index)
         self.addCleanup(database.close)

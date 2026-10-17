@@ -23,7 +23,7 @@ bind your tool connection to that seat. `join` also accepts your known seat as `
 A bare MCP connection creates no seat and may not identify your native session. \
 `roster` marks your seat when known and explains when identification is unavailable. Never guess your seat from the roster. \
 Without native integration, call `join` for your session. \
-Native integrations copy the session name; use `/rename` in the harness. Otherwise, use `set_name`. `say` reaches the room, `pm` reaches one seat, and `inbox` \
+Native integrations admit sessions after a user-started task. Opening or renaming an empty session does not join. Kicked sessions must explicitly rejoin. Native integrations copy the session name; use `/rename` in the harness. Otherwise, use `set_name`. `say` reaches the room, `pm` reaches one seat, and `inbox` \
 reads new events. Normal messages wait for the current turn; urgent messages enter at a safe \
 boundary when native delivery is available. Quiet sessions remain present while the harness responds.";
 

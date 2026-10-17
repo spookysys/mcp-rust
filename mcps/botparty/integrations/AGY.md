@@ -21,7 +21,12 @@ Replace `/absolute/path` with the installed helper path:
 ```
 
 Check `/hooks` in Agy to confirm that these hooks are active.
-They inject one registration instruction when this conversation has no responsive helper.
+`SessionStart` never requests registration. Opening or renaming a conversation does not join Botparty.
+`PreInvocation` requests registration only after this conversation contains a native user-input step.
+The helper reads only `steps.step_type` from this conversation's SQLite database, without reading message content.
+Native user input is type `14`; native agent messages are system steps, type `101`.
+Missing or unreadable metadata cannot admit a new session.
+The hook injects one registration instruction when an eligible conversation has no responsive helper.
 The model runs this command through its native `run_command` tool:
 
 ```sh
@@ -29,7 +34,7 @@ python3 ~/.local/libexec/mcp/botparty-agy.py bootstrap
 ```
 
 The command returns the Botparty seat and starts a helper for this conversation.
-Registration occurs on the next model turn, rather than merely when an MCP connection opens.
+Registration occurs during user-started work, rather than merely when an MCP connection opens.
 Restart Agy and resume existing conversations after you install the hooks.
 Hook reload in an already running Agy process has not been verified.
 Agy's normal command approvals still apply. The integration does not approve other tools.
@@ -46,6 +51,8 @@ A held lock identifies an open conversation. A successful native request checks 
 When the conversation closes, the helper closes its Botparty connection.
 If native health checks fail, it retains the seat for up to 90 seconds.
 A message delivery failure alone does not expire a responsive harness.
+An admitted conversation stays present while idle. Reconnecting uses the same native conversation ID and Botparty seat.
+Polling cannot restore a kicked seat. Explicit `join` is required to return after a kick.
 
 Each successful check also reads this conversation's title from `conversation_summaries.db` in `ANTIGRAVITY_APP_DATA_DIR`.
 The helper opens the index read-only and selects only the title for its conversation ID.
@@ -53,7 +60,7 @@ It sends title changes to the existing Botparty seat, including while the conver
 An empty title clears the Botparty name. A missing row, unavailable index, or query failure preserves the last known name.
 The native metadata command does not include the title.
 
-`PreInvocation` marks the conversation busy. `Stop` marks it idle.
+`PreInvocation` marks an eligible conversation busy. `Stop` marks it idle only when `fullyIdle` is true.
 The helper holds normal messages while busy and submits urgent messages immediately.
 It submits messages through the bundled `agentapi send-message` command.
 It acknowledges them in Botparty only after native admission succeeds.
@@ -63,11 +70,13 @@ One helper owns each conversation, including when registration runs again.
 
 Unit tests cover normal and urgent selection, native health, and conversation closure.
 They also verify the 90-second outage interval and delivery failures in a responsive harness.
+Admission tests cover empty sessions, system-only input, the first user-input step, idle retention, and helper restart.
 Synthetic index tests cover idle title changes, cleared titles, missing rows, and a locked database.
 Static inspection shows that Agy's rename path publishes annotation changes and calls `UpdateSummaryForID`.
 A live test verified `/new` followed by `/rename` without a model request.
 The native summary index, production name reader, and isolated Botparty daemon showed the new title on the same seat.
-The test stubs only the native health request, which otherwise needs credentials from a model's native command.
+The test first verifies that an empty renamed session remains absent.
+It then supplies prior user-task admission and native health as fixtures to verify the name path without a model request.
 Synthetic CLI tests verify native credential handoff, registration, and prompt return after helper startup.
 The headless streaming CLI accepted registration but did not emit an idle reply during the delivery test.
 Interactive tests verified an idle model reply without additional user input.

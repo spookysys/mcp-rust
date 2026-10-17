@@ -38,6 +38,10 @@ def run():
                 party = Party(Path(directory, "mcp-botparty-delivery.sock"))
                 page = Party(Path(directory, "mcp-botparty-admin.sock"))
                 bridge = Bridge(party, native)
+                bridge.poll()
+                assert not bridge.seats, "Empty native session must not join"
+                # Admission metadata has its own fixture test; this test sends no model prompt.
+                native.admitted.add(session)
                 seat = None
                 for name in ["Synthetic original name", "Synthetic renamed session"]:
                     native.rpc.call("thread/name/set", {"threadId": session, "name": name})

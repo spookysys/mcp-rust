@@ -1,5 +1,9 @@
 """Admission and retry tests. Native model tests live in tests/live_delivery.py."""
 import unittest
+import json
+import sqlite3
+import tempfile
+from pathlib import Path
 from delivery import Bridge, Codex
 
 
@@ -27,6 +31,32 @@ class DeliveryTests(unittest.TestCase):
         self.codex = Codex.__new__(Codex)
         self.codex.rpc = FakeRpc()
         self.codex.announced = {}
+        self.codex.admitted = set()
+        self.codex.user_started = lambda session: True
+
+    def test_only_native_user_tasks_admit_sessions_and_survive_short_turns(self):
+        with tempfile.TemporaryDirectory() as root:
+            native = Codex.__new__(Codex)
+            native.admitted = set()
+            native.history = Path(root) / "thread_history_1.sqlite"
+            self.assertFalse(native.user_started("empty"))
+            with sqlite3.connect(native.history) as db:
+                db.execute("CREATE TABLE thread_items(thread_id TEXT, item_type TEXT, item_json TEXT)")
+                def add(session, kind, client):
+                    db.execute("INSERT INTO thread_items VALUES (?,?,?)", (session, kind, json.dumps({"clientId":client})))
+                    db.commit()
+                add("bot", "userMessage", "botparty-123")
+                add("system", "agentMessage", None)
+                self.assertFalse(native.user_started("empty"))
+                self.assertFalse(native.user_started("bot"))
+                self.assertFalse(native.user_started("system"))
+                add("user", "userMessage", "native-user-id")
+                self.assertTrue(native.user_started("user"))
+                native.admitted.clear()
+                self.assertTrue(native.user_started("user"))
+                db.execute("DELETE FROM thread_items WHERE thread_id='user'")
+                db.commit()
+                self.assertTrue(native.user_started("user"))
 
     def test_internal_agents_do_not_become_chat_participants(self):
         threads = {

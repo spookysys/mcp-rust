@@ -1,4 +1,4 @@
-"""Exercise idle delivery through a real OpenCode terminal and an isolated Botparty daemon.
+"""Exercise task admission and idle delivery through a real OpenCode terminal and an isolated Botparty daemon.
 
 This optional test calls the configured OpenCode model, unless --names-only is set.
 It deletes its synthetic session.
@@ -28,7 +28,7 @@ daemon = subprocess.Popen([str(repo / 'target/debug/botpartyd')], env=dict(env, 
 server = subprocess.Popen(['opencode', 'serve', '--hostname', '127.0.0.1', '--port', str(port)], env=env, cwd=root.name, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 def api(method, data=None, session=None):
-    args = ['opencode', 'api', '--server', url, method]
+    args = ['opencode', 'api', '--server', url] + (method if isinstance(method, list) else [method])
     if data is not None:
         args += ['--data', json.dumps(data)]
     if session:
@@ -67,14 +67,30 @@ try:
         result = admin.rpc.call('resources/read', {'uri': 'mcp://party', '_meta': admin.meta})
         data = json.loads(result['contents'][0]['text'])
         return data['here']
+    time.sleep(3)
+    assert not any(s.get('session_id') == sid for s in roster()), 'Empty terminal joined'
+    print('Empty terminal stays outside Botparty', flush=True)
+    p.terminate()
+    p.wait(timeout=5)
+    # Import a synthetic completed user task through the native API. No model call is required.
+    snapshot = api(['GET', '/api/experimental/session/' + sid + '/export'])['data']
+    api('session.remove', session=sid)
+    snapshot['messages'] = [{'id': 'msg_synthetic_botparty_task', 'type': 'user',
+                             'time': {'created': int(time.time() * 1000)}, 'text': 'Synthetic completed task'}]
+    api(['POST', '/api/experimental/session/import'], snapshot)
+    master, slave = pty.openpty()
+    p = subprocess.Popen(['opencode', '--server', url, '--session', sid, root.name], env=env,
+                         stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+    os.close(slave)
+    threading.Thread(target=drain, daemon=True).start()
     for _ in range(20):
         seats = roster()
         if any((s.get('session_id') == sid for s in seats)):
             break
         time.sleep(1)
     else:
-        raise RuntimeError('Idle terminal did not join')
-    print('Idle terminal joined before its first prompt', flush=True)
+        raise RuntimeError('Started idle terminal did not join')
+    print('Completed user task joins while idle', flush=True)
     if '--names-only' in sys.argv:
         seat = next(s for s in roster() if s.get('session_id') == sid)
         assert seat['name'] == 'Synthetic Botparty terminal test', seat

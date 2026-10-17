@@ -16,7 +16,7 @@ def run():
     native = Codex(path, include_ephemeral=True)
     receiver = Codex(path, include_ephemeral=True)
     session = receiver.rpc.call("thread/start", {
-        "ephemeral": True,
+        "ephemeral": False,
         "developerInstructions": (
             "This is a synthetic delivery test. Do not call tools. "
             "Reply in this conversation with the received public BP_NATIVE test phrase."
@@ -50,10 +50,16 @@ def run():
             bridge = Bridge(party, native)
             bridge.poll()
             sender = Party(Path(directory, "mcp-botparty.sock"))
+            sender.tool("join", harness="test", session_id="synthetic-sender")
             receiver.rpc.call("turn/start", {
                 "threadId": session,
                 "input": [{"type": "text", "text": "Write 200 numbered lines counting from 1 to 200. Do not call tools."}],
             })
+            deadline = time.monotonic() + 10
+            while session not in bridge.seats and time.monotonic() < deadline:
+                bridge.poll()
+                time.sleep(0.1)
+            assert session in bridge.seats, "user task did not admit receiver"
             for priority, phrase in [("normal", "BP_NATIVE_NORMAL"), ("urgent", "BP_NATIVE_URGENT")]:
                 params = {"name": "say", "arguments": {
                     "text": f"Public test phrase {phrase}. Reply with that phrase only.",
@@ -87,6 +93,7 @@ def run():
         finally:
             try:
                 receiver.rpc.call("thread/unsubscribe", {"threadId": session})
+                receiver.rpc.call("thread/delete", {"threadId": session})
             finally:
                 if party:
                     party.close()

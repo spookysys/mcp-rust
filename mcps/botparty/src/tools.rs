@@ -130,7 +130,7 @@ fn join(ctx: &Ctx) -> Result<Out, String> {
         .get("me")
         .map(|value| value.as_u64().ok_or("`me` must be a seat number"))
         .transpose()?;
-    join_session(ctx.peer(), harness, session_id, name, me)
+    join_session(ctx.peer(), harness, session_id, name, me, false)
 }
 
 pub(crate) fn join_peer(
@@ -139,7 +139,7 @@ pub(crate) fn join_peer(
     session_id: Option<String>,
     name: Option<String>,
 ) -> Result<Out, String> {
-    join_session(peer, harness, session_id, name, None)
+    join_session(peer, harness, session_id, name, None, true)
 }
 
 fn join_session(
@@ -148,8 +148,12 @@ fn join_session(
     session_id: Option<String>,
     name: Option<String>,
     me: Option<u64>,
+    automatic: bool,
 ) -> Result<Out, String> {
     let mut room = party::room();
+    if automatic && party::was_kicked(&room, &harness, session_id.as_deref()) {
+        return Err("This session was kicked. Call join explicitly to return.".into());
+    }
     let mut pushes = party::sweep(&mut room);
     let bound = if me.is_none() && session_id.is_none() {
         connection_seat(&room, peer)?
@@ -891,7 +895,7 @@ fn kick_inactive(ctx: &Ctx) -> Result<Out, String> {
             }
         }
         let actor = room.seats[at].actor();
-        let event = party::push(&mut room, Kind::Leave, actor, None, String::new())?;
+        let event = party::push(&mut room, Kind::Leave, actor, None, "kicked".into())?;
         let notice = party::push_message(
             &mut room,
             Kind::Pm,

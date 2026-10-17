@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import select
 import socket
+import sqlite3
 import sys
 import time
 
@@ -82,6 +83,8 @@ class Codex:
     def __init__(self, path, include_ephemeral=False):
         self.include_ephemeral = include_ephemeral
         self.announced = {}
+        self.admitted = set()
+        self.history = Path(path).parent.parent / "thread_history_1.sqlite"
         stream = socket.socket(socket.AF_UNIX)
         stream.settimeout(10)
         stream.connect(str(path))
@@ -90,6 +93,22 @@ class Codex:
         self.rpc.call("initialize", {"clientInfo": {"name": "botparty_delivery", "version": "1"},
                                     "capabilities": {"experimentalApi": True}})
         self.rpc.send(json.dumps({"method": "initialized"}))
+
+    def user_started(self, session):
+        if session in self.admitted:
+            return True
+        # Query only the native input type and origin marker, never message text.
+        try:
+            with sqlite3.connect(self.history.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.1) as db:
+                found = db.execute("""SELECT EXISTS (
+                    SELECT 1 FROM thread_items WHERE thread_id = ? AND item_type = 'userMessage'
+                    AND COALESCE(json_extract(item_json, '$.clientId'), '') NOT LIKE 'botparty-%'
+                )""", (session,)).fetchone()[0]
+        except sqlite3.Error:
+            return False
+        if found:
+            self.admitted.add(session)
+        return bool(found)
 
     def sessions(self):
         result, cursor = {}, None
@@ -102,7 +121,7 @@ class Codex:
                 if isinstance(source, dict) and "subAgent" in source:
                     continue
                 # Native names follow /rename. Conversation turns and previews are not needed.
-                if (self.include_ephemeral or not thread.get("ephemeral")) and thread.get("modelProvider") == "openai" and thread["status"]["type"] in ("idle", "active"):
+                if (self.include_ephemeral or not thread.get("ephemeral")) and thread.get("modelProvider") == "openai" and thread["status"]["type"] in ("idle", "active") and self.user_started(session):
                     result[session] = {"status": thread["status"]["type"], "name": thread.get("name")}
             cursor = page.get("nextCursor")
             if not cursor:

@@ -23,7 +23,7 @@ from delivery import Party
 def run():
     claude = shutil.which("claude")
     relay = shutil.which("ncat")
-    binary = Path.home() / ".local/libexec/mcp/botpartyd"
+    binary = Path(os.environ.get("BOTPARTY_TEST_BINARY", Path.home() / ".local/libexec/mcp/botpartyd"))
     assert claude and relay and binary.exists(), "Install Claude Code, ncat, and Botparty first"
     with tempfile.TemporaryDirectory(prefix="botparty-claude-name-") as directory:
         root = Path(directory)
@@ -34,15 +34,23 @@ def run():
             "projects": {directory: {"hasTrustDialogAccepted": True}},
         }))
         hook = repo / "mcps/botparty/integrations/claude.py"
+        wrapper = root / "hook.py"
+        wrapper.write_text("import importlib.util,json,sys\n"
+            + f"spec=importlib.util.spec_from_file_location('hook', {str(hook)!r})\n"
+            + "hook=importlib.util.module_from_spec(spec);spec.loader.exec_module(hook)\n"
+            + "event=json.load(sys.stdin);result=hook.run(event)\n"
+            + f"with open({str(root / 'events')!r}, 'a') as log: log.write(event['hook_event_name']+'\\n')\n"
+            + "if event['hook_event_name']=='UserPromptSubmit': result={'continue':False,'stopReason':'Synthetic test stops before model call'}\n"
+            + "print(json.dumps(result))\n")
         settings = {"hooks": {event: [{"hooks": [{"type": "command",
-            "command": f'python3 "{hook}"'}]}]
+            "command": f'python3 "{wrapper}"'}]}]
             for event in ["SessionStart", "SessionEnd", "Stop", "UserPromptSubmit"]}}
         (root / "settings.json").write_text(json.dumps(settings))
         (root / "mcp.json").write_text(json.dumps({"mcpServers": {"botparty": {
             "command": relay, "args": ["-U", str(root / "mcp-botparty.sock")],
         }}}))
         env = dict(os.environ, CLAUDE_CONFIG_DIR=str(config), CODEX_HOME=str(root / "codex"),
-                   XDG_RUNTIME_DIR=directory, XDG_DATA_HOME=directory,
+                   XDG_RUNTIME_DIR=directory, XDG_DATA_HOME=directory, XDG_STATE_HOME=directory,
                    ANTHROPIC_API_KEY="synthetic-unusable", ANTHROPIC_BASE_URL="http://127.0.0.1:1",
                    DISABLE_TELEMETRY="1", DISABLE_ERROR_REPORTING="1", TERM="xterm-256color")
         daemon = subprocess.Popen([str(binary)], env=env, stdout=subprocess.DEVNULL, start_new_session=True)
@@ -78,7 +86,21 @@ def run():
                     time.sleep(0.25)
                 raise AssertionError(f"Claude did not publish {name!r}")
 
-            original = await_name("Synthetic original Claude")
+            for _ in range(60):
+                if (root / "events").exists():
+                    break
+                time.sleep(0.25)
+            def seats():
+                result = admin.rpc.call("resources/read", {"uri": "mcp://party", "_meta": admin.meta})
+                return json.loads(result["contents"][0]["text"])["here"]
+            assert not seats(), "Opening a session must not join Botparty"
+            os.write(master, b"/rename Synthetic before work\r")
+            time.sleep(1)
+            assert not seats(), "Renaming must not join Botparty"
+            assert "UserPromptSubmit" not in (root / "events").read_text(), "Native rename unexpectedly submitted a prompt"
+            print("Claude: opening and /rename create no seat or UserPromptSubmit event", flush=True)
+            os.write(master, b"Check the synthetic fixture\r")
+            original = await_name("Synthetic before work")
             os.write(master, b"/rename Synthetic renamed Claude\r")
             renamed = await_name("Synthetic renamed Claude")
             assert renamed["seat"] == original["seat"]

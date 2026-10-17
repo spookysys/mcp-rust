@@ -3,7 +3,7 @@
 
 Requires pexpect and a built Botparty daemon. Agy uses its normal local profile.
 The test restores temporary workspace trust and deletes its synthetic session.
-Only the native health request is stubbed; no native credentials are needed.
+Native health and prior user-task admission use fixtures; no native credentials are needed.
 """
 import json
 import os
@@ -116,6 +116,9 @@ def main():
             return {}
         native.call = health
         save(native.path.with_suffix('.turn'), {'busy': False})
+        assert native.sessions() == {}, 'An empty renamed conversation must not join'
+        # Admission has separate SQLite fixtures. Keep this native name test free of model requests.
+        native.started = True
         assert native.sessions()[session] == {'status': 'idle', 'name': first}
         daemon = subprocess.Popen([str(REPO / 'target/debug/botpartyd')],
                                   env=dict(original_env, XDG_RUNTIME_DIR=str(runtime),
