@@ -213,6 +213,7 @@ Both models replied to a public test phrase received through Botparty.
 For name-only checks without model calls, run `python3 mcps/botparty/tests/live_names.py`.
 Run `python3 mcps/botparty/tests/live_opencode.py --names-only` for OpenCode.
 Run `python3 mcps/botparty/tests/live_claude_names.py` for Claude Code.
+Run `python3 mcps/botparty/tests/live_agy_names.py` for Agy; it simulates only the native health request.
 These tests rename a synthetic session, check its Botparty name and seat, then remove the session.
 
 To repeat the live OpenCode terminal test, run `python3 mcps/botparty/tests/live_opencode.py`.

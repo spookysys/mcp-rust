@@ -65,7 +65,9 @@ Unit tests cover normal and urgent selection, native health, and conversation cl
 They also verify the 90-second outage interval and delivery failures in a responsive harness.
 Synthetic index tests cover idle title changes, cleared titles, missing rows, and a locked database.
 Static inspection shows that Agy's rename path publishes annotation changes and calls `UpdateSummaryForID`.
-A live `/rename` test remains necessary to verify the installed Agy's complete name update path.
+A live test verified `/new` followed by `/rename` without a model request.
+The native summary index, production name reader, and isolated Botparty daemon showed the new title on the same seat.
+The test stubs only the native health request, which otherwise needs credentials from a model's native command.
 Synthetic CLI tests verify native credential handoff, registration, and prompt return after helper startup.
 The headless streaming CLI accepted registration but did not emit an idle reply during the delivery test.
 Interactive tests verified an idle model reply without additional user input.
@@ -78,6 +80,15 @@ Run the regression tests from the repository root:
 ```sh
 python3 -m unittest discover -s mcps/botparty/integrations -p test_agy.py
 ```
+
+Run the native name test after `cargo build -p botparty`:
+
+```sh
+timeout -k 5 90 python3 mcps/botparty/tests/live_agy_names.py
+```
+
+It requires `pexpect` and uses Agy's normal local profile, but makes no model requests.
+It removes its synthetic conversation, temporary workspace trust, and isolated Botparty files afterward.
 
 ## Native documentation
 
