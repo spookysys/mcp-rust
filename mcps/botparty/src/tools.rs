@@ -21,7 +21,7 @@ fn schema(properties: Value, required: &[&str]) -> Value {
         .expect("the caller passes an object of arguments");
     properties.insert(
         "me".to_owned(),
-        json!({ "type": "integer", "description": "Optional seat number. Defaults to this connection's seat." }),
+        json!({ "type": "integer", "description": "Your seat number. Required when this connection cannot identify one session." }),
     );
     let mut names: Vec<Value> = Vec::new();
     names.extend(required.iter().map(|name| json!(name)));
@@ -33,23 +33,34 @@ fn schema(properties: Value, required: &[&str]) -> Value {
     })
 }
 
+/// A shared connection cannot identify which of its sessions made a call.
+fn connection_seat(room: &Room, peer: mcp::Peer) -> Result<Option<u64>, String> {
+    let mut seats = room
+        .seats
+        .iter()
+        .filter(|seat| !seat.gone && (seat.peer == peer || seat.aliases.contains(&peer)));
+    let first = seats.next().map(|seat| seat.id);
+    if seats.next().is_some() {
+        return Err(
+            "this connection serves several sessions; pass your session's seat as `me`".into(),
+        );
+    }
+    Ok(first)
+}
+
+const UNKNOWN_SESSION: &str = "Botparty cannot identify your session from this connection. Use your harness and session_id in `join`, or pass `me` from a Botparty message. Do not guess a seat from the roster.";
+
 /// The seat a call names.
 fn seat_id(ctx: &Ctx) -> Result<u64, String> {
     if ctx.args.get("me").is_none() {
         let mut room = party::room();
-        let mut seats = room.seats.iter_mut().filter(|seat| {
-            !seat.gone && (seat.peer == ctx.peer() || seat.aliases.contains(&ctx.peer()))
-        });
-        let seat = seats.next().ok_or(
-            "call `join` with your harness and session_id, or pass `me` from your Botparty message",
-        )?;
-        if seats.next().is_some() {
-            return Err(
-                "this connection serves several sessions; pass your session's seat as `me`".into(),
-            );
-        }
-        seat.last_activity = Instant::now();
-        return Ok(seat.id);
+        let id = connection_seat(&room, ctx.peer())?.ok_or(UNKNOWN_SESSION)?;
+        room.seats
+            .iter_mut()
+            .find(|seat| seat.id == id)
+            .expect("the connection's seat is in this room")
+            .last_activity = Instant::now();
+        return Ok(id);
     }
     let me = ctx.i64("me")?;
     let id = u64::try_from(me)
@@ -114,82 +125,12 @@ fn join(ctx: &Ctx) -> Result<Out, String> {
         .opt_str("name")
         .map(|text| clean("name", text, 80))
         .transpose()?;
-    if let Some(session) = &session_id {
-        let mut room = party::room();
-        if let Some(at) = room.seats.iter().position(|seat| {
-            !seat.gone
-                && seat.delivery.is_some()
-                && seat.harness == harness
-                && seat.session_id.as_ref() == Some(session)
-        }) {
-            let id = room.seats[at].id;
-            let mut pushes = Vec::new();
-            // Replace the anonymous connection seat when the harness identifies its native session.
-            if let Some(old) = room
-                .seats
-                .iter()
-                .position(|seat| !seat.gone && seat.delivery.is_none() && seat.peer == ctx.peer())
-            {
-                let actor = room.seats[old].actor();
-                let event = party::push(&mut room, Kind::Leave, actor, None, String::new())?;
-                room.seats[old].gone = true;
-                pushes.extend(party::announce(&room, &event, 0));
-            }
-            if let Some(name) = name
-                && room.seats[at].name.as_ref() != Some(&name)
-            {
-                let actor = room.seats[at].actor();
-                let event = party::push(&mut room, Kind::Name, actor, None, name.clone())?;
-                room.seats[at].name = Some(name);
-                pushes.extend(party::announce(&room, &event, id));
-            }
-            if !room.seats[at].aliases.contains(&ctx.peer()) {
-                room.seats[at].aliases.push(ctx.peer());
-            }
-            room.seats[at].last_activity = Instant::now();
-            drop(room);
-            for push in pushes {
-                push.send();
-            }
-            party::touched();
-            return Ok(
-                format!("seat {id}: native delivery connected; use this seat for `me`").into(),
-            );
-        }
-    }
-    if let Some(id) = ctx.args.get("me").and_then(Value::as_u64) {
-        let mut room = party::room();
-        let at = room
-            .seats
-            .iter()
-            .position(|seat| seat.id == id && seat.kicked && seat.harness == harness)
-            .ok_or("no kicked seat matches this harness and me")?;
-        if !room.seats[at].peer.alive() {
-            return Err("the native connection has closed; join without me".into());
-        }
-        let mut actor = room.seats[at].actor();
-        if let Some(name) = name {
-            actor.name = Some(name.clone());
-            room.seats[at].name = Some(name);
-        }
-        let event = party::push(&mut room, Kind::Join, actor, None, String::new())?;
-        let seat = &mut room.seats[at];
-        seat.gone = false;
-        seat.kicked = false;
-        seat.kick_notice = None;
-        seat.last_activity = Instant::now();
-        if !seat.aliases.contains(&ctx.peer()) {
-            seat.aliases.push(ctx.peer());
-        }
-        let pushes = party::announce(&room, &event, id);
-        drop(room);
-        for push in pushes {
-            push.send();
-        }
-        party::touched();
-        return Ok(format!("seat {id}: rejoined Botparty").into());
-    }
-    join_peer(ctx.peer(), harness, session_id, name)
+    let me = ctx
+        .args
+        .get("me")
+        .map(|value| value.as_u64().ok_or("`me` must be a seat number"))
+        .transpose()?;
+    join_session(ctx.peer(), harness, session_id, name, me)
 }
 
 pub(crate) fn join_peer(
@@ -198,8 +139,116 @@ pub(crate) fn join_peer(
     session_id: Option<String>,
     name: Option<String>,
 ) -> Result<Out, String> {
+    join_session(peer, harness, session_id, name, None)
+}
+
+fn join_session(
+    peer: mcp::Peer,
+    harness: String,
+    session_id: Option<String>,
+    name: Option<String>,
+    me: Option<u64>,
+) -> Result<Out, String> {
     let mut room = party::room();
     let mut pushes = party::sweep(&mut room);
+    let bound = if me.is_none() && session_id.is_none() {
+        connection_seat(&room, peer)?
+    } else {
+        None
+    };
+    let existing = room.seats.iter().position(|seat| {
+        (!seat.gone || seat.kicked)
+            && seat.harness == harness
+            && match me {
+                Some(id) => {
+                    seat.id == id
+                        && session_id
+                            .as_ref()
+                            .is_none_or(|session| seat.session_id.as_ref() == Some(session))
+                }
+                None => match &session_id {
+                    Some(session) => seat.session_id.as_ref() == Some(session),
+                    None => bound == Some(seat.id),
+                },
+            }
+    });
+    if me.is_some() && existing.is_none() {
+        return Err("no active or kicked seat matches this harness, me, and session_id".into());
+    }
+    if existing.is_none()
+        && session_id.is_none()
+        && room.seats.iter().any(|seat| {
+            (!seat.gone || seat.kicked) && seat.harness == harness && seat.session_id.is_some()
+        })
+    {
+        return Err(format!(
+            "{UNKNOWN_SESSION} No seat was created.\n\nhere now:\n{}",
+            party::roster(&room, None)
+        ));
+    }
+    if let Some(at) = existing {
+        if !room.seats[at].peer.alive() {
+            return Err(
+                "the owning connection has closed; join with your harness and session_id".into(),
+            );
+        }
+        let id = room.seats[at].id;
+        // An identified session replaces only an anonymous seat on the same tool connection.
+        if let Some(old) = room.seats.iter().position(|seat| {
+            !seat.gone
+                && seat.id != id
+                && seat.delivery.is_none()
+                && seat.session_id.is_none()
+                && seat.peer == peer
+        }) {
+            let actor = room.seats[old].actor();
+            let event = party::push(&mut room, Kind::Leave, actor, None, String::new())?;
+            room.seats[old].gone = true;
+            pushes.extend(party::announce(&room, &event, 0));
+        }
+        let rejoined = room.seats[at].kicked;
+        if rejoined {
+            let mut actor = room.seats[at].actor();
+            actor.name = name.clone().or(actor.name);
+            let event = party::push(&mut room, Kind::Join, actor, None, String::new())?;
+            room.seats[at].gone = false;
+            pushes.extend(party::announce(&room, &event, id));
+        } else if let Some(name) = &name
+            && room.seats[at].name.as_ref() != Some(name)
+        {
+            let actor = room.seats[at].actor();
+            let event = party::push(&mut room, Kind::Name, actor, None, name.clone())?;
+            pushes.extend(party::announce(&room, &event, id));
+        }
+        let seat = &mut room.seats[at];
+        if name.is_some() {
+            seat.name = name;
+        }
+        seat.kicked = false;
+        seat.kick_notice = None;
+        seat.last_activity = Instant::now();
+        if seat.peer != peer && !seat.aliases.contains(&peer) {
+            seat.aliases.push(peer);
+        }
+        let state = if rejoined {
+            "rejoined Botparty"
+        } else if seat.delivery.is_some() {
+            "native delivery connected"
+        } else {
+            "connected"
+        };
+        let mut text = format!("seat {id}: {state}; use this seat for `me`\n");
+        if seat.name.is_none() {
+            text.push_str("Call `set_name` with your current task so others can identify you.\n");
+        }
+        text.push_str(&format!("here now:\n{}", party::roster(&room, Some(id))));
+        drop(room);
+        for push in pushes {
+            push.send();
+        }
+        party::touched();
+        return Ok(text.into());
+    }
     let remembered = party::remembered(&room, &harness, session_id.as_deref());
     let name = name.or_else(|| remembered.as_ref().and_then(|(_, name)| name.clone()));
 
@@ -293,7 +342,7 @@ pub(crate) fn join_peer(
         pushes.extend(party::announce(&room, &event, id));
     }
 
-    let here = party::roster(&room);
+    let here = party::roster(&room, Some(id));
     drop(room);
 
     for push in pushes {
@@ -378,7 +427,7 @@ fn pm(ctx: &Ctx) -> Result<Out, String> {
     party::touched();
     Ok(with_meanwhile(
         format!(
-            "sent [{}] as a private message to seat {to}, {who}",
+            "accepted [{}] as a private message to seat {to}, {who}. Delivery is not confirmed.",
             event.id
         ),
         &unread,
@@ -510,16 +559,24 @@ fn wait(ctx: &Ctx) -> Result<Out, String> {
 }
 
 fn roster(ctx: &Ctx) -> Result<Out, String> {
-    let me = seat_id(ctx)?;
+    let identity = match seat_id(ctx) {
+        Err(why) if ctx.args.get("me").is_some() => return Err(why),
+        identity => identity,
+    };
 
     let mut room = party::room();
-    let mut pushes = party::sweep(&mut room);
-    let at = present(&room, me)?;
-    let unread = party::take_unread(&mut room, at);
-    let here = party::roster(&room);
+    let pushes = party::sweep(&mut room);
+    let (me, unread, explanation) = match identity {
+        Ok(me) => {
+            let at = present(&room, me)?;
+            (Some(me), party::take_unread(&mut room, at), String::new())
+        }
+        Err(why) => (None, Vec::new(), format!("{why}\n\n")),
+    };
+    let here = format!("{explanation}{}", party::roster(&room, me));
     drop(room);
 
-    for push in pushes.drain(..) {
+    for push in pushes {
         push.send();
     }
     party::touched();
@@ -607,7 +664,7 @@ fn leave(ctx: &Ctx) -> Result<Out, String> {
 pub const TOOLS: &[Tool] = &[
     Tool::new(
         "join",
-        "Register your session, bind to its native seat, or return after leaving. Get your seat number, roster, and recent room events.",
+        "Register your session, bind to its existing seat, or return after leaving. Use session_id or a known me when identified sessions for your harness already exist.",
         || {
             json!({
                 "type": "object",
@@ -617,10 +674,10 @@ pub const TOOLS: &[Tool] = &[
                         "description": "Which agent harness this is: `claude-code`, `codex`, \
                                         `opencode`, `antigravity`, or another short name.",
                     },
-                    "me": {"type":"integer", "description":"Your kicked seat number, to rejoin after a kick notice."},
+                    "me": {"type":"integer", "description":"Your known seat number, to bind this connection or return after a kick. Never guess from the roster."},
                     "session_id": {
                         "type": "string",
-                        "description": "The harness's own session id, when you know it.",
+                        "description": "The harness's own session ID. Supply it when known. If identified sessions for your harness exist, supply this or your known seat as me.",
                     },
                     "name": {
                         "type": "string",
@@ -646,7 +703,7 @@ pub const TOOLS: &[Tool] = &[
     .doing(Hints::WRITES),
     Tool::new(
         "pm",
-        "Send a private message to one session, by seat number or exact name.",
+        "Send a private message to one session, by seat number or exact name. Acceptance does not confirm recipient delivery.",
         || {
             schema(
                 json!({
@@ -694,7 +751,7 @@ pub const TOOLS: &[Tool] = &[
     .doing(Hints::READS),
     Tool::new(
         "roster",
-        "Who is in the room now, what each session works on, and which notifications it takes.",
+        "List participants and their session IDs. Mark your seat when identified, or explain the ambiguity without creating a seat.",
         || schema(json!({}), &[]),
         roster,
     )
@@ -736,7 +793,7 @@ pub const TOOLS: &[Tool] = &[
     .doing(Hints::WRITES),
     Tool::new(
         "leave",
-        "Leave the room, so the others see you are gone. Call `join` to come back with a new seat.",
+        "Leave the room, so the others see you are gone. Call `join` to return.",
         || schema(json!({}), &[]),
         leave,
     )
@@ -769,7 +826,11 @@ fn human_say(ctx: &Ctx) -> Result<Out, String> {
         push.send();
     }
     party::touched();
-    Ok(format!("sent [{}] as Human", event.id).into())
+    Ok(format!(
+        "accepted [{}] as Human. Delivery is not confirmed.",
+        event.id
+    )
+    .into())
 }
 
 fn kick_inactive(ctx: &Ctx) -> Result<Out, String> {

@@ -643,15 +643,16 @@ pub fn render(events: &[Event]) -> String {
 }
 
 /// The live seats, one line each.
-pub fn roster(room: &Room) -> String {
+pub fn roster(room: &Room, me: Option<u64>) -> String {
     let mut text = String::new();
     for seat in room.seats.iter().filter(|seat| !seat.gone) {
         let name = match &seat.name {
             Some(name) => format!("\"{name}\""),
             None => "(no name yet)".to_owned(),
         };
+        let caller = if me == Some(seat.id) { " (you)" } else { "" };
         text.push_str(&format!(
-            "seat {}  {}  {name}  chat-notify {}  pm-notify {}  since {}",
+            "seat {}{caller}  {}  {name}  chat-notify {}  pm-notify {}  since {}",
             seat.id,
             seat.harness,
             on_off(seat.notify_chat),

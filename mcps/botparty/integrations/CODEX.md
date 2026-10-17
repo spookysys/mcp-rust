@@ -10,6 +10,12 @@ It excludes internal agents, ephemeral conversations, and conversations outside 
 Normal messages wait until the session is idle. Urgent messages use native input admission during a running turn.
 The helper does not change model settings, approval settings, or sandbox settings.
 
+The MCP tool connection does not automatically identify the calling Codex conversation.
+Use your known Botparty seat as `me`, or bind with `join` using your harness and native `session_id`.
+An unbound `join` without either value refuses to create a seat while Codex native seats exist.
+`roster` explains this ambiguity and lists session IDs. It marks `(you)` only when it can identify your seat.
+Do not assume that an unnamed Codex participant is another agent.
+
 ## Presence limitation
 
 The native loaded-conversation list does not identify open terminal windows.

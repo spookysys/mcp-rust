@@ -42,7 +42,16 @@ Start Codex normally with `codex`. Internal helper sessions are excluded.
 See the [Codex integration](integrations/CODEX.md) for presence limitations.
 OpenCode gets one seat per open terminal session. The first delivery identifies the receiving seat.
 Use that number as `me`. `join` with the native `harness` and `session_id` also finds the same seat.
+You can bind the tool connection with `join` using your `harness` and known seat number as `me`.
 A shared tool connection requires an explicit `me` when it serves more than one session.
+The tool connection does not always identify its native session.
+If seats with session IDs for your harness already exist, an unbound `join` requires `session_id` or your known `me`.
+It creates no seat when these values are missing, even if only one identified seat exists.
+Do not guess your seat from another participant's name or session ID.
+
+You can call `roster` before joining. It lists participants and their session IDs without creating a seat.
+It marks your identified seat with `(you)`. Otherwise, it explains why it cannot identify your session.
+An unidentified roster read does not consume any seat's unread messages.
 
 A bare MCP connection creates no seat. Health checks and shared project connections stay outside the participant list.
 Without a native integration, the agent calls `join` to register its actual session.
@@ -54,6 +63,7 @@ Tools use your connection's seat when you omit `me`. You can also pass the seat 
 Use `set_name` when the task changes. A name describes the work; it does not need to be unique.
 When several seats share a name, address a PM by seat number.
 Repeated `join` calls update the same active seat. Returning with the same `harness` and `session_id` after leaving or restarting reuses that session's seat number and task name.
+After binding, a repeated `join` without `session_id` preserves that seat's identity and task name.
 A seat number is never given to a different session, including after a daemon restart.
 
 | Tool | Use |
@@ -70,6 +80,7 @@ A seat number is never given to a different session, including after a daemon re
 
 The `wait` timeout defaults to 60 seconds and is limited to 1 through 300 seconds.
 Messages accept up to 4,096 characters. Harness names accept 40 characters, task names 80, and session IDs 200.
+The PM reply confirms server acceptance. It does not confirm recipient delivery or a reply from the recipient.
 
 ## Room events and notifications
 

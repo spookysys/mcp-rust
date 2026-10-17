@@ -491,7 +491,11 @@ fn human_can_address_the_room_or_one_agent() {
         let answer = conn.text("inbox", json!({"me": seat}));
         assert!(answer.contains("Human: room fixture"), "{answer}");
     }
-    human.text("human_say", json!({"text": "direct fixture", "to": one}));
+    let answer = human.text("human_say", json!({"text": "direct fixture", "to": one}));
+    assert!(
+        answer.contains("accepted") && answer.contains("Delivery is not confirmed"),
+        "{answer}"
+    );
     assert!(
         first
             .text("inbox", json!({"me": one}))
@@ -824,6 +828,94 @@ fn native_delivery_preserves_normal_messages_when_urgent_passes_them() {
 }
 
 #[test]
+fn unidentified_joins_do_not_duplicate_native_seats() {
+    let daemon = daemon();
+    let mut bridge = daemon.door("delivery");
+    bridge.open();
+    let mut agent = daemon.connect();
+    agent.open();
+    let mut admin = daemon.door("admin");
+    admin.open();
+    let mut seats = Vec::new();
+    for session in ["synthetic-a", "synthetic-b"] {
+        let seat = delivery_data(
+            &mut bridge,
+            "attach",
+            json!({"harness":"codex","session_id":session}),
+        )["seat"]
+            .as_u64()
+            .unwrap();
+        seats.push(seat);
+        let before = admin.resource("mcp://party");
+        let roster = agent.text("roster", json!({}));
+        assert!(roster.contains("cannot identify your session"), "{roster}");
+        assert!(roster.contains(session), "{roster}");
+        assert!(!roster.contains("(you)"), "{roster}");
+        let failed = agent.tool("join", json!({"harness":"codex","name":"Review"}));
+        assert_eq!(failed["result"]["isError"], true, "{failed}");
+        let text = failed["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("session_id") && text.contains("me"), "{text}");
+        let after = admin.resource("mcp://party");
+        assert_eq!(after["here"], before["here"]);
+        assert_eq!(after["event_count"], before["event_count"]);
+    }
+
+    let me = seats[0];
+    let welcome = agent.text("join", json!({"harness":"codex","me":me,"name":"Review"}));
+    assert_eq!(seat_from(&welcome), me);
+    assert!(welcome.contains(&format!("seat {me} (you)")), "{welcome}");
+    let repeated = agent.text("join", json!({"harness":"codex"}));
+    assert_eq!(seat_from(&repeated), me);
+    let roster = agent.text("roster", json!({}));
+    assert!(roster.contains(&format!("seat {me} (you)")), "{roster}");
+    assert!(
+        roster.contains("Review") && roster.contains("synthetic-a"),
+        "{roster}"
+    );
+    let failed = agent.tool("pm", json!({"to":me,"text":"Who are you?"}));
+    assert_eq!(failed["result"]["isError"], true, "{failed}");
+    let answer = agent.text("pm", json!({"to":seats[1],"text":"Hello"}));
+    assert!(
+        answer.contains("accepted") && answer.contains("Delivery is not confirmed"),
+        "{answer}"
+    );
+    assert_eq!(
+        admin.resource("mcp://party")["here"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn identified_sessions_keep_one_seat_across_tool_connections() {
+    let daemon = daemon();
+    let mut owner = daemon.connect();
+    owner.open();
+    let args = json!({"harness":"test","session_id":"synthetic","name":"Review"});
+    let seat = seat_from(&owner.text("join", args.clone()));
+    let mut other = daemon.connect();
+    other.open();
+    let failed = other.tool("join", json!({"harness":"test"}));
+    assert_eq!(failed["result"]["isError"], true, "{failed}");
+    assert_eq!(seat_from(&other.text("join", args)), seat);
+    assert_eq!(
+        seat_from(&other.text("join", json!({"harness":"test"}))),
+        seat
+    );
+    let mut admin = daemon.door("admin");
+    admin.open();
+    assert_eq!(
+        admin.resource("mcp://party")["here"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
 fn shared_tool_connections_must_name_the_native_session_seat() {
     let daemon = daemon();
     let mut bridge = daemon.door("delivery");
@@ -858,6 +950,11 @@ fn shared_tool_connections_must_name_the_native_session_seat() {
         "join",
         json!({"harness":"codex","session_id":"synthetic-b"}),
     );
+    let failed = agent.tool("join", json!({"harness":"codex","name":"Ambiguous"}));
+    assert_eq!(failed["result"]["isError"], true, "{failed}");
+    let roster = agent.text("roster", json!({}));
+    assert!(roster.contains("several sessions"), "{roster}");
+    assert!(!roster.contains("(you)"), "{roster}");
     assert_eq!(
         agent.tool("say", json!({"text":"ambiguous sender"}))["result"]["isError"],
         true
@@ -866,7 +963,9 @@ fn shared_tool_connections_must_name_the_native_session_seat() {
         agent.tool("say", json!({"me":b,"text":"second message"}))["result"]["isError"],
         false
     );
-    assert!(agent.text("roster", json!({"me":a})).contains("First task"));
+    let roster = agent.text("roster", json!({"me":a}));
+    assert!(roster.contains("First task"), "{roster}");
+    assert!(roster.contains(&format!("seat {a} (you)")), "{roster}");
 }
 
 #[test]
