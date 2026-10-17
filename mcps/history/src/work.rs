@@ -49,6 +49,9 @@ struct Progress {
     trouble: Vec<String>,
     /// When this walk started or finished.
     at: i64,
+    /// When the last walk finished, for the rule that lets a search ask for another one at most
+    /// hourly. A monotonic instant, because that asks "how long ago" rather than "when".
+    finished: Option<std::time::Instant>,
     /// What a finished walk has to say, so that a caller who waited for somebody else's walk can be
     /// told how it went rather than being told to look for itself.
     summary: String,
@@ -82,6 +85,34 @@ pub fn start_background() {
             Err(why) => eprintln!("history: the index could not be read: {why}"),
         }
     });
+}
+
+/// Ask for one read of the index, if the last one finished at least `after` ago.
+///
+/// The reading tools call this after answering: they have just read what they needed out of the
+/// sources, so nothing waits on this walk. It is what keeps the index from falling hours behind,
+/// which would make every later answer read more of the sources to be current.
+///
+/// The check and the claim are two holds of the lock rather than one, which is harmless: two callers
+/// that both find the index stale both ask, and [`begin`] lets one of them through.
+fn start_if_idle_for(after: std::time::Duration) -> bool {
+    let due = {
+        let now = progress();
+        !now.running && due(now.finished, after)
+    };
+    if !due || begin().is_err() {
+        return false;
+    }
+    std::thread::spawn(|| {
+        let mut nothing = |_line: &str| {};
+        let _ = walk(&mut nothing, &|| false);
+    });
+    true
+}
+
+/// Whether a walk is due, given when the last one finished. A daemon that has never walked is due.
+fn due(finished: Option<std::time::Instant>, after: std::time::Duration) -> bool {
+    finished.map_or(true, |finished| finished.elapsed() >= after)
 }
 
 /// Claim the one walk. A second caller is told so rather than starting another, because two walks
@@ -121,6 +152,7 @@ fn walk(report: &mut dyn FnMut(&str), cancelled: &dyn Fn() -> bool) -> Result<St
     let mut now = progress();
     now.running = false;
     now.at = index::now();
+    now.finished = Some(std::time::Instant::now());
     let tally = match outcome {
         Ok(tally) => {
             now.trouble = tally.trouble.clone();
@@ -247,10 +279,145 @@ fn coverage() -> Result<Value, String> {
 }
 
 /// Look for something, and say which conversations it was said in.
+/// How many conversations one search reads out of the sources before it stops, and how many bytes.
+///
+/// A search answers in a moment, so it reads the newest changed conversations and says what it left;
+/// the index's own next read covers the rest. The byte cap is about a conversation the index has
+/// never read: its whole file is new, and some conversations here are hundreds of megabytes.
+const FRESH_CHATS: usize = 12;
+const FRESH_BYTES: u64 = 32 * 1024 * 1024;
+/// The most turns one search takes out of the sources, however many conversations that is. A store
+/// that the index is reading at that moment has a great deal that is new, and an answer must not wait
+/// for all of it.
+const FRESH_TURNS: usize = 2_000;
+
+/// The conversations the index has not caught up with, read from their sources now.
+///
+/// Nothing here writes, and nothing here waits for a walk: the index keeps its own appointment. What
+/// a search cannot read without holding up its answer is named in the note rather than silently left
+/// out: conversations over the count, ones too large to read in passing, and ones a source rewrote in
+/// place, whose turn numbers no longer line up with the rows the index holds.
+fn reading_now() -> Result<index::Fresh, String> {
+    // A settings file this daemon cannot read is a problem for the status card to report, not a reason
+    // for a search to fail: the index still answers, and it says nothing was read fresh.
+    let Ok(settings) = settings::all() else {
+        return Ok(index::Fresh::none());
+    };
+    let known = index::known()?;
+    let mut changed: Vec<(Client, PathBuf, Found, Option<index::Known>)> = Vec::new();
+    let mut left: Vec<String> = Vec::new();
+
+    for (client, setting) in settings {
+        if setting.path.trim().is_empty() {
+            continue;
+        }
+        let at = PathBuf::from(&setting.path);
+        // A store that cannot be listed now is one whose conversations the index still answers for.
+        let Ok(found) = client.sessions(&at) else {
+            continue;
+        };
+        for session in found {
+            let row = known.get(&(client.name().to_owned(), session.id.clone()));
+            match row {
+                Some(row) if row.stamp == index::folded_stamp(&at, &session) => continue,
+                _ => changed.push((client, at.clone(), session, row.cloned())),
+            }
+        }
+    }
+
+    // The newest first, because that is what somebody searching usually means, and what a store that
+    // is being written right now puts new turns into.
+    changed.sort_by_key(|(_, _, session, _)| -session.updated);
+    let over = changed.len().saturating_sub(FRESH_CHATS);
+    changed.truncate(FRESH_CHATS);
+
+    let mut reads = Vec::new();
+    let mut turns = 0usize;
+    let mut over_turns = 0usize;
+    for (client, at, session, row) in changed {
+        let base = row.as_ref().map(|row| row.turns).unwrap_or(0);
+        // What this read would cover: a conversation the index has never read is all new, and the one
+        // that is larger than the cap waits for the walk instead of holding up an answer.
+        let whole = row.is_none() || row.as_ref().is_some_and(|row| row.cursor.is_empty());
+        if whole && bytes_of(&session) > FRESH_BYTES {
+            left.push(format!(
+                "One conversation ({} in {}) is too large to read in passing and waits for the index.",
+                session.id, client.label()
+            ));
+            continue;
+        }
+        let read = match client.messages_from(
+            &at,
+            &session,
+            row.as_ref().map(|row| row.cursor.as_str()),
+        ) {
+            Ok(read) => read,
+            Err(why) => {
+                left.push(format!("{} could not be read now: {why}", client.label()));
+                continue;
+            }
+        };
+        if turns + read.messages.len() > FRESH_TURNS && !reads.is_empty() {
+            over_turns += 1;
+            continue;
+        }
+        if read.restart && row.is_some() {
+            // A file the index read was rewritten, so this read is a full read of one file and a
+            // continuation of another: the turns cannot be numbered against the index's rows.
+            left.push(format!(
+                "One conversation ({}) was rewritten since the index read it and waits for the next read.",
+                session.id
+            ));
+            continue;
+        }
+        turns += read.messages.len();
+        reads.push((client, session, read, base, whole));
+    }
+
+    if over_turns > 0 {
+        left.push(format!(
+            "{over_turns} changed conversation{} had more new turns than one answer reads and \
+             wait{} for the index's own next read.",
+            if over_turns == 1 { "" } else { "s" },
+            if over_turns == 1 { "s" } else { "" }
+        ));
+    }
+    if over > 0 {
+        left.push(format!(
+            "{over} more changed conversation{} wait{} for the index's own next read.",
+            if over == 1 { "" } else { "s" },
+            if over == 1 { "s" } else { "" }
+        ));
+    }
+    index::fresh(&reads, &left)
+}
+
+/// How much text a conversation's files hold, for the sources that keep files.
+fn bytes_of(session: &Found) -> u64 {
+    crate::source::files_of(session)
+        .filter_map(|file| std::fs::metadata(file).ok())
+        .map(|meta| meta.len())
+        .sum()
+}
+
+/// Ask the index to read itself again, at most hourly.
+///
+/// A search has just answered without it, so nothing waits on this one: it keeps the index from
+/// falling a day behind, which would make every later answer read more of the sources. An hour is
+/// long because the index is a convenience and the sources are the truth.
+fn index_again_if_due() {
+    const EVERY: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+    if !start_if_idle_for(EVERY) {
+        return;
+    }
+}
+
+/// Search every indexed turn, and what the sources have said since the index read them.
 pub fn search(ctx: &Ctx) -> Result<Out, String> {
     let wanted = wanted(ctx)?;
     let query = ctx.str("query")?;
-    let hits = index::search(query, &wanted)?;
+    let fresh = reading_now()?;
+    let hits = index::search(query, &wanted, &fresh)?;
     let shown = hits.iter().map(hit_json).collect::<Vec<Value>>();
 
     let mut out = json!({
@@ -260,9 +427,13 @@ pub fn search(ctx: &Ctx) -> Result<Out, String> {
         "coverage": coverage()?,
         "matching": "All words in the same turn; the last word can be a prefix.",
     });
+    if !fresh.note().is_empty() {
+        out["fresh"] = json!(fresh.note());
+    }
     if hits.is_empty() {
         out["note"] = json!(empty_note()?);
     }
+    index_again_if_due();
     Ok(Out::Data(out))
 }
 
@@ -273,7 +444,8 @@ pub fn find_chats(ctx: &Ctx) -> Result<Out, String> {
     // Every match is needed to count them, and the grouping below cuts the answer down anyway. What
     // is capped is the answer, not the reading.
     wanted.limit = 0;
-    let hits = index::find_chats(query, &wanted)?;
+    let fresh = reading_now()?;
+    let hits = index::find_chats(query, &wanted, &fresh)?;
 
     let mut order: Vec<(String, String)> = Vec::new();
     let mut grouped: std::collections::HashMap<(String, String), Vec<&index::Hit>> =
@@ -317,6 +489,9 @@ pub fn find_chats(ctx: &Ctx) -> Result<Out, String> {
         "coverage": coverage()?,
         "matching": "All words in the same conversation, possibly in separate turns; the last word can be a prefix.",
     });
+    if !fresh.note().is_empty() {
+        out["fresh"] = json!(fresh.note());
+    }
     if order.len() > asked {
         out["note"] = json!(format!(
             "{} conversations matched and {asked} are shown; narrow the search or raise `limit`.",
@@ -328,6 +503,7 @@ pub fn find_chats(ctx: &Ctx) -> Result<Out, String> {
             "No indexed conversation matched every clue. Try one distinctive word, remove guessed filters, or try another spelling. Check coverage before concluding the conversation is absent."
         );
     }
+    index_again_if_due();
     Ok(Out::Data(out))
 }
 
@@ -412,11 +588,17 @@ pub fn list_chats(ctx: &Ctx) -> Result<Out, String> {
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let asked = limit(ctx, 20, MOST_HITS);
-    let chats = index::sessions(client.as_deref(), sub, asked)?;
-    if chats.is_empty() {
-        return Ok(json!({ "chats": [], "note": empty_note()? }).into());
+    let fresh = reading_now()?;
+    let chats = index::sessions(client.as_deref(), sub, asked, &fresh)?;
+    let mut out = json!({ "chats": chats });
+    if !fresh.note().is_empty() {
+        out["fresh"] = json!(fresh.note());
     }
-    Ok(json!({ "chats": chats }).into())
+    if chats.is_empty() {
+        out["note"] = json!(empty_note()?);
+    }
+    index_again_if_due();
+    Ok(out.into())
 }
 
 /// The shell command that resumes a conversation in its working directory.
@@ -556,8 +738,8 @@ fn client_named(name: &str) -> Result<Client, String> {
 /// Read current source metadata so new continuation files and changed paths take effect immediately.
 fn open(client: Client, id: &str) -> Result<(Found, Vec<crate::source::Message>), String> {
     let (found, at) = locate(client, id)?;
-    let messages = client.messages(&at, &found)?;
-    Ok((found, messages))
+    let read = client.messages(&at, &found)?;
+    Ok((found, read.messages))
 }
 
 /// One conversation's place in the world: what it is called, where it ran, and where its turns are.
@@ -669,5 +851,27 @@ fn shell_word(text: &str) -> String {
         text.to_owned()
     } else {
         format!("'{}'", text.replace('\'', "'\"'\"'"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The rule that keeps the index from falling behind is about how long ago the last walk
+    /// finished, not about when a search ran: a search asks for one at most hourly.
+    #[test]
+    fn a_walk_is_asked_for_at_most_hourly() {
+        let hour = std::time::Duration::from_secs(60 * 60);
+        let ago = |seconds: u64| {
+            std::time::Instant::now().checked_sub(std::time::Duration::from_secs(seconds))
+        };
+        assert!(due(None, hour), "a daemon that has never walked is due");
+        assert!(
+            !due(ago(0), hour),
+            "a walk that just finished is not due again"
+        );
+        assert!(!due(ago(60 * 30), hour), "half an hour is not an hour");
+        assert!(due(ago(60 * 61), hour), "an hour and a minute is due");
     }
 }

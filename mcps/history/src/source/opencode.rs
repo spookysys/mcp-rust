@@ -22,7 +22,7 @@ use std::path::Path;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 
-use super::{Found, Message, Role, tidy};
+use super::{Found, Message, Reading, Role, tidy};
 
 /// Open one of these databases for reading and nothing else.
 ///
@@ -118,29 +118,35 @@ pub(super) fn sessions(db: &Path) -> Result<Vec<Found>, String> {
 }
 
 /// Every turn of one conversation, in the order it happened.
-pub(super) fn messages(db: &Path, session: &Found) -> Result<Vec<Message>, String> {
+pub(super) fn messages(db: &Path, session: &Found, from: Option<&str>) -> Result<Reading, String> {
     let conn = open(db)?;
     schema(&conn, db)?;
+    let after = super::row_cursor(from.unwrap_or_default(), "seq");
     let mut query = conn
         .prepare(
-            "select type, data, time_created from session_message
-             where session_id = ?1 order by seq",
+            "select type, data, time_created, seq from session_message
+             where session_id = ?1 and seq > ?2 order by seq",
         )
         .map_err(|e| format!("cannot read {}: {e}", db.display()))?;
     let rows = query
-        .query_map([&session.id], |row| {
+        .query_map(rusqlite::params![&session.id, after], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
             ))
         })
         .map_err(|e| format!("cannot read {}: {e}", db.display()))?;
 
     let mut messages = Vec::new();
+    let mut last = after;
     for row in rows {
-        let (kind, data, created) =
+        let (kind, data, created, seq) =
             row.map_err(|e| format!("cannot read {}: {e}", db.display()))?;
+        // The cursor goes past every row this read looked at, even one that said nothing: the next
+        // read must not walk it again.
+        last = last.max(seq);
         let data: Value = match serde_json::from_str(&data) {
             Ok(value) => value,
             // One turn whose JSON will not parse is one turn left out, not a conversation refused.
@@ -166,7 +172,13 @@ pub(super) fn messages(db: &Path, session: &Found) -> Result<Vec<Message>, Strin
             });
         }
     }
-    Ok(messages)
+    Ok(Reading {
+        messages,
+        cursor: super::row_cursor_of("seq", last),
+        // Rows that were read are never rewritten by OpenCode, so a read from a cursor is always a
+        // clean continuation of what the index holds.
+        restart: false,
+    })
 }
 
 /// What an assistant turn said: its own words, and each command it ran with what came back.

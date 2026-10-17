@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::{Found, Message, Role, files_of, join_files, tidy, unix_at};
+use super::{Found, Message, Reading, Role, files_of, join_files, tidy, unix_at};
 
 /// How much of a conversation's start is read to learn what it is called, and enough of it to hold
 /// the first thing a person said. The first line alone can be larger than this: Codex writes its own
@@ -231,79 +231,106 @@ fn spoken(text: &str) -> Option<String> {
 /// them one after another is reading the conversation. A turn is repeated at the boundary between
 /// two of them - the file that continues repeats the last thing the one before it recorded - and
 /// that repeated turn is the compaction record, which is not a turn and is skipped anyway.
-pub(super) fn messages(_root: &Path, session: &Found) -> Result<Vec<Message>, String> {
+///
+/// `from` is where an earlier read stopped. Every file whose head and length still match what the
+/// cursor says is read from its offset, so a caller that only wants what is new reads the new lines.
+pub(super) fn messages(
+    _root: &Path,
+    session: &Found,
+    from: Option<&str>,
+) -> Result<Reading, String> {
+    let known = super::cursors(from.unwrap_or_default());
     let mut messages = Vec::new();
+    let mut entries = Vec::new();
+    let mut restart = false;
     for file in files_of(session) {
-        turns_in(Path::new(file), session, &mut messages)?;
+        let before = known.get(file).copied();
+        let lines = super::lines_after(Path::new(file), before)?;
+        // A file the cursor named that had to be read from its start was rewritten in place: what is
+        // in the index for this conversation no longer lines up with what is on disk.
+        if before.is_some() && lines.restarted {
+            restart = true;
+        }
+        for (_, line) in &lines.lines {
+            if let Some(message) = turn_of(line, session) {
+                messages.push(message);
+            }
+        }
+        let mut at = lines.at;
+        if let Some(tail) = &lines.tail {
+            // A line with no newline after it may be one the writer has not finished. What reads as a
+            // whole record is taken and the cursor goes past it; anything else is left for the next
+            // read, which sees the line complete.
+            if serde_json::from_str::<Value>(tail).is_ok() {
+                if let Some(message) = turn_of(tail, session) {
+                    messages.push(message);
+                }
+                at += tail.len() as u64;
+            }
+        }
+        entries.push((file.to_owned(), at, lines.head));
     }
-    Ok(messages)
+    Ok(Reading {
+        messages,
+        cursor: super::cursor_of(&entries),
+        restart,
+    })
 }
 
-/// Every turn in one file of a conversation, appended in the order the file has them.
-fn turns_in(path: &Path, session: &Found, messages: &mut Vec<Message>) -> Result<(), String> {
-    let file = fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-
-    for line in BufReader::new(file).lines() {
-        let line = line.map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        let Ok(value) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        if value["type"] != "response_item" {
-            continue;
-        }
-        let payload = &value["payload"];
-        let at = value["timestamp"]
-            .as_str()
-            .and_then(unix_at)
-            .unwrap_or(session.updated);
-        let kind = payload["type"].as_str().unwrap_or_default();
-        let (role, text) = match kind {
-            "message" => {
-                let role = match payload["role"].as_str().unwrap_or_default() {
-                    "user" => Role::User,
-                    "assistant" => Role::Assistant,
-                    // `developer` is Codex's own instructions, repeated in every session.
-                    _ => continue,
-                };
-                let text = text_of(&payload["content"]);
-                // A turn the user is recorded as having spoken may be the harness speaking: the
-                // instructions, the permission rules, the environment, or the person's own shell
-                // output. What is left of those is what actually came from a person.
-                let text = match role {
-                    Role::User => match spoken(&text) {
-                        Some(text) => text,
-                        None => continue,
-                    },
-                    _ => text.trim().to_owned(),
-                };
-                (role, text)
-            }
-            "custom_tool_call" | "function_call" => {
-                let name = payload["name"].as_str().unwrap_or("tool");
-                let arguments = payload["input"]
-                    .as_str()
-                    .or_else(|| payload["arguments"].as_str())
-                    .unwrap_or_default();
-                (Role::Tool, tidy(&format!("$ {name} {arguments}")))
-            }
-            "custom_tool_call_output" | "function_call_output" => {
-                (Role::Tool, tidy(&text_of(&payload["output"])))
-            }
-            // `reasoning` is the model thinking, and `compaction` is an encrypted blob of history.
-            _ => continue,
-        };
-        if text.is_empty() {
-            continue;
-        }
-        messages.push(Message {
-            role,
-            at,
-            // A forked thread keeps its own file, so every turn in it belongs to the subagent.
-            sub: session.sub,
-            text: super::capped(text),
-        });
+/// One turn of a conversation out of one line of its file, or nothing when the line is not a turn.
+fn turn_of(line: &str, session: &Found) -> Option<Message> {
+    let value = serde_json::from_str::<Value>(line).ok()?;
+    if value["type"] != "response_item" {
+        return None;
     }
-    Ok(())
+    let payload = &value["payload"];
+    let at = value["timestamp"]
+        .as_str()
+        .and_then(unix_at)
+        .unwrap_or(session.updated);
+    let kind = payload["type"].as_str().unwrap_or_default();
+    let (role, text) = match kind {
+        "message" => {
+            let role = match payload["role"].as_str().unwrap_or_default() {
+                "user" => Role::User,
+                "assistant" => Role::Assistant,
+                // `developer` is Codex's own instructions, repeated in every session.
+                _ => return None,
+            };
+            let text = text_of(&payload["content"]);
+            // A turn the user is recorded as having spoken may be the harness speaking: the
+            // instructions, the permission rules, the environment, or the person's own shell
+            // output. What is left of those is what actually came from a person.
+            let text = match role {
+                Role::User => spoken(&text)?,
+                _ => text.trim().to_owned(),
+            };
+            (role, text)
+        }
+        "custom_tool_call" | "function_call" => {
+            let name = payload["name"].as_str().unwrap_or("tool");
+            let arguments = payload["input"]
+                .as_str()
+                .or_else(|| payload["arguments"].as_str())
+                .unwrap_or_default();
+            (Role::Tool, tidy(&format!("$ {name} {arguments}")))
+        }
+        "custom_tool_call_output" | "function_call_output" => {
+            (Role::Tool, tidy(&text_of(&payload["output"])))
+        }
+        // `reasoning` is the model thinking, and `compaction` is an encrypted blob of history.
+        _ => return None,
+    };
+    if text.is_empty() {
+        return None;
+    }
+    Some(Message {
+        role,
+        at,
+        // A forked thread keeps its own file, so every turn in it belongs to the subagent.
+        sub: session.sub,
+        text: super::capped(text),
+    })
 }
 
 /// The text of a `content` or an `output`, which is a list of typed parts. The parts that are not

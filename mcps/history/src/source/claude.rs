@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::{Found, Message, Role, files_of, join_files, tidy, unix_at};
+use super::{Found, Message, Reading, Role, files_of, join_files, tidy, unix_at};
 
 /// How much of a file's end is read for its title and its directory, and how much of its beginning
 /// when neither is there. A conversation can be hundreds of megabytes of tool output, and none of
@@ -326,62 +326,92 @@ fn read_chunk(path: &Path, size: u64, from_end: bool) -> Option<String> {
 /// A conversation can be more than one file, and its subagent transcripts are more files again. All
 /// of them are merged by their times, so a subagent's answer lands where it happened rather than
 /// after the conversation it was working in.
-pub(super) fn messages(_root: &Path, session: &Found) -> Result<Vec<Message>, String> {
+pub(super) fn messages(
+    _root: &Path,
+    session: &Found,
+    from: Option<&str>,
+) -> Result<Reading, String> {
+    let known = super::cursors(from.unwrap_or_default());
     let mut messages = Vec::new();
+    let mut entries = Vec::new();
+    let mut restart = false;
     for file in files_of(session) {
-        let file = PathBuf::from(file);
-        messages.extend(turns_in(&file, session, false)?);
-        for sub in subagent_files(&file) {
-            messages.extend(turns_in(&sub, session, true)?);
+        let own = PathBuf::from(file);
+        // The conversation's own file, and then the files of the agents it started, which are read
+        // after it and marked as theirs.
+        let mut parts = vec![(file.to_owned(), false)];
+        parts.extend(
+            subagent_files(&own)
+                .into_iter()
+                .map(|sub| (sub.display().to_string(), true)),
+        );
+        for (path, sub) in parts {
+            let before = known.get(&path).copied();
+            let lines = super::lines_after(Path::new(&path), before)?;
+            if before.is_some() && lines.restarted {
+                restart = true;
+            }
+            for (_, line) in &lines.lines {
+                messages.extend(turns_of_line(line, session, sub));
+            }
+            let mut at = lines.at;
+            if let Some(tail) = &lines.tail {
+                // A line with no newline after it may be one the writer has not finished. What reads
+                // as a whole record is taken; anything else is left for the next read.
+                if serde_json::from_str::<Value>(tail).is_ok() {
+                    messages.extend(turns_of_line(tail, session, sub));
+                    at += tail.len() as u64;
+                }
+            }
+            entries.push((path, at, lines.head));
         }
     }
     // Stable, so turns that share a second keep the order their files had them in.
     messages.sort_by_key(|message| message.at);
-    Ok(messages)
+    Ok(Reading {
+        messages,
+        cursor: super::cursor_of(&entries),
+        restart,
+    })
 }
 
-/// Every turn in one JSONL file, either the conversation's own or a subagent's.
-fn turns_in(path: &Path, session: &Found, sub: bool) -> Result<Vec<Message>, String> {
-    let file = fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-
+/// Every turn in one JSONL line: usually one, and one per block that said something.
+fn turns_of_line(line: &str, session: &Found, sub: bool) -> Vec<Message> {
     let mut messages = Vec::new();
-    for line in BufReader::new(file).lines() {
-        let line = line.map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        let Ok(value) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        let kind = value["type"].as_str().unwrap_or_default();
-        if kind != "user" && kind != "assistant" {
-            continue;
-        }
-        // A line the client itself marks as meta is one it wrote for its own bookkeeping: an
-        // attached picture's placeholder, the body of a skill it just loaded, a note about a
-        // command somebody ran. None of it is part of the conversation.
-        if value["isMeta"] == true {
-            continue;
-        }
-        let at = value["timestamp"]
-            .as_str()
-            .and_then(unix_at)
-            .unwrap_or(session.updated);
-        let blocks = &value["message"]["content"];
-
-        // A turn's blocks become one message per block that said something, in the order they are in
-        // the line. Keeping them together would read better and search worse: a search hit wants the
-        // one block it matched, and a block is where a command and its output already live.
-        for (role, text) in blocks_of(kind, blocks) {
-            if text.is_empty() {
-                continue;
-            }
-            messages.push(Message {
-                role,
-                at,
-                sub: sub || value["isSidechain"] == true,
-                text: super::capped(text),
-            });
-        }
+    let Ok(value) = serde_json::from_str::<Value>(line) else {
+        return messages;
+    };
+    let kind = value["type"].as_str().unwrap_or_default();
+    if kind != "user" && kind != "assistant" {
+        return messages;
     }
-    Ok(messages)
+    // A line the client itself marks as meta is one it wrote for its own bookkeeping: an
+    // attached picture's placeholder, the body of a skill it just loaded, a note about a
+    // command somebody ran. None of it is part of the conversation.
+    if value["isMeta"] == true {
+        return messages;
+    }
+    let at = value["timestamp"]
+        .as_str()
+        .and_then(unix_at)
+        .unwrap_or(session.updated);
+    let blocks = &value["message"]["content"];
+
+    // A turn's blocks become one message per block that said something, in the order they are in
+    // the line. Keeping them together would read better and search worse: a search hit wants the
+    // one block it matched, and a block is where a command and its output already live.
+    for (role, text) in blocks_of(kind, blocks) {
+        if text.is_empty() {
+            continue;
+        }
+        messages.push(Message {
+            role,
+            at,
+            sub: sub || value["isSidechain"] == true,
+            text: super::capped(text),
+        });
+    }
+    messages
 }
 
 /// The text blocks of one `message.content`, as turns.

@@ -39,7 +39,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 
-use super::{Found, Message, Role, tidy, unix_at};
+use super::{Found, Message, Reading, Role, tidy, unix_at};
 use crate::pb::Wire;
 
 /// Every conversation the index knows about.
@@ -164,24 +164,33 @@ fn workspace(uris: &str) -> String {
 }
 
 /// Every turn of one conversation, in the order it happened.
-pub(super) fn messages(dir: &Path, session: &Found) -> Result<Vec<Message>, String> {
+pub(super) fn messages(dir: &Path, session: &Found, from: Option<&str>) -> Result<Reading, String> {
     let path: PathBuf = dir.join(format!("{}.db", session.id));
     if !path.is_file() {
         return Err(format!("{} is not there any more", path.display()));
     }
     let conn = open(&path)?;
+    let after = super::row_cursor(from.unwrap_or_default(), "idx");
     let mut query = conn
-        .prepare("select step_type, step_payload from steps order by idx")
+        .prepare("select step_type, step_payload, idx from steps where idx > ?1 order by idx")
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let rows = query
-        .query_map([], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<Vec<u8>>>(1)?))
+        .query_map([after], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<Vec<u8>>>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
         })
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
 
     let mut messages = Vec::new();
+    let mut last = after;
     for row in rows {
-        let (kind, payload) = row.map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let (kind, payload, idx) =
+            row.map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        // The cursor goes past every step this read looked at, even one that said nothing.
+        last = last.max(idx);
         // A step with no payload is one Agy wrote a row for and never filled in.
         let Some(payload) = payload else { continue };
         let wire = Wire(&payload);
@@ -239,7 +248,12 @@ pub(super) fn messages(dir: &Path, session: &Found) -> Result<Vec<Message>, Stri
             });
         }
     }
-    Ok(messages)
+    Ok(Reading {
+        messages,
+        cursor: super::row_cursor_of("idx", last),
+        // An Agy step is never rewritten, so a read from a cursor is a clean continuation.
+        restart: false,
+    })
 }
 
 /// Keep one thing a step said, when it said anything.

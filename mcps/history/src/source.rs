@@ -161,14 +161,44 @@ impl Client {
     }
 
     /// Every turn of one conversation, in order.
-    pub fn messages(self, at: &Path, session: &Found) -> Result<Vec<Message>, String> {
+    pub fn messages(self, at: &Path, session: &Found) -> Result<Reading, String> {
+        self.messages_from(at, session, None)
+    }
+
+    /// What one conversation has to say, from `from` on.
+    ///
+    /// `None` reads the whole conversation. `Some(cursor)` continues where an earlier read stopped, so
+    /// a caller can ask for only what is new since the index was built: that is what makes a search
+    /// current without reading gigabytes again.
+    pub fn messages_from(
+        self,
+        at: &Path,
+        session: &Found,
+        from: Option<&str>,
+    ) -> Result<Reading, String> {
         match self {
-            Client::Opencode => opencode::messages(at, session),
-            Client::Claude => claude::messages(at, session),
-            Client::Codex => codex::messages(at, session),
-            Client::Agy => agy::messages(at, session),
+            Client::Opencode => opencode::messages(at, session, from),
+            Client::Claude => claude::messages(at, session, from),
+            Client::Codex => codex::messages(at, session, from),
+            Client::Agy => agy::messages(at, session, from),
         }
     }
+}
+
+/// One read of a conversation: what it said, and where a later read of it starts.
+#[derive(Debug, Clone)]
+pub struct Reading {
+    /// The turns this read found, in the order the source has them.
+    pub messages: Vec<Message>,
+    /// Where the next read begins, in the source's own terms: a byte offset per file for the two that
+    /// keep files, a row number for the two that keep databases. Handed back to [`Client::messages_from`]
+    /// it means "after this".
+    pub cursor: String,
+    /// True when this read could not continue from the cursor at all, because a file it named was
+    /// rewritten: what came back is then the whole of that file while the other files continued, and
+    /// the turns' positions in the conversation no longer mean what they meant. A caller that already
+    /// holds rows for this conversation should leave it to the next whole read rather than merge them.
+    pub restart: bool,
 }
 
 /// One conversation, as its source describes it before any of it is read.
@@ -407,6 +437,121 @@ pub(crate) fn file_stamp(path: &Path) -> String {
         Ok(meta) => format!("{}:{:?}", meta.len(), meta.modified().ok()),
         Err(_) => "missing".to_owned(),
     }
+}
+
+/// Where a JSONL reader stopped: one entry per file it read, keyed by path.
+///
+/// A file the cursor does not name is one that appeared after that read, such as a continuation file
+/// or a subagent's, and is read from its start. The head of each file is carried with its offset so
+/// that a file rewritten in place is not read from the middle of somebody else's text.
+pub(crate) fn cursor_of(files: &[(String, u64, u64)]) -> String {
+    let list: Vec<serde_json::Value> = files
+        .iter()
+        .map(|(path, at, head)| serde_json::json!({ "path": path, "at": at, "head": head }))
+        .collect();
+    serde_json::Value::Array(list).to_string()
+}
+
+/// What the cursor says about each file it names: how far it was read, and its head then.
+pub(crate) fn cursors(from: &str) -> std::collections::HashMap<String, (u64, u64)> {
+    let mut known = std::collections::HashMap::new();
+    let Ok(serde_json::Value::Array(list)) = serde_json::from_str::<serde_json::Value>(from) else {
+        return known;
+    };
+    for entry in list {
+        let (Some(path), Some(at), Some(head)) = (
+            entry["path"].as_str(),
+            entry["at"].as_u64(),
+            entry["head"].as_u64(),
+        ) else {
+            continue;
+        };
+        known.insert(path.to_owned(), (at, head));
+    }
+    known
+}
+
+/// One file of a JSONL conversation, read from where the caller left off.
+pub(crate) struct Lines {
+    /// The complete lines, with the byte offset each one starts at. Every one of these ended with a
+    /// newline, so the writer had finished it.
+    pub lines: Vec<(u64, String)>,
+    /// What is left after the last newline, when the file does not end with one. It may be a line the
+    /// writer has not finished. A reader that can read it as a whole record takes it and moves the
+    /// cursor past it; a reader that cannot leaves the cursor where it is, so that the next read sees
+    /// the line whole.
+    pub tail: Option<String>,
+    /// Just past the last complete line: where the next read starts when the tail is not taken.
+    pub at: u64,
+    /// The first bytes of the file, as a number, so a rewrite in place is seen.
+    pub head: u64,
+    /// True when a cursor named this file and could not be used for it: it was rewritten. What came
+    /// back is then the whole file while the rest of the conversation continued.
+    pub restarted: bool,
+}
+
+/// Read one JSONL file from `from`, which is what a cursor said about it.
+///
+/// A line the writer has not finished has no newline after it, and is handed back as the tail rather
+/// than read as a record. A file that shrank, or whose head changed, was rewritten: it is read from
+/// the start, which the caller can tell from `restarted`.
+pub(crate) fn lines_after(path: &Path, from: Option<(u64, u64)>) -> Result<Lines, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let head = digest(&bytes[..bytes.len().min(64)]);
+    let (start, restarted) = match from {
+        Some((at, known)) if known == head && at <= bytes.len() as u64 => (at as usize, false),
+        Some(_) => (0, true),
+        None => (0, false),
+    };
+
+    let rest = &bytes[start..];
+    let mut lines = Vec::new();
+    let mut end = 0usize;
+    let mut taken = 0usize;
+    while taken < rest.len() {
+        let Some(newline) = rest[taken..].iter().position(|b| *b == b'\n') else {
+            break;
+        };
+        let line = &rest[taken..taken + newline];
+        lines.push((
+            start as u64 + taken as u64,
+            String::from_utf8_lossy(line).into_owned(),
+        ));
+        taken += newline + 1;
+        end = taken;
+    }
+    let tail = (taken < rest.len()).then(|| String::from_utf8_lossy(&rest[taken..]).into_owned());
+
+    Ok(Lines {
+        lines,
+        tail,
+        at: start as u64 + end as u64,
+        head,
+        restarted,
+    })
+}
+
+/// The first bytes of a file as one number. Not a checksum for anybody's safety: it only has to tell a
+/// file that was appended to from one that was rewritten, and both are ours to read either way.
+fn digest(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Where a reader that walks rows stopped, for the two sources that keep a database: the row number
+/// of the last row it read. `after` is `-1` when there is no cursor, which reads every row.
+pub(crate) fn row_cursor(from: &str, key: &str) -> i64 {
+    serde_json::from_str::<serde_json::Value>(from)
+        .ok()
+        .and_then(|value| value[key].as_i64())
+        .unwrap_or(-1)
+}
+
+/// The same, written down after a read.
+pub(crate) fn row_cursor_of(key: &str, at: i64) -> String {
+    serde_json::json!({ key: at }).to_string()
 }
 
 #[cfg(test)]

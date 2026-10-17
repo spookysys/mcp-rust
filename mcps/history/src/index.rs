@@ -24,7 +24,7 @@
 //! Search excerpts come from the cache and can be older than the source.
 //! `crate::work::read_chat` reads current source files, including continuation files added since the last refresh.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -50,6 +50,10 @@ const FILE: &str = "index.sqlite";
 
 /// The schema. Written with `if not exists` so that opening an empty file makes a usable index, which
 /// is the whole of what a rebuild is.
+///
+/// `cursor` is where the read of this conversation stopped, in the source's own terms. A search hands
+/// it back to the reader to ask for only what is new since, which is how an answer includes turns the
+/// index has not caught up with.
 const SCHEMA: &str = "
 create table if not exists session (
     client   text not null,
@@ -62,6 +66,7 @@ create table if not exists session (
     turns    integer not null,
     stamp    text not null,
     key      text not null,
+    cursor   text not null default '',
     primary key (client, id)
 );
 
@@ -76,6 +81,11 @@ create virtual table if not exists turn using fts5(
     tokenize = 'unicode61 remove_diacritics 2'
 );
 ";
+
+/// The schema's version, in the index file's own `user_version`. A file with another number is from
+/// another shape of this index, and the index is a cache: it is dropped and built again rather than
+/// migrated, because the next walk refills it either way and no reader has to know both shapes.
+const VERSION: i64 = 2;
 
 /// Where the index lives.
 pub fn path() -> Result<PathBuf, String> {
@@ -155,8 +165,19 @@ fn connect(at: &Path) -> Result<Connection, String> {
     let conn = Connection::open(at).map_err(|e| format!("cannot open {}: {e}", at.display()))?;
     // A page and a search can want the index at once, and the writer is one transaction at a time.
     let _ = conn.busy_timeout(std::time::Duration::from_secs(10));
+    let version: i64 = conn
+        .query_row("pragma user_version", [], |row| row.get(0))
+        .map_err(|e| format!("cannot read {}: {e}", at.display()))?;
+    if version != VERSION {
+        // Another shape of this index, or none. An index is a cache, so the old one goes and the
+        // next walk fills the new one; nothing that is not in the sources could be lost.
+        conn.execute_batch("drop table if exists turn; drop table if exists session;")
+            .map_err(|e| format!("cannot replace the old index at {}: {e}", at.display()))?;
+    }
     conn.execute_batch(SCHEMA)
         .map_err(|e| format!("cannot set up {}: {e}", at.display()))?;
+    conn.execute_batch(&format!("pragma user_version = {VERSION}"))
+        .map_err(|e| format!("cannot mark {}: {e}", at.display()))?;
     Ok(conn)
 }
 
@@ -206,7 +227,7 @@ pub fn refresh(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Tally, String> {
     let mut tally = Tally::default();
-    let mut stamps = known_stamps()?;
+    let mut known = known()?;
 
     for (client, setting) in settings::all()? {
         if cancelled() {
@@ -222,7 +243,7 @@ pub fn refresh(
             Err(why) => {
                 tally.trouble.push(format!("{}: {why}", client.label()));
                 // An unreadable store is not evidence that its conversations were deleted.
-                stamps.retain(|(name, _), _| name != client.name());
+                known.retain(|(name, _), _| name != client.name());
                 continue;
             }
         };
@@ -238,17 +259,17 @@ pub fn refresh(
                 return Ok(tally);
             }
             let key = (client.name().to_owned(), session.id.clone());
-            session.stamp = format!("{}:{}:{}", at.display(), session.key, session.stamp);
-            match stamps.remove(&key) {
-                Some(stamp) if stamp == session.stamp => {
+            session.stamp = folded_stamp(&at, &session);
+            match known.remove(&key) {
+                Some(before) if before.stamp == session.stamp => {
                     tally.current += 1;
                     continue;
                 }
                 _ => {}
             }
 
-            let messages = match client.messages(&at, &session) {
-                Ok(messages) => messages,
+            let read = match client.messages(&at, &session) {
+                Ok(read) => read,
                 Err(why) => {
                     // One conversation that cannot be read is not the end of the refresh. The others
                     // are still worth having, and the one that failed says why on the report.
@@ -256,7 +277,8 @@ pub fn refresh(
                     continue;
                 }
             };
-            write(client, &session, &messages)?;
+            let turns = read.messages.len();
+            write(client, &session, &read)?;
             tally.read += 1;
             report(&format!(
                 "{}: {} - {} turns",
@@ -266,14 +288,14 @@ pub fn refresh(
                 } else {
                     session.title.as_str()
                 },
-                messages.len()
+                turns
             ));
         }
     }
 
     // A conversation the source no longer has is one a person deleted, or a store that was pointed
     // somewhere else. Either way its turns are not to be found by a search any more.
-    for (client, id) in stamps.into_keys() {
+    for (client, id) in known.into_keys() {
         forget_one(&client, &id)?;
         tally.dropped += 1;
     }
@@ -281,28 +303,53 @@ pub fn refresh(
     Ok(tally)
 }
 
-/// Every conversation the index already has, and the stamp of the source it was read from.
-fn known_stamps() -> Result<HashMap<(String, String), String>, String> {
+/// What the index already has of one conversation.
+#[derive(Debug, Clone)]
+pub struct Known {
+    /// The stamp of the source it was read from.
+    pub stamp: String,
+    /// Where that read stopped, in the source's own terms: handed back to the reader to ask for only
+    /// what is new since.
+    pub cursor: String,
+    /// How many turns the index holds for it, which is where a later read's turn numbers begin.
+    pub turns: usize,
+}
+
+/// Every conversation the index already has, with what says whether it needs another read.
+pub fn known() -> Result<HashMap<(String, String), Known>, String> {
     with(|index| {
         let mut query = index
             .conn
-            .prepare("select client, id, stamp from session")
+            .prepare("select client, id, stamp, cursor, turns from session")
             .map_err(|e| e.to_string())?;
         let rows = query
             .query_map([], |row| {
                 Ok((
                     (row.get::<_, String>(0)?, row.get::<_, String>(1)?),
-                    row.get::<_, String>(2)?,
+                    Known {
+                        stamp: row.get(2)?,
+                        cursor: row.get(3)?,
+                        turns: row.get::<_, i64>(4)?.max(0) as usize,
+                    },
                 ))
             })
             .map_err(|e| e.to_string())?;
         let mut out = HashMap::new();
         for row in rows {
-            let (key, stamp) = row.map_err(|e| e.to_string())?;
-            out.insert(key, stamp);
+            let (key, known) = row.map_err(|e| e.to_string())?;
+            out.insert(key, known);
         }
         Ok(out)
     })
+}
+
+/// The stamp as the index keeps it.
+///
+/// The store the conversation came from and the files that hold it are part of it, because the same
+/// conversation id under another store is another conversation. A reader hands up the source's own
+/// marker; this is what makes it answer "has this conversation changed" for this machine.
+pub(crate) fn folded_stamp(at: &Path, session: &Found) -> String {
+    format!("{}:{}:{}", at.display(), session.key, session.stamp)
 }
 
 /// Replace one conversation in the index with what was just read out of the source.
@@ -310,7 +357,8 @@ fn known_stamps() -> Result<HashMap<(String, String), String>, String> {
 /// One transaction: the old turns go, the new ones arrive, and the row saying when this conversation
 /// was last read arrives with them. A search running at that moment sees the conversation before or
 /// after, never half of it.
-fn write(client: Client, found: &Found, messages: &[crate::source::Message]) -> Result<(), String> {
+fn write(client: Client, found: &Found, read: &crate::source::Reading) -> Result<(), String> {
+    let messages = &read.messages;
     // When the conversation ran, as its own turns say. A source's own metadata is right nearly
     // always, and the turns are right always, so the turns win when there are any.
     let times: Vec<i64> = messages.iter().map(|m| m.at).filter(|t| *t > 0).collect();
@@ -326,6 +374,7 @@ fn write(client: Client, found: &Found, messages: &[crate::source::Message]) -> 
     let sub = found.sub || (!messages.is_empty() && messages.iter().all(|m| m.sub));
 
     let client_name = client.name().to_owned();
+    let cursor = read.cursor.clone();
     with(move |index| {
         let tx = index.conn.transaction().map_err(|e| e.to_string())?;
         tx.execute(
@@ -334,12 +383,13 @@ fn write(client: Client, found: &Found, messages: &[crate::source::Message]) -> 
         )
         .map_err(|e| e.to_string())?;
         tx.execute(
-            "insert into session (client, id, title, dir, sub, started, updated, turns, stamp, key)
-             values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            "insert into session (client, id, title, dir, sub, started, updated, turns, stamp, key, cursor)
+             values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              on conflict (client, id) do update set
                 title = excluded.title, dir = excluded.dir, sub = excluded.sub,
                 started = excluded.started, updated = excluded.updated,
-                turns = excluded.turns, stamp = excluded.stamp, key = excluded.key",
+                turns = excluded.turns, stamp = excluded.stamp, key = excluded.key,
+                cursor = excluded.cursor",
             params![
                 client_name,
                 found.id,
@@ -350,7 +400,8 @@ fn write(client: Client, found: &Found, messages: &[crate::source::Message]) -> 
                 updated,
                 messages.len() as i64,
                 found.stamp,
-                found.key
+                found.key,
+                cursor
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -447,20 +498,149 @@ pub struct Wanted {
     pub limit: usize,
 }
 
-/// Search every indexed turn.
-pub fn search(query: &str, wanted: &Wanted) -> Result<Vec<Hit>, String> {
+/// The conversations the index has not caught up with, read from their sources for one answer.
+///
+/// A search asks each source what changed since the index read it, reads the new turns of each, and
+/// answers from those turns and from the index together. Nothing on this path writes: the fresh turns
+/// live in memory for the length of the call, and the index is brought up to date later by a walk of
+/// its own. That the fresh turns are the newest is why they come first in an answer.
+pub struct Fresh {
+    /// The fresh turns, in the same tables as the index, in memory. `None` when nothing changed.
+    conn: Option<Connection>,
+    /// The conversations read whole: the index's rows for them are left out of this answer, because
+    /// everything that was read is what is on disk. A conversation read from a cursor only adds to
+    /// them: the index still holds its earlier turns, which this read did not look at.
+    replaced: HashSet<(String, String)>,
+    /// What this call read and what it left, one sentence for the answer to carry.
+    said: String,
+}
+
+impl Fresh {
+    /// Nothing was read: the index answers alone.
+    pub fn none() -> Fresh {
+        Fresh {
+            conn: None,
+            replaced: HashSet::new(),
+            said: String::new(),
+        }
+    }
+
+    /// What this call read, and what it left for the index's own next read. Empty when nothing
+    /// changed since the index was built.
+    pub fn note(&self) -> &str {
+        &self.said
+    }
+}
+
+/// Put what a caller read out of the sources into the shape a query wants.
+///
+/// `reads` is one entry per conversation read now: which client it belongs to, the conversation, what
+/// was read, and the turn number the read starts at (the turns the index already holds for it, or 0
+/// when it holds none). `left` is what this call did not read, one line per reason, said in the note.
+pub fn fresh(
+    reads: &[(Client, Found, crate::source::Reading, usize, bool)],
+    left: &[String],
+) -> Result<Fresh, String> {
+    let mut said: Vec<String> = Vec::new();
+    let mut replaced = HashSet::new();
+    let mut turns = 0usize;
+    let mut conn = if reads.is_empty() {
+        None
+    } else {
+        let conn =
+            Connection::open_in_memory().map_err(|e| format!("no room for the new turns: {e}"))?;
+        conn.execute_batch(SCHEMA)
+            .map_err(|e| format!("no room for the new turns: {e}"))?;
+        Some(conn)
+    };
+
+    if let Some(conn) = &mut conn {
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        for (client, found, read, base, whole) in reads {
+            let client_name = client.name().to_owned();
+            let times: Vec<i64> = read
+                .messages
+                .iter()
+                .map(|m| m.at)
+                .filter(|t| *t > 0)
+                .collect();
+            let started = times.iter().copied().min().unwrap_or(found.started);
+            let updated = times.iter().copied().max().unwrap_or(found.updated);
+            let sub =
+                found.sub || (!read.messages.is_empty() && read.messages.iter().all(|m| m.sub));
+            tx.execute(
+                "insert into session (client, id, title, dir, sub, started, updated, turns, stamp, key, cursor)
+                 values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, '')",
+                params![
+                    client_name,
+                    found.id,
+                    found.title,
+                    found.dir,
+                    sub as i64,
+                    started,
+                    updated,
+                    (*base + read.messages.len()) as i64,
+                    found.stamp,
+                    found.key
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            let mut insert = tx
+                .prepare(
+                    "insert into turn (text, client, session, ordinal, role, at, sub)
+                     values (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                )
+                .map_err(|e| e.to_string())?;
+            for (position, message) in read.messages.iter().enumerate() {
+                insert
+                    .execute(params![
+                        message.text,
+                        client_name,
+                        found.id,
+                        (base + position) as i64,
+                        message.role.name(),
+                        message.at,
+                        message.sub as i64
+                    ])
+                    .map_err(|e| e.to_string())?;
+            }
+            drop(insert);
+            if *whole {
+                replaced.insert((client_name, found.id.clone()));
+            }
+            turns += read.messages.len();
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        said.push(format!(
+            "{} new turn{} read from {} conversation{} whose source changed since the index was built.",
+            turns,
+            if turns == 1 { "" } else { "s" },
+            reads.len(),
+            if reads.len() == 1 { "" } else { "s" }
+        ));
+    }
+    said.extend(left.iter().cloned());
+    Ok(Fresh {
+        conn,
+        replaced,
+        said: said.join(" "),
+    })
+}
+
+/// Search every indexed turn, and the turns read from the sources for this call.
+pub fn search(query: &str, wanted: &Wanted, fresh: &Fresh) -> Result<Vec<Hit>, String> {
     let match_expression = expression(query)?;
-    search_expression(match_expression, wanted)
+    search_expression(match_expression, wanted, fresh)
 }
 
 /// Match each clue within a conversation, while applying filters to every contributing turn.
-pub fn find_chats(query: &str, wanted: &Wanted) -> Result<Vec<Hit>, String> {
+pub fn find_chats(query: &str, wanted: &Wanted, fresh: &Fresh) -> Result<Vec<Hit>, String> {
     let terms = expressions(query)?;
     let mut wanted = wanted.clone();
     wanted.limit = 0;
-    let mut hits = search_expression(terms[0].clone(), &wanted)?;
+    let mut hits = search_expression(terms[0].clone(), &wanted, fresh)?;
     for term in &terms[1..] {
-        let next = search_expression(term.clone(), &wanted)?;
+        let next = search_expression(term.clone(), &wanted, fresh)?;
         let matching: std::collections::HashSet<_> = next
             .iter()
             .map(|hit| (hit.client.clone(), hit.session.clone()))
@@ -483,64 +663,92 @@ pub fn find_chats(query: &str, wanted: &Wanted) -> Result<Vec<Hit>, String> {
     Ok(hits)
 }
 
-fn search_expression(match_expression: String, wanted: &Wanted) -> Result<Vec<Hit>, String> {
-    let wanted = wanted.clone();
-    with(move |index| {
-        let mut query = index
-            .conn
-            .prepare(
-                "select turn.client, turn.session, session.title, session.dir, turn.role, turn.at,
-                        turn.sub, turn.ordinal,
-                        snippet(turn, 0, '**', '**', ' ... ', 14)
-                 from turn join session on session.client = turn.client and session.id = turn.session
-                 where turn match ?1
-                   and (?2 is null or turn.client = ?2)
-                   and (?3 is null or instr(session.dir, ?3) > 0)
-                   and (?4 is null or turn.at >= ?4)
-                   and (?5 is null or turn.at <= ?5)
-                   and (?6 = 1 or turn.sub = 0)
-                   and (?7 is null or turn.role = ?7)
-                 order by bm25(turn)
-                 limit ?8",
-            )
-            .map_err(|e| e.to_string())?;
-        let rows = query
-            .query_map(
-                params![
-                    match_expression,
-                    wanted.client,
-                    wanted.dir,
-                    wanted.since,
-                    wanted.until,
-                    wanted.sub as i64,
-                    wanted.role,
-                    if wanted.limit == 0 {
-                        -1
-                    } else {
-                        wanted.limit as i64
-                    }
-                ],
-                |row| {
-                    Ok(Hit {
-                        client: row.get(0)?,
-                        session: row.get(1)?,
-                        title: row.get(2)?,
-                        dir: row.get(3)?,
-                        role: row.get(4)?,
-                        at: row.get(5)?,
-                        sub: row.get::<_, i64>(6)? != 0,
-                        ordinal: row.get(7)?,
-                        snippet: row.get(8)?,
-                    })
-                },
-            )
-            .map_err(|e| e.to_string())?;
-        let mut hits = Vec::new();
-        for row in rows {
-            hits.push(row.map_err(|e| e.to_string())?);
-        }
-        Ok(hits)
-    })
+fn search_expression(
+    match_expression: String,
+    wanted: &Wanted,
+    fresh: &Fresh,
+) -> Result<Vec<Hit>, String> {
+    // The turns read from the sources are newer than anything the index holds for those
+    // conversations, so they come first in the answer.
+    let mut hits = match &fresh.conn {
+        Some(conn) => query_on(conn, &match_expression, wanted)?,
+        None => Vec::new(),
+    };
+    let from_index = with(|index| query_on(&index.conn, &match_expression, wanted))?;
+    hits.extend(from_index.into_iter().filter(|hit| {
+        !fresh
+            .replaced
+            .contains(&(hit.client.clone(), hit.session.clone()))
+    }));
+    // A conversation read from a cursor and its index rows can overlap on a turn that was written
+    // while the index was being read. What was just read is what is on disk, so it wins.
+    let mut seen = HashSet::new();
+    hits.retain(|hit| seen.insert((hit.client.clone(), hit.session.clone(), hit.ordinal.clone())));
+    if wanted.limit > 0 {
+        hits.truncate(wanted.limit);
+    }
+    Ok(hits)
+}
+
+/// One term, against one set of the same tables.
+fn query_on(
+    conn: &Connection,
+    match_expression: &str,
+    wanted: &Wanted,
+) -> Result<Vec<Hit>, String> {
+    let mut query = conn
+        .prepare(
+            "select turn.client, turn.session, session.title, session.dir, turn.role, turn.at,
+                    turn.sub, turn.ordinal,
+                    snippet(turn, 0, '**', '**', ' ... ', 14)
+             from turn join session on session.client = turn.client and session.id = turn.session
+             where turn match ?1
+               and (?2 is null or turn.client = ?2)
+               and (?3 is null or instr(session.dir, ?3) > 0)
+               and (?4 is null or turn.at >= ?4)
+               and (?5 is null or turn.at <= ?5)
+               and (?6 = 1 or turn.sub = 0)
+               and (?7 is null or turn.role = ?7)
+             order by bm25(turn)
+             limit ?8",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = query
+        .query_map(
+            params![
+                match_expression,
+                wanted.client,
+                wanted.dir,
+                wanted.since,
+                wanted.until,
+                wanted.sub as i64,
+                wanted.role,
+                if wanted.limit == 0 {
+                    -1
+                } else {
+                    wanted.limit as i64
+                }
+            ],
+            |row| {
+                Ok(Hit {
+                    client: row.get(0)?,
+                    session: row.get(1)?,
+                    title: row.get(2)?,
+                    dir: row.get(3)?,
+                    role: row.get(4)?,
+                    at: row.get(5)?,
+                    sub: row.get::<_, i64>(6)? != 0,
+                    ordinal: row.get(7)?,
+                    snippet: row.get(8)?,
+                })
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    let mut hits = Vec::new();
+    for row in rows {
+        hits.push(row.map_err(|e| e.to_string())?);
+    }
+    Ok(hits)
 }
 
 /// Every conversation in the index, newest first.
@@ -548,19 +756,52 @@ fn search_expression(match_expression: String, wanted: &Wanted) -> Result<Vec<Hi
 /// A conversation with no readable turns is left out: a session that was started and abandoned, or
 /// one whose every turn was the harness talking, is not something anybody is looking for, and it
 /// would sit at the top of this list for as long as it was the newest thing there.
-pub fn sessions(client: Option<&str>, sub: bool, limit: usize) -> Result<Vec<Value>, String> {
+pub fn sessions(
+    client: Option<&str>,
+    sub: bool,
+    limit: usize,
+    fresh: &Fresh,
+) -> Result<Vec<Value>, String> {
     let client = client.map(str::to_owned);
-    with(move |index| {
-        let mut query = index
-            .conn
-            .prepare(
-                "select client, id, title, dir, sub, started, updated, turns from session
-                 where (?1 is null or client = ?1) and (?2 = 1 or sub = 0) and turns > 0
-                 order by updated desc limit ?3",
-            )
-            .map_err(|e| e.to_string())?;
-        let rows = query
-            .query_map(params![client, sub as i64, limit as i64], |row| {
+    let named = client.clone();
+    let mut out = with(move |index| sessions_on(&index.conn, named.as_deref(), sub, limit))?;
+    if let Some(conn) = &fresh.conn {
+        // A conversation whose source changed is listed as the source has it now: its name, its
+        // directory and its newest turn are the ones on disk, not the ones the index read.
+        for row in sessions_on(conn, client.as_deref(), sub, limit)? {
+            out.retain(|other| {
+                !(other["client"] == row["client"] && other["session"] == row["session"])
+            });
+            out.push(row);
+        }
+        out.sort_by(|one, other| other["updated"].as_str().cmp(&one["updated"].as_str()));
+    }
+    out.truncate(limit);
+    Ok(out)
+}
+
+/// The conversations one set of the same tables holds, newest first.
+fn sessions_on(
+    conn: &Connection,
+    client: Option<&str>,
+    sub: bool,
+    limit: usize,
+) -> Result<Vec<Value>, String> {
+    let mut query = conn
+        .prepare(
+            "select client, id, title, dir, sub, started, updated, turns from session
+             where (?1 is null or client = ?1) and (?2 = 1 or sub = 0) and turns > 0
+             order by updated desc limit ?3",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = query
+        .query_map(
+            params![
+                client,
+                sub as i64,
+                if limit == 0 { -1 } else { limit as i64 }
+            ],
+            |row| {
                 Ok(json!({
                     "client": row.get::<_, String>(0)?,
                     "session": row.get::<_, String>(1)?,
@@ -571,14 +812,14 @@ pub fn sessions(client: Option<&str>, sub: bool, limit: usize) -> Result<Vec<Val
                     "updated": net::tz::format(net::Stamp::from_unix(row.get::<_, i64>(6)?)),
                     "turns": row.get::<_, i64>(7)?,
                 }))
-            })
-            .map_err(|e| e.to_string())?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row.map_err(|e| e.to_string())?);
-        }
-        Ok(out)
-    })
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| e.to_string())?);
+    }
+    Ok(out)
 }
 
 /// What the index holds, by client. Cheap: a count over the rows that say so.

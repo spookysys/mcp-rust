@@ -58,7 +58,8 @@ Start with one distinctive clue and leave filters unset unless you know they app
 Search independent clues in parallel, or combine them with `find_chats` when they belong to one conversation.
 Use the returned evidence turn numbers to read a small window with `read_chat`.
 If nothing matches, remove guessed filters and try another spelling or language.
-Refresh once if recent messages may be missing. Repeated refreshes do not broaden coverage.
+Searches read what the index has not caught up with, so recent messages are included without a
+refresh. The answer says how many turns came from the sources and which conversations had them.
 
 Both search responses include source counts, source availability, refresh status, and refresh errors.
 These describe the configured local stores. ChatGPT web conversations are not included.
@@ -106,20 +107,30 @@ The systemd environment file stays at the default path above.
 The index directory has mode `0700`, and the index file has mode `0600`.
 Only the owner can read the cached conversations.
 
-A refresh starts when the daemon starts. Further refreshes happen when you call `refresh` or select **Read what is new**.
-There is no periodic refresh. A large initial index can take several minutes; searches can use completed entries during the refresh.
+A read that searches answers from the index and from the conversations whose source changed since the
+index read them: the part of a source that is newer than the index is read from the source itself and
+searched with the rest. That read writes nothing, waits for nothing, and is bounded: the newest
+conversations, and a size limit, with what it left named in the answer.
+
+A refresh starts when the daemon starts. Further refreshes happen when you call `refresh`, select
+**Read what is new**, or after a search that found a source newer than the index, at most once an hour.
+The hourly read is what keeps the index from falling behind, so a search usually has little to read.
+A large initial index can take several minutes; searches answer from the sources and the finished
+entries while it runs.
 
 Each changed conversation replaces its old entries in one transaction.
 Change markers include source paths, transcript files, and timestamps. Agy markers also track its SQLite write-ahead log.
 A conversation split across continuation files has one index entry with the turns from those files.
-`read_chat` reads current files, so it can include turns that a search has not indexed yet.
+`read_chat` reads current files, so it can include turns that a search has not indexed yet, as a
+search does for the conversations whose source changed.
 
 An unreadable store keeps its previous search results and reports an error.
 A successful scan removes conversations that no longer exist. An empty source path removes that client's results on refresh.
 Malformed settings report an error instead of clearing the index.
 
-Use **Throw the index away** if the cache needs rebuilding, then select **Read what is new**.
-Deleting the index does not delete source conversations. Search alone does not rebuild it.
+Use **Throw the index away** if the cache needs rebuilding. Searches still answer from the sources
+while the index is empty, and the next read builds it again.
+Deleting the index does not delete source conversations.
 
 ## Reader limits
 

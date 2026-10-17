@@ -522,10 +522,10 @@ fn a_search_with_no_words_in_it_answers_with_a_sentence() {
     assert!(said.contains("no words"), "{said}");
 }
 
-/// Before anything has been read, a search says so rather than saying nothing was found. Those are
-/// two different answers and only one of them means the word is not in the history.
+/// A search reads what the index has not caught up with, so an index with nothing in it is no
+/// longer an empty answer: the sources are asked, and the answer says where the turns came from.
 #[test]
-fn an_empty_index_says_it_is_empty_rather_than_that_nothing_matched() {
+fn a_search_on_an_empty_index_reads_the_sources() {
     let alone = daemon();
     let mut conn = alone.connect();
     conn.open();
@@ -535,6 +535,40 @@ fn an_empty_index_says_it_is_empty_rather_than_that_nothing_matched() {
     let mut admin = alone.door("admin");
     admin.open();
     admin.text("forget_index", json!({}));
+
+    let answer = data(&conn.tool("search", json!({ "query": "socket" })));
+    let found = answer["hits"].as_array().expect("hits");
+    assert!(!found.is_empty(), "{answer:#?}");
+    let fresh = answer["fresh"].as_str().expect("where the turns came from");
+    assert!(fresh.contains("read from"), "{fresh}");
+}
+
+/// Nothing indexed and nothing readable either: that is the one case where a search says the index
+/// is empty rather than that the word was not found. Those are two different answers.
+#[test]
+fn a_search_with_nothing_indexed_and_nothing_readable_says_so() {
+    let alone = daemon();
+    let mut conn = alone.connect();
+    conn.open();
+    indexed(&mut conn);
+    let mut admin = alone.door("admin");
+    admin.open();
+    admin.text("forget_index", json!({}));
+    // Point every client at a directory that is not there, which is a first start with no history
+    // yet rather than a broken settings file.
+    let missing = scratch().join("no-history-here");
+    let mut clients = serde_json::Map::new();
+    for name in ["opencode", "claude", "codex", "agy"] {
+        clients.insert(
+            name.to_owned(),
+            json!({ "path": missing.display().to_string(), "autodetect": false }),
+        );
+    }
+    std::fs::write(
+        scratch().join("config/mcp-history/clients.json"),
+        json!({ "clients": clients }).to_string(),
+    )
+    .unwrap();
 
     let answer = data(&conn.tool("search", json!({ "query": "socket" })));
     let note = answer["note"].as_str().expect("a note");
@@ -756,8 +790,134 @@ fn read_chat_reads_the_store_and_not_the_index() {
         json!({ "client": "claude", "session": "unnamed-fixture" }),
     );
     assert!(said.contains("and the second run is in run.log"), "{said}");
-    // And a search still has not seen it, until a walk reads the file again.
-    assert!(hits(&mut conn, "run.log", json!({})).is_empty());
+
+    // A search reads what the index has not caught up with, so it sees the same turn, and says where
+    // it came from.
+    let found = hits(&mut conn, "run.log", json!({}));
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert_eq!(found[0]["session"], "unnamed-fixture");
+}
+
+/// A turn written after the index was built is found, numbered as the conversation numbers it, and
+/// the search that found it writes nothing: the index is the walk's to change, not a reader's.
+#[test]
+fn a_search_reads_what_the_index_has_not_caught_up_with_and_writes_nothing() {
+    let alone = daemon();
+    let mut conn = alone.connect();
+    conn.open();
+    indexed(&mut conn);
+
+    // How many turns the index holds for this conversation, so that the new turn's number can be
+    // checked against the conversation's own counting rather than against a fixed guess.
+    let chats = data(&conn.tool("list_chats", json!({ "client": "claude" })));
+    let indexed_turns = chats["chats"]
+        .as_array()
+        .expect("chats")
+        .iter()
+        .find(|chat| chat["session"] == "unnamed-fixture")
+        .expect("the conversation")["turns"]
+        .as_i64()
+        .expect("turns");
+
+    let file = alone
+        .stores
+        .claude_dir()
+        .join("-home-you-work-other/unnamed-fixture.jsonl");
+    let mut text = std::fs::read_to_string(&file).expect("the transcript");
+    text.push('\n');
+    text.push_str(
+        &json!({
+            "type": "assistant", "isSidechain": false, "cwd": "/home/you/work/other",
+            "timestamp": "2026-10-02T09:00:11.000Z",
+            "message": { "role": "assistant", "content": [
+                { "type": "text", "text": "a very new turn about quixotry" }
+            ] },
+        })
+        .to_string(),
+    );
+    std::fs::write(&file, text).expect("the transcript");
+
+    let index = scratch().join("cache/mcp-history/index.sqlite");
+    let before = std::fs::metadata(&index)
+        .expect("the index")
+        .modified()
+        .unwrap();
+
+    let answer = data(&conn.tool("search", json!({ "query": "quixotry" })));
+    let found = answer["hits"].as_array().expect("hits");
+    assert_eq!(found.len(), 1, "the new turn, found once: {answer:#?}");
+    assert_eq!(found[0]["session"], "unnamed-fixture");
+    // The turns before it are indexed, so this one is the next number in the conversation.
+    assert_eq!(found[0]["turn"], indexed_turns + 1, "{answer:#?}");
+    let fresh = answer["fresh"].as_str().expect("where the turn came from");
+    assert!(fresh.contains("read from"), "{fresh}");
+
+    // A conversation read from a cursor adds to what the index holds rather than replacing it: the
+    // turn that was indexed before the new one is still found.
+    let older = hits(&mut conn, "deploy", json!({}));
+    assert!(
+        older.iter().any(|hit| hit["session"] == "unnamed-fixture"),
+        "the already indexed turn is still found: {older:#?}"
+    );
+
+    // Nothing was written: the index is the same file it was a moment ago, because the walk that
+    // would take this turn is the one the hour rule holds back.
+    let after = std::fs::metadata(&index)
+        .expect("the index")
+        .modified()
+        .unwrap();
+    assert_eq!(before, after, "a search must not write the index");
+}
+
+/// Reading the same conversation fresh twice does not count a turn twice: the second read starts
+/// where the index stopped, so what it finds is the whole new stretch, each turn once.
+#[test]
+fn a_second_search_does_not_count_a_new_turn_twice() {
+    let alone = daemon();
+    let mut conn = alone.connect();
+    conn.open();
+    indexed(&mut conn);
+
+    let file = alone
+        .stores
+        .claude_dir()
+        .join("-home-you-work-other/unnamed-fixture.jsonl");
+    let add = |text: &mut String, said: &str, at: &str| {
+        text.push('\n');
+        text.push_str(
+            &json!({
+                "type": "assistant", "isSidechain": false, "cwd": "/home/you/work/other",
+                "timestamp": at,
+                "message": { "role": "assistant", "content": [{ "type": "text", "text": said }] },
+            })
+            .to_string(),
+        );
+    };
+    let mut text = std::fs::read_to_string(&file).expect("the transcript");
+    add(
+        &mut text,
+        "the first new turn mentions quixotry",
+        "2026-10-02T09:00:11.000Z",
+    );
+    std::fs::write(&file, text).expect("the transcript");
+    assert_eq!(hits(&mut conn, "quixotry", json!({})).len(), 1);
+
+    let mut text = std::fs::read_to_string(&file).expect("the transcript");
+    add(
+        &mut text,
+        "the second new turn mentions nothing much",
+        "2026-10-02T09:00:12.000Z",
+    );
+    std::fs::write(&file, text).expect("the transcript");
+
+    let found = hits(&mut conn, "quixotry", json!({}));
+    assert_eq!(
+        found.len(),
+        1,
+        "the first new turn, counted once: {found:#?}"
+    );
+    let found = hits(&mut conn, "much", json!({}));
+    assert_eq!(found.len(), 1, "the second new turn: {found:#?}");
 }
 
 /// A window can be centred on a hit or started where the last one ended, so a long conversation is
@@ -926,10 +1086,29 @@ fn the_index_can_be_thrown_away_and_built_again() {
 
     let said = admin.text("forget_index", json!({}));
     assert!(said.contains("refresh"), "{said}");
-    assert!(hits(&mut conn, OPENCODE_SAID, json!({})).is_empty());
+
+    // With nothing indexed a search answers from the sources, and says so.
+    let answer = data(&conn.tool("search", json!({ "query": OPENCODE_SAID })));
+    assert!(
+        !answer["hits"].as_array().expect("hits").is_empty(),
+        "{answer:#?}"
+    );
+    assert!(
+        answer["fresh"]
+            .as_str()
+            .expect("the source it read")
+            .contains("read from"),
+        "{answer:#?}"
+    );
 
     indexed(&mut conn);
-    assert!(!hits(&mut conn, OPENCODE_SAID, json!({})).is_empty());
+    // Now the index holds it, and the answer has nothing fresh to report.
+    let answer = data(&conn.tool("search", json!({ "query": OPENCODE_SAID })));
+    assert!(
+        !answer["hits"].as_array().expect("hits").is_empty(),
+        "{answer:#?}"
+    );
+    assert!(answer["fresh"].is_null(), "{answer:#?}");
 }
 
 /// A second read with nothing changed reads nothing again: that is the whole reason the index keeps

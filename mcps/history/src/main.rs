@@ -53,7 +53,9 @@ const MAIN_TOOLS: &[Tool] = &[
              Use `find_chats` first when you need a conversation. All query words must occur in one \
              turn; the last word can be a prefix. Words in separate turns do not match together. \
              This is keyword search, without synonyms or translation. Omit `role` unless you know \
-             who recorded the detail. ChatGPT web conversations are not included."
+             who recorded the detail. ChatGPT web conversations are not included.\n\n\
+             Every search also reads what the index has not caught up with, so a turn written a moment \
+             ago is found without a refresh."
         ),
         || {
             json!({
@@ -95,9 +97,11 @@ const MAIN_TOOLS: &[Tool] = &[
              All query words must occur in the conversation; they can appear in separate turns. \
              Search separate clues in parallel and compare their session IDs. Try another spelling \
              or language when needed; this search does not infer synonyms. Use evidence turn numbers with \
-             `read_chat` for a small window. Refresh once only when freshness \
-             matters or the index is empty. If broad searches fail, explain local-only coverage and \
-             ask which app the user used. No match does not prove the conversation never existed."
+             `read_chat` for a small window. Every search also reads the conversations whose source \
+             changed since the index was built, so messages from a moment ago are found without a \
+             refresh; `refresh` is for forcing the index itself up to date. If broad searches fail, \
+             explain local-only coverage and ask which app the user used. No match does not prove the \
+             conversation never existed."
         ),
         || {
             json!({
@@ -207,7 +211,9 @@ const MAIN_TOOLS: &[Tool] = &[
     Tool::new(
         "refresh",
         "Read what has changed in the four histories since the last time, and wait up to `wait` \
-         seconds for it. Use when the index is empty or recent messages may be missing. Search the existing index first. A first read can take a minute, so this may answer \
+         seconds for it. Searching does not need this: every search reads the changed conversations \
+         itself, and the daemon also reads them itself at most once an hour. Use it to force the index \
+         up to date now, or when the index is empty. A first read can take a minute, so this may answer \
          `still reading`; call it again to follow it. It writes only this daemon's own search index, \
          which is a cache that can be deleted at any moment, and never a client's history.",
         || {
