@@ -988,4 +988,21 @@ fn kicked_sessions_receive_one_normal_notice_and_rejoin_explicitly() {
         delivery_data(&mut admin, "kick_inactive", json!({"threshold_seconds":1}))["kicked"],
         json!([])
     );
+
+    // Binding or updating a seat through `join` counts as activity too.
+    std::thread::sleep(Duration::from_millis(1100));
+    delivery_data(&mut delivery, "pending", json!({"me":seat,"active":false}));
+    std::thread::sleep(Duration::from_millis(1100));
+    assert!(
+        agent
+            .text(
+                "join",
+                json!({"harness":"synthetic","session_id":"idle","name":"Active again"})
+            )
+            .contains("native delivery connected")
+    );
+    assert_eq!(
+        delivery_data(&mut admin, "kick_inactive", json!({"threshold_seconds":1}))["kicked"],
+        json!([])
+    );
 }

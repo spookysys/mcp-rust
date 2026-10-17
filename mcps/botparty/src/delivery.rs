@@ -160,9 +160,8 @@ fn pending(ctx: &Ctx) -> Result<Out, String> {
         }
         seat.busy = active;
     }
-    let seat = &room.seats[at];
-    if seat.kicked {
-        let events: Vec<Value> = seat
+    if room.seats[at].kicked {
+        let events: Vec<Value> = room.seats[at]
             .kick_notice
             .iter()
             .map(|event| {
@@ -177,6 +176,8 @@ fn pending(ctx: &Ctx) -> Result<Out, String> {
             .collect();
         return Ok(json!({"events":events,"kicked":true,"through":room.next_id-1}).into());
     }
+    advance(&mut room, at);
+    let seat = &room.seats[at];
     let cursor = seat.delivery.as_ref().unwrap();
     if room
         .events
@@ -212,6 +213,33 @@ fn pending(ctx: &Ctx) -> Result<Out, String> {
     Ok(json!({"events": events, "through": room.next_id - 1}).into())
 }
 
+/// Move a seat's delivery cursor past events that need no delivery, so a quiet receiver does not fall
+/// behind the retained room history while others talk.
+fn advance(room: &mut party::Room, at: usize) -> u64 {
+    let seat = &room.seats[at];
+    let cursor = seat.delivery.as_ref().unwrap();
+    let after = room
+        .events
+        .iter()
+        .filter(|event| event.id > cursor.after)
+        .take_while(|event| {
+            cursor.accepted.contains(&event.id)
+                || event.seat == seat.id
+                || !event.visible_to(seat.id)
+                || match event.kind {
+                    Kind::Say => !seat.notify_chat,
+                    Kind::Pm => !seat.notify_pm,
+                    _ => true,
+                }
+        })
+        .last()
+        .map_or(cursor.after, |event| event.id);
+    let cursor = room.seats[at].delivery.as_mut().unwrap();
+    cursor.after = after;
+    cursor.accepted.retain(|id| *id > after);
+    after
+}
+
 fn ack(ctx: &Ctx) -> Result<Out, String> {
     let ids = ctx.args["ids"].as_array().ok_or("`ids` must be an array")?;
     let ids: Vec<u64> = ids
@@ -242,27 +270,7 @@ fn ack(ctx: &Ctx) -> Result<Out, String> {
         .accepted
         .extend(ids);
     // Advance only across events which no longer need delivery. Urgent messages may pass normal ones.
-    let seat = &room.seats[at];
-    let cursor = seat.delivery.as_ref().unwrap();
-    let after = room
-        .events
-        .iter()
-        .filter(|event| event.id > cursor.after)
-        .take_while(|event| {
-            cursor.accepted.contains(&event.id)
-                || event.seat == seat.id
-                || !event.visible_to(seat.id)
-                || match event.kind {
-                    Kind::Say => !seat.notify_chat,
-                    Kind::Pm => !seat.notify_pm,
-                    _ => true,
-                }
-        })
-        .last()
-        .map_or(cursor.after, |event| event.id);
-    let cursor = room.seats[at].delivery.as_mut().unwrap();
-    cursor.after = after;
-    cursor.accepted.retain(|id| *id > after);
+    let after = advance(&mut room, at);
     Ok(json!({"after": after}).into())
 }
 

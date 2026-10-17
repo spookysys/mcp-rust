@@ -146,6 +146,7 @@ fn join(ctx: &Ctx) -> Result<Out, String> {
             if !room.seats[at].aliases.contains(&ctx.peer()) {
                 room.seats[at].aliases.push(ctx.peer());
             }
+            room.seats[at].last_activity = Instant::now();
             drop(room);
             for push in pushes {
                 push.send();
@@ -223,6 +224,7 @@ pub(crate) fn join_peer(
             )?;
             pushes.extend(party::announce(&room, &event, id));
         }
+        room.seats[at].last_activity = Instant::now();
         room.seats[at].harness = harness.clone();
         room.seats[at].name = name.clone();
         room.seats[at].session_id = session_id;
@@ -764,6 +766,11 @@ fn kick_inactive(ctx: &Ctx) -> Result<Out, String> {
             let seat = &room.seats[at];
             json!({"seat":seat.id,"harness":seat.harness,"name":seat.name.as_deref().unwrap_or(&seat.harness),"inactive_seconds":seat.last_activity.elapsed().as_secs()})
         }).collect();
+        drop(room);
+        for push in pushes {
+            push.send();
+        }
+        party::touched();
         return Ok(json!({"candidates":candidates}).into());
     }
     let mut kicked = Vec::new();

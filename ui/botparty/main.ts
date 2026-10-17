@@ -31,7 +31,11 @@ interface Room {
 }
 
 function who(event: ChatEvent): string {
-    return event.seat === 0 ? "Human" : `#${event.seat} ${event.name || event.harness}`;
+    return event.seat === 0
+        ? event.harness === "Botparty"
+            ? "Botparty"
+            : "Human"
+        : `#${event.seat} ${event.name || event.harness}`;
 }
 
 function eventRow(event: ChatEvent, seats: Seat[]): HTMLElement {
@@ -201,7 +205,7 @@ if (new URLSearchParams(location.search).has("chat")) {
     void chat();
 } else {
     void page("botparty", "Botparty", {
-        own: ["human_say"],
+        own: ["human_say", "kick_inactive"],
         view: () => {
             const url = new URL("index.html?chat=1", location.href).href;
             const launch = el("button", { type: "button", class: "chat-launch" }, "Open chat window");

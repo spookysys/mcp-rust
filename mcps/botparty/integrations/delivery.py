@@ -171,8 +171,6 @@ class Bridge:
                     result = self.party.tool("ack", me=seat, ids=accepted)
                     self.after[session] = result["after"]
                     del self.accepted[session]
-            else:
-                self.after[session] = self.party.tool("ack", me=seat, ids=[])["after"]
 
 
 def parent_closed(delay):
