@@ -76,7 +76,8 @@ same map afterwards. One predicate therefore governs both modes.
 The same executable carries an explicit reservation for the name `execute`, which
 is refused for any server that is not in Code Mode. That proves a name-and-
 permission-shaped check lives there. The exact predicate could not be read out of a
-minified bundle, and the client's source was not found in the time we had.
+minified bundle, and the client's source was not found in the time we had. The call site
+was found on 2026-10-17; the last section says what it does.
 
 ## Hypotheses, strongest first
 
@@ -149,3 +150,25 @@ Each of the eight gave nothing back. Each kept name tried as a control (`tabs`, 
 The same catalogue reports `browser` 15 tools and `pixellab` 105, where this note measured
 102 of 104 for pixellab. The browser count is the one that matches; the pixellab number may
 have moved for its own reasons, or with its version.
+
+## What the client does with a definition it refuses, 2026-10-17
+
+The client's executable carries the registry that holds every tool. Its `add` runs a
+validation on each registration; a failure is pushed onto an error list and the tool is not
+added. A later notification pass logs those entries as `Skipping invalid tool registration`
+and discards them, so nothing reaches the person or the log.
+
+The validation that fails here builds a schema over
+`{type, name, description, inputSchema, outputSchema?}`, taken from the tool's own wire
+fields. Its catch makes the message `Invalid tool definition <name>: <reason>`, and that
+message is then thrown away with the rest. So the reason exists, in a form the client
+discards. A second path in the same function refuses the name `execute` for a server outside
+Code Mode.
+
+Two causes are now ruled out. The name checks pass: every browser name is a plain
+`[A-Za-z0-9_-]+` word, and this backend sends no `outputSchema` at all. What remains is the
+input schema conversion, and the exact field it refuses is not yet known.
+
+The same client log shows `permission=browser_snapshot` being evaluated on 2026-10-10, so
+the tool was still in the catalogue then. The drop arrived with the version this note
+measured.
