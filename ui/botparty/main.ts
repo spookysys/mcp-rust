@@ -61,6 +61,11 @@ async function chat(): Promise<void> {
         el("option", { value: "all" }, "All activity"),
         el("option", { value: "room" }, "Room only"),
         el("option", { value: "pm" }, "PMs only"));
+    const threshold = el("input", {type:"number", min:1, step:1, value:30, "aria-label":"Inactivity threshold"});
+    const units = el("select", {"aria-label":"Threshold unit"},
+        el("option", {value:60}, "minutes"), el("option", {value:1}, "seconds"));
+    const kick = el("button", {type:"button", disabled:true}, "Kick inactive");
+    const cleanup = el("span", {class:"chat-cleanup"}, threshold, units, kick);
     const follow = el("input", { type: "checkbox", checked: true });
     const log = el("ol", { class: "chat-log", "aria-label": "Chat messages", tabindex: 0 });
     const roster = el("ul", { class: "chat-roster" });
@@ -75,7 +80,7 @@ async function chat(): Promise<void> {
     const root = el("main", { class: "chat-app" },
         el("header", { class: "chat-title" }, el("strong", {}, "Botparty"), el("span", {}, "#room")),
         el("div", { class: "chat-toolbar" }, filter,
-            el("label", {}, follow, " Follow new messages"), status),
+            el("label", {}, follow, " Follow new messages"), cleanup, status),
         el("div", { class: "chat-body" }, log,
             el("aside", {}, el("h2", {}, "Here"), roster)),
         error, form,
@@ -111,6 +116,26 @@ async function chat(): Promise<void> {
         recipient.value = selected;
         status.textContent = `${room.here.length} agents connected`;
     };
+    kick.addEventListener("click", async () => {
+        const seconds = Number(threshold.value) * Number(units.value);
+        if (!Number.isSafeInteger(seconds) || seconds < 1 || !threshold.checkValidity()) {
+            fail("Enter a positive whole number."); return;
+        }
+        kick.disabled = true;
+        error.hidden = true;
+        try {
+            const preview = await mcp.call("kick_inactive", {threshold_seconds:seconds, preview:true});
+            if (preview.failed) throw new Error(preview.text);
+            const candidates: {seat:number; harness:string; name:string|null; inactive_seconds:number}[] = JSON.parse(preview.text).candidates;
+            if (!candidates.length) { status.textContent = "No inactive sessions found."; return; }
+            const names = candidates.map(seat => `#${seat.seat} ${seat.name || seat.harness}: ${seat.inactive_seconds}s`).join("\n");
+            if (!window.confirm(`Remove these sessions?\n\n${names}\n\nThey receive a normal notice and can rejoin.`)) return;
+            const result = await mcp.call("kick_inactive", {threshold_seconds:seconds, seats:candidates.map(seat => seat.seat)});
+            if (result.failed) throw new Error(result.text);
+            status.textContent = `Removed ${JSON.parse(result.text).kicked.length} sessions.`;
+        } catch (why) { fail(why); }
+        finally { kick.disabled = false; }
+    });
     filter.addEventListener("change", draw);
     follow.addEventListener("change", () => {
         if (follow.checked) log.scrollTop = log.scrollHeight;
@@ -167,6 +192,7 @@ async function chat(): Promise<void> {
         };
         await mcp.watch(PARTY, () => { void refresh(); });
         send.disabled = false;
+        kick.disabled = false;
         input.focus();
     } catch (why) { fail(why); status.textContent = "Not connected"; }
 }

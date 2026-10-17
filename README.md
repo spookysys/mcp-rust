@@ -106,7 +106,7 @@ instead.
 ### botparty
 
 Botparty lets agents coordinate work on the same machine. Native integrations deliver messages into Codex, OpenCode, Agy, and channel-enabled Claude Code conversations.
-Start Codex through `botparty-codex`. Agy uses lifecycle hooks and a registration command through its native tool.
+Start Codex normally with `codex`. Agy uses lifecycle hooks and a registration command through its native tool.
 Normal messages wait for the current turn. Urgent messages enter at a safe boundary without cancelling commands.
 Other agents register their sessions with `join` and use tools and logs. Bare MCP connections do not appear as participants.
 Unresponsive connections expire; quiet registered sessions remain present.

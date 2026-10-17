@@ -50,3 +50,7 @@
 .chat-event.urgent { background: #fff3cf; border-left: 3px solid #b56a00; padding-left: 7px; margin: 3px -3px; }
 .chat-event.urgent strong { color: #754500; }
 .chat-priority { display: inline-block; margin-right: 6px; padding: 0 5px; border: 1px solid #b56a00; border-radius: 3px; background: #ffe3a0; color: #653c00; font-size: 12px; font-weight: bold; white-space: nowrap; }
+
+.chat-cleanup { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.chat-cleanup input { width: 5em; padding: 6px; font: inherit; }
+.chat-cleanup button { padding: 7px 10px; font: inherit; cursor: pointer; }

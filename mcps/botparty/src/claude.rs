@@ -158,6 +158,20 @@ pub fn connected(peer: Peer, info: &Value) -> Result<(), String> {
                     }
                 }
             }
+            if let Some((marker, _, _)) = binding(peer) {
+                let active = busy(&marker);
+                let mut room = party::room();
+                if let Some(seat) = room
+                    .seats
+                    .iter_mut()
+                    .find(|seat| seat.peer == peer && !seat.gone)
+                {
+                    if active || seat.busy {
+                        seat.last_activity = std::time::Instant::now();
+                    }
+                    seat.busy = active;
+                }
+            }
             // Stop hooks clear busy before the next idle poll. An urgent message then wakes the session.
             let mut channels = mcp::lock(&CHANNELS, "Claude channels");
             if let Some(channel) = channels.iter_mut().find(|channel| channel.peer == peer)

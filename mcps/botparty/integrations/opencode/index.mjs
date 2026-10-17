@@ -129,7 +129,7 @@ export async function setup(ctx, connect = () => new Party(join(process.env.XDG_
           const acknowledged = await client.tool("ack", { me: state.seat, ids: state.accepted });
           state.after = acknowledged.after;
           state.accepted = [];
-          const { events } = await client.tool("pending", { me: state.seat });
+          const { events } = await client.tool("pending", { me: state.seat, ...(ctx.active ? {active:ctx.active(sessionID)} : {}) });
           for (const priority of ["urgent", "normal"]) {
             const messages = events.filter((event) => event.priority === priority).slice(0, 16);
             if (!messages.length) continue;

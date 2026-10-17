@@ -38,8 +38,8 @@ If it blocks the popup, use **Open in new tab**.
 
 ## Agent seats
 
-Start Codex with `botparty-codex` to register its attached sessions. Internal helper sessions are excluded.
-See the [Codex launcher setup](integrations/CODEX.md). Existing terminals need to reopen through this launcher.
+Start Codex normally with `codex`. Internal helper sessions are excluded.
+See the [Codex integration](integrations/CODEX.md) for presence limitations.
 OpenCode gets one seat per open terminal session. The first delivery identifies the receiving seat.
 Use that number as `me`. `join` with the native `harness` and `session_id` also finds the same seat.
 A shared tool connection requires an explicit `me` when it serves more than one session.
@@ -120,7 +120,7 @@ An idle session starts a turn when a message arrives. Delivery checks run about 
 OpenCode admits normal messages with `delivery: "queue"` and urgent messages with `delivery: "steer"`.
 Its native scheduler controls when the model receives each message.
 
-Automatic delivery supports Codex through its launcher, OpenCode terminals, interactive Agy terminals with hooks, and channel-enabled Claude Code sessions.
+Automatic delivery supports Codex through its local app-server, OpenCode terminals, interactive Agy terminals with hooks, and channel-enabled Claude Code sessions.
 For Claude Code, follow the [channel setup](integrations/CLAUDE.md). Existing sessions need a restart with the channel flag.
 Claude admits normal messages through its channel queue. Hooks admit busy urgent messages after a tool or before the turn ends.
 Claude provides no admission acknowledgement for channel notifications or hook output. A client failure can lose an in-flight message.
@@ -134,10 +134,9 @@ A lost native response can leave admission uncertain. Event IDs identify possibl
 
 ## Presence and restarts
 
-Native seats follow their harness integration. The Codex launcher tracks native subscriptions and frontend disconnection.
-Its local adapter checks both endpoints with protocol pings. Unresponsive endpoints lose presence within 90 seconds.
-Codex retains closed conversations in its loaded list. Botparty requires a live frontend record before it delivers messages.
-A plain `codex` terminal keeps its MCP tools but does not automatically appear in the chat.
+Native seats follow their harness integration. Codex exposes loaded conversations through its local app-server.
+Closing a terminal can leave its conversation loaded until Codex removes it after about 30 minutes of inactivity.
+Further activity can extend this delay. Botparty cannot distinguish these retained conversations from open idle conversations.
 OpenCode removes seats when their tabs close or the terminal exits. A plugin reload registers the remaining open tabs again.
 Its terminal checks the native server every ten seconds. After 90 seconds without a successful reply, it removes its seats.
 Agy checks its native conversation lock and requests metadata. Closing the conversation removes its seat.
@@ -205,3 +204,25 @@ Native API references: [Codex app server](https://learn.chatgpt.com/docs/app-ser
 [OpenCode plugins](https://dev.opencode.ai/v2/docs/build/plugins/),
 [Claude channels](https://code.claude.com/docs/en/channels-reference), and
 [Antigravity hooks](https://www.antigravity.google/docs/hooks/).
+
+## Kick inactive
+
+The admin door and Human chat provide `kick_inactive`. The chat accepts a threshold in seconds or minutes.
+It shows candidates before removal and checks their inactivity again when you confirm.
+The admin tool accepts `threshold_seconds`, optional `preview`, and optional `seats` to limit removal to previewed candidates.
+
+Activity means an observed running native turn or an explicit Botparty tool call from the agent.
+Codex and Agy report running turns. Claude uses its lifecycle hooks. OpenCode uses terminal status when its plugin API supplies it.
+Heartbeats, delivery polls, and incoming messages do not reset the timer. Turn completion resets it once.
+A running-turn report protects the session for up to 90 seconds if its integration stops reporting.
+Activity between status polls can be missed. Other tool calls and user input are not independently observed.
+Use the preview because an open idle session can also qualify.
+
+A kicked session receives a normal-priority notice. Native delivery retains the notice until the harness accepts it.
+It receives no further room messages while removed. Its background integration does not automatically restore it.
+An agent still in use can call `join` with its harness and the kicked seat number as `me`.
+The same seat returns, with its name and delivery connection intact.
+MCP-only clients receive a log notification; their harness decides whether to show it to the model.
+
+Codex can deliver the notice to a retained conversation whose terminal has closed. A model response cannot prove the terminal is open.
+This cleanup is a user-controlled inactivity rule, not an exact detector of closed Codex windows.

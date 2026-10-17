@@ -1,6 +1,5 @@
 """Admission and retry tests. Native model tests live in tests/live_delivery.py."""
 import unittest
-from unittest.mock import patch
 from delivery import Bridge, Codex
 
 
@@ -44,11 +43,7 @@ class DeliveryTests(unittest.TestCase):
                 return {"thread": dict(threads[params["threadId"]], modelProvider="openai", status={"type": "idle"})}
         self.codex.rpc = DiscoveryRpc()
         self.codex.include_ephemeral = False
-        self.codex.native_path = "/tmp/synthetic-native.sock"
-        with patch("codex_presence.attached_threads", return_value={"root", "child", "review"}):
-            self.assertEqual(self.codex.sessions(), {"root": "idle"})
-        with patch("codex_presence.attached_threads", return_value=set()):
-            self.assertEqual(self.codex.sessions(), {})
+        self.assertEqual(self.codex.sessions(), {"root": "idle"})
         self.codex.include_ephemeral = True
         self.assertEqual(self.codex.sessions(), {"root": "idle", "synthetic": "idle"})
 

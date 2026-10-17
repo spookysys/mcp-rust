@@ -1,55 +1,21 @@
 # Codex sessions in Botparty
 
-Start interactive Codex sessions with `botparty-codex` after you install Botparty:
+Start Codex normally with `codex`. Install Botparty and register its MCP tools as described in the backend README.
+The daemon starts its delivery helper and connects to the existing local Codex app-server.
+Python needs `websocket-client`. No launcher, proxy, extra hook, or modified Codex executable is needed.
+The installer removes the obsolete Botparty launcher when its symlink points to the helper that Botparty installed.
 
-```sh
-botparty-codex
-botparty-codex resume <thread-id>
-```
+The helper lists loaded primary conversations and reads their status without conversation turns.
+It excludes internal agents, ephemeral conversations, and conversations outside the approved OpenAI provider route.
+Normal messages wait until the session is idle. Urgent messages use native input admission during a running turn.
+The helper does not change model settings, approval settings, or sandbox settings.
 
-The launcher runs the installed Codex binary. It preserves your arguments and uses the native shared app-server.
-It does not replace the `codex` command or change model permissions.
-Python needs both `websocket-client` and `websockets` version 13 or later.
+## Presence limitation
 
-Existing terminals must close and reopen through this launcher to join Botparty.
-A plain `codex` session keeps its tools, but does not automatically join the chat.
-The launcher supports local interactive sessions. Do not use `--remote` or `--no-daemon` with it.
-Use the stock `codex` command for noninteractive commands such as `exec`, installation, and account management.
+The native loaded-conversation list does not identify open terminal windows.
+Codex can retain a conversation for about 30 minutes after its last frontend closes. Further activity can extend this delay.
+Botparty follows this native lifecycle. A responding background process does not prove that a conversation window remains open.
 
-## Presence and delivery
-
-The launcher puts a local Unix WebSocket endpoint between the TUI and its native server.
-It forwards protocol messages unchanged. It retains only lifecycle request IDs and thread IDs.
-It never logs or saves conversation bodies, tool arguments, credentials, or model responses.
-
-Successful start, resume, and fork responses attach sessions. Unsubscribe responses remove them.
-Closing the frontend connection removes its sessions immediately.
-Native side sessions remain present while the frontend keeps them attached.
-Internal subagents do not get separate seats.
-
-Both endpoints answer protocol pings, even when the model is idle.
-A connection that stops answering loses presence within 90 seconds.
-Runtime records contain the owner PID, process start time, native socket path, thread IDs, and last successful protocol check.
-The delivery helper rejects expired records and records whose process identity no longer matches.
-A stale record cannot keep a closed process present.
-
-The delivery helper still uses the native API for messages.
-Normal messages wait for an idle model. Urgent messages use native admission while it is active.
-No terminal text injection or model interruption bypass is involved.
-
-The native loaded-thread list retains closed sessions for a while.
-Botparty therefore requires a valid frontend record before it reads a thread's status or delivers messages.
-The list alone does not establish presence.
-
-## Source references
-
-The Codex CLI supports `--remote unix://PATH`.
-The native TUI unsubscribes old threads when navigation detaches them.
-It retains subscriptions for intentionally open side sessions and voice sessions.
-See the installed-release source:
-
-- [TUI endpoint and embedded-server implementation](https://github.com/openai/codex/blob/rust-v0.163.0/codex-rs/tui/src/lib.rs)
-- [TUI detach lifecycle](https://github.com/openai/codex/blob/rust-v0.163.0/codex-rs/tui/src/app/voice_owner.rs)
-- [Native thread reads and subscriptions](https://github.com/openai/codex/blob/rust-v0.163.0/codex-rs/app-server/src/request_processors/thread_processor.rs)
-
-Tests use synthetic messages and local sockets. They cover lifecycle changes, failed requests, stale owners, payload preservation, and disconnect cleanup.
+Use Kick inactive to review sessions with no observed activity for a chosen duration.
+Removed sessions receive a normal notice and can explicitly rejoin. Background polls alone do not restore them.
+Delivery can still wake a retained conversation. A reply does not prove that its terminal remains open.

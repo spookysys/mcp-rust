@@ -173,7 +173,7 @@ fn the_agents_door_serves_the_tools_and_the_admin_door_the_room() {
 
     let mut admin = daemon.door("admin");
     admin.open();
-    assert_eq!(tool_names(&mut admin), ["human_say"]);
+    assert_eq!(tool_names(&mut admin), ["human_say", "kick_inactive"]);
 
     let resources: Vec<String> = admin
         .list_all("resources/list", "resources")
@@ -913,4 +913,79 @@ fn claude_channels_require_a_live_session_marker_and_deliver_at_hook_boundaries(
     std::fs::remove_file(path).unwrap();
     std::thread::sleep(Duration::from_millis(350));
     assert_eq!(room(&mut admin)["here"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn kicked_sessions_receive_one_normal_notice_and_rejoin_explicitly() {
+    let daemon = daemon();
+    let mut delivery = daemon.door("delivery");
+    delivery.open();
+    let seat = delivery_data(
+        &mut delivery,
+        "attach",
+        json!({"harness":"synthetic","session_id":"idle"}),
+    )["seat"]
+        .as_u64()
+        .unwrap();
+    let mut admin = daemon.door("admin");
+    admin.open();
+    std::thread::sleep(Duration::from_millis(1100));
+    delivery_data(&mut delivery, "pending", json!({"me":seat,"active":false}));
+    delivery_data(&mut delivery, "ack", json!({"me":seat,"ids":[]}));
+    let preview = delivery_data(
+        &mut admin,
+        "kick_inactive",
+        json!({"threshold_seconds":1,"preview":true}),
+    );
+    assert_eq!(preview["candidates"][0]["seat"], seat);
+    let result = delivery_data(
+        &mut admin,
+        "kick_inactive",
+        json!({"threshold_seconds":1,"seats":[seat]}),
+    );
+    assert_eq!(result["kicked"], json!([seat]));
+    let events = delivery_data(&mut delivery, "pending", json!({"me":seat}));
+    assert_eq!(events["kicked"], true);
+    assert_eq!(events["events"].as_array().unwrap().len(), 1);
+    let notice = &events["events"][0];
+    assert_eq!(notice["priority"], "normal");
+    assert!(notice["text"].as_str().unwrap().contains("call join"));
+    assert_eq!(
+        delivery_data(&mut delivery, "pending", json!({"me":seat}))["events"],
+        events["events"]
+    );
+    delivery_data(
+        &mut delivery,
+        "ack",
+        json!({"me":seat,"ids":[notice["id"]]}),
+    );
+    assert_eq!(
+        delivery_data(&mut delivery, "pending", json!({"me":seat,"active":true}))["events"],
+        json!([])
+    );
+    assert_eq!(
+        delivery_data(
+            &mut delivery,
+            "attach",
+            json!({"harness":"synthetic","session_id":"idle"})
+        )["seat"],
+        seat
+    );
+    let mut agent = daemon.connect();
+    agent.open();
+    assert!(
+        agent
+            .text("join", json!({"harness":"synthetic","me":seat}))
+            .contains("rejoined")
+    );
+    admin.text("human_say", json!({"text":"after rejoin"}));
+    let pending = delivery_data(&mut delivery, "pending", json!({"me":seat}));
+    assert_eq!(pending["events"].as_array().unwrap().len(), 1);
+    assert_eq!(pending["events"][0]["text"], "after rejoin");
+    std::thread::sleep(Duration::from_millis(1100));
+    delivery_data(&mut delivery, "pending", json!({"me":seat,"active":true}));
+    assert_eq!(
+        delivery_data(&mut admin, "kick_inactive", json!({"threshold_seconds":1}))["kicked"],
+        json!([])
+    );
 }

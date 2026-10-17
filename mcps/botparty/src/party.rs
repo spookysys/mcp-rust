@@ -242,6 +242,10 @@ pub struct Seat {
     /// True once the seat said `leave`, or its connection was found gone. The seat stays in the list
     /// so its number is not given to another session.
     pub gone: bool,
+    pub kicked: bool,
+    pub kick_notice: Option<Event>,
+    pub last_activity: std::time::Instant,
+    pub busy: bool,
 }
 
 impl Seat {
@@ -478,6 +482,16 @@ pub struct Push {
     event: Event,
     level: Level,
     text: String,
+}
+
+pub fn kick_notice(seat: &Seat, event: &Event) -> Push {
+    Push {
+        peer: seat.peer,
+        seat: seat.id,
+        event: event.clone(),
+        level: Level::Notice,
+        text: event.line(),
+    }
 }
 
 impl Push {

@@ -81,7 +81,6 @@ class Codex:
 
     def __init__(self, path, include_ephemeral=False):
         self.include_ephemeral = include_ephemeral
-        self.native_path = Path(path)
         self.announced = {}
         stream = socket.socket(socket.AF_UNIX)
         stream.settimeout(10)
@@ -94,15 +93,9 @@ class Codex:
 
     def sessions(self):
         result, cursor = {}, None
-        attached = None
-        if not self.include_ephemeral:
-            from codex_presence import attached_threads
-            attached = attached_threads(self.native_path)
         while True:
             page = self.rpc.call("thread/loaded/list", {"cursor": cursor})
             for session in page["data"]:
-                if attached is not None and session not in attached:
-                    continue
                 thread = self.rpc.call("thread/read", {"threadId": session, "includeTurns": False})["thread"]
                 # Internal agents share their parent's frontend and must not create extra participants.
                 source = thread.get("source")
@@ -170,7 +163,7 @@ class Bridge:
                 result = self.party.tool("ack", me=seat, ids=self.accepted[session])
                 self.after[session] = result["after"]
                 del self.accepted[session]
-            pending = self.party.tool("pending", me=seat)["events"]
+            pending = self.party.tool("pending", me=seat, active=status != "idle")["events"]
             if pending:
                 accepted = self.native.deliver(session, seat, pending, status)
                 if accepted:

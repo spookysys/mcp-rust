@@ -36,8 +36,8 @@ fn schema(properties: Value, required: &[&str]) -> Value {
 /// The seat a call names.
 fn seat_id(ctx: &Ctx) -> Result<u64, String> {
     if ctx.args.get("me").is_none() {
-        let room = party::room();
-        let mut seats = room.seats.iter().filter(|seat| {
+        let mut room = party::room();
+        let mut seats = room.seats.iter_mut().filter(|seat| {
             !seat.gone && (seat.peer == ctx.peer() || seat.aliases.contains(&ctx.peer()))
         });
         let seat = seats.next().ok_or(
@@ -48,10 +48,20 @@ fn seat_id(ctx: &Ctx) -> Result<u64, String> {
                 "this connection serves several sessions; pass your session's seat as `me`".into(),
             );
         }
+        seat.last_activity = Instant::now();
         return Ok(seat.id);
     }
     let me = ctx.i64("me")?;
-    u64::try_from(me).map_err(|_| "`me` is your seat number from `join`, such as 3".to_owned())
+    let id = u64::try_from(me)
+        .map_err(|_| "`me` is your seat number from `join`, such as 3".to_owned())?;
+    if let Some(seat) = party::room()
+        .seats
+        .iter_mut()
+        .find(|seat| seat.id == id && !seat.gone)
+    {
+        seat.last_activity = Instant::now();
+    }
+    Ok(id)
 }
 
 /// The room position of a seat that is still here.
@@ -146,6 +156,34 @@ fn join(ctx: &Ctx) -> Result<Out, String> {
             );
         }
     }
+    if let Some(id) = ctx.args.get("me").and_then(Value::as_u64) {
+        let mut room = party::room();
+        let at = room
+            .seats
+            .iter()
+            .position(|seat| seat.id == id && seat.kicked && seat.harness == harness)
+            .ok_or("no kicked seat matches this harness and me")?;
+        if !room.seats[at].peer.alive() {
+            return Err("the native connection has closed; join without me".into());
+        }
+        let actor = room.seats[at].actor();
+        let event = party::push(&mut room, Kind::Join, actor, None, String::new())?;
+        let seat = &mut room.seats[at];
+        seat.gone = false;
+        seat.kicked = false;
+        seat.kick_notice = None;
+        seat.last_activity = Instant::now();
+        if !seat.aliases.contains(&ctx.peer()) {
+            seat.aliases.push(ctx.peer());
+        }
+        let pushes = party::announce(&room, &event, id);
+        drop(room);
+        for push in pushes {
+            push.send();
+        }
+        party::touched();
+        return Ok(format!("seat {id}: rejoined Botparty").into());
+    }
     join_peer(ctx.peer(), harness, session_id, name)
 }
 
@@ -211,6 +249,10 @@ pub(crate) fn join_peer(
             notify_chat: true,
             notify_pm: true,
             gone: false,
+            kicked: false,
+            kick_notice: None,
+            last_activity: std::time::Instant::now(),
+            busy: false,
         });
         pushes.extend(party::announce(&room, &event, id));
     }
@@ -539,6 +581,7 @@ pub const TOOLS: &[Tool] = &[
                         "description": "Which agent harness this is: `claude-code`, `codex`, \
                                         `opencode`, `antigravity`, or another short name.",
                     },
+                    "me": {"type":"integer", "description":"Your kicked seat number, to rejoin after a kick notice."},
                     "session_id": {
                         "type": "string",
                         "description": "The harness's own session id, when you know it.",
@@ -692,6 +735,76 @@ fn human_say(ctx: &Ctx) -> Result<Out, String> {
     Ok(format!("sent [{}] as Human", event.id).into())
 }
 
+fn kick_inactive(ctx: &Ctx) -> Result<Out, String> {
+    let seconds = ctx.i64("threshold_seconds")?;
+    if seconds < 1 {
+        return Err("threshold_seconds must be at least 1".into());
+    }
+    let threshold = Duration::from_secs(seconds as u64);
+    let mut room = party::room();
+    let mut pushes = party::sweep(&mut room);
+    let targets: Vec<usize> = room
+        .seats
+        .iter()
+        .enumerate()
+        .filter(|(_, seat)| {
+            !seat.gone
+                && seat.last_activity.elapsed() >= threshold
+                && !(seat.busy && seat.last_activity.elapsed() < Duration::from_secs(90))
+        })
+        .map(|(index, _)| index)
+        .collect();
+    if ctx
+        .args
+        .get("preview")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        let candidates: Vec<Value> = targets.iter().map(|&at| {
+            let seat = &room.seats[at];
+            json!({"seat":seat.id,"harness":seat.harness,"name":seat.name.as_deref().unwrap_or(&seat.harness),"inactive_seconds":seat.last_activity.elapsed().as_secs()})
+        }).collect();
+        return Ok(json!({"candidates":candidates}).into());
+    }
+    let mut kicked = Vec::new();
+    for at in targets {
+        let id = room.seats[at].id;
+        if let Some(selected) = ctx.args.get("seats").and_then(Value::as_array) {
+            if !selected.iter().any(|value| value.as_u64() == Some(id)) {
+                continue;
+            }
+        }
+        let actor = room.seats[at].actor();
+        let event = party::push(&mut room, Kind::Leave, actor, None, String::new())?;
+        let notice = party::push_message(
+            &mut room,
+            Kind::Pm,
+            Actor {
+                seat: 0,
+                harness: "Botparty".into(),
+                name: None,
+            },
+            Some(id),
+            format!(
+                "You were removed from Botparty for inactivity. If this session is still in use, call join with harness and me={id} to return."
+            ),
+            Priority::Normal,
+        )?;
+        pushes.push(party::kick_notice(&room.seats[at], &notice));
+        room.seats[at].kick_notice = Some(notice);
+        room.seats[at].kicked = true;
+        kicked.push(room.seats[at].id);
+        room.seats[at].gone = true;
+        pushes.extend(party::announce(&room, &event, 0));
+    }
+    drop(room);
+    for push in pushes {
+        push.send();
+    }
+    party::touched();
+    Ok(json!({"kicked": kicked, "threshold_seconds": seconds}).into())
+}
+
 pub const ADMIN_TOOLS: &[Tool] = &[Tool::new(
     "human_say",
     "Send the Human's message to the room, or to one seat when `to` is present. \
@@ -707,7 +820,15 @@ pub const ADMIN_TOOLS: &[Tool] = &[Tool::new(
         "additionalProperties": false
     }),
     human_say,
-).titled("Chat as Human").doing(Hints::WRITES).confirming()];
+).titled("Chat as Human").doing(Hints::WRITES).confirming(),
+Tool::new("kick_inactive",
+    "Remove seats with no observed session activity for threshold_seconds. Preview first. Heartbeats and delivery polls do not count. Kicked agents receive a normal notice and can call join to return. Ask for approval before removing seats.",
+    || json!({"type":"object", "properties": {
+        "threshold_seconds": {"type":"integer", "minimum":1, "description":"Minimum time without observed session activity, in seconds."},
+        "preview": {"type":"boolean", "description":"List candidates without removing them."},
+        "seats": {"type":"array", "items":{"type":"integer"}, "description":"Limit removal to these previewed seat numbers."}
+    }, "required":["threshold_seconds"], "additionalProperties":false}),
+    kick_inactive).titled("Kick inactive").doing(Hints::WRITES).confirming()];
 
 /// The registry has removed this peer. Announce departures without waiting for another tool call.
 pub fn disconnected(_: mcp::Peer) {

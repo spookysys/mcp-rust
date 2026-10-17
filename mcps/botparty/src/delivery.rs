@@ -64,7 +64,9 @@ fn attach(ctx: &Ctx) -> Result<Out, String> {
     let mut room = party::room();
     let mut pushes = party::sweep(&mut room);
     if let Some(at) = room.seats.iter().position(|seat| {
-        !seat.gone && seat.harness == harness && seat.session_id.as_deref() == Some(session)
+        (!seat.gone || seat.kicked)
+            && seat.harness == harness
+            && seat.session_id.as_deref() == Some(session)
     }) {
         let seat = &mut room.seats[at];
         if seat.delivery.is_none() {
@@ -74,6 +76,9 @@ fn attach(ctx: &Ctx) -> Result<Out, String> {
                 after: seat.read,
                 accepted: BTreeSet::new(),
             });
+        }
+        if seat.kicked && !seat.peer.alive() {
+            seat.peer = ctx.peer();
         }
         if seat.peer != ctx.peer() {
             return Err("another connection owns this session".into());
@@ -112,6 +117,10 @@ fn attach(ctx: &Ctx) -> Result<Out, String> {
         notify_chat: true,
         notify_pm: true,
         gone: false,
+        kicked: false,
+        kick_notice: None,
+        last_activity: std::time::Instant::now(),
+        busy: false,
         delivery: Some(Cursor {
             after,
             accepted: BTreeSet::new(),
@@ -133,14 +142,41 @@ fn owned(ctx: &Ctx, room: &party::Room) -> Result<usize, String> {
     room.seats
         .iter()
         .position(|seat| {
-            seat.id == id && !seat.gone && seat.peer == ctx.peer() && seat.delivery.is_some()
+            seat.id == id
+                && (!seat.gone || seat.kicked)
+                && seat.peer == ctx.peer()
+                && seat.delivery.is_some()
         })
         .ok_or_else(|| "this integration does not own that seat".into())
 }
 
 fn pending(ctx: &Ctx) -> Result<Out, String> {
-    let room = party::room();
-    let seat = &room.seats[owned(ctx, &room)?];
+    let mut room = party::room();
+    let at = owned(ctx, &room)?;
+    if let Some(active) = ctx.args.get("active").and_then(Value::as_bool) {
+        let seat = &mut room.seats[at];
+        if !seat.gone && (active || seat.busy) {
+            seat.last_activity = std::time::Instant::now();
+        }
+        seat.busy = active;
+    }
+    let seat = &room.seats[at];
+    if seat.kicked {
+        let events: Vec<Value> = seat
+            .kick_notice
+            .iter()
+            .map(|event| {
+                let mut value = event.json();
+                value
+                    .as_object_mut()
+                    .unwrap()
+                    .retain(|_, value| !value.is_null());
+                value["line"] = json!(event.line());
+                value
+            })
+            .collect();
+        return Ok(json!({"events":events,"kicked":true,"through":room.next_id-1}).into());
+    }
     let cursor = seat.delivery.as_ref().unwrap();
     if room
         .events
@@ -187,6 +223,18 @@ fn ack(ctx: &Ctx) -> Result<Out, String> {
     if ids.iter().any(|id| *id >= room.next_id) {
         return Err("unknown event id".into());
     }
+    if room.seats[at].kicked {
+        if room.seats[at]
+            .kick_notice
+            .as_ref()
+            .is_some_and(|notice| ids.contains(&notice.id))
+        {
+            room.seats[at].kick_notice = None;
+        }
+        let after = room.next_id - 1;
+        room.seats[at].delivery.as_mut().unwrap().after = after;
+        return Ok(json!({"after":after}).into());
+    }
     room.seats[at]
         .delivery
         .as_mut()
@@ -221,6 +269,11 @@ fn ack(ctx: &Ctx) -> Result<Out, String> {
 fn detach(ctx: &Ctx) -> Result<Out, String> {
     let mut room = party::room();
     let at = owned(ctx, &room)?;
+    if room.seats[at].kicked {
+        room.seats[at].kicked = false;
+        room.seats[at].kick_notice = None;
+        return Ok(json!({}).into());
+    }
     let actor = room.seats[at].actor();
     let event = party::push(&mut room, Kind::Leave, actor, None, String::new())?;
     room.seats[at].gone = true;
@@ -240,7 +293,7 @@ pub fn connected(_: mcp::Peer, _: &Value) -> Result<(), String> {
 pub const TOOLS: &[Tool] = &[
     crate::claude::URGENT,
     Tool::new("attach", "Register an open native session for automatic delivery.", || json!({"type":"object","properties":{"harness":{"type":"string"},"session_id":{"type":"string"},"after":{"type":"integer","minimum":0}},"required":["harness","session_id"],"additionalProperties":false}), attach).doing(Hints::WRITES),
-    Tool::new("pending", "Read messages without consuming them.", || json!({"type":"object","properties":{"me":{"type":"integer"}},"required":["me"],"additionalProperties":false}), pending).doing(Hints::READS),
+    Tool::new("pending", "Read messages without consuming them. Report active only while the native session has a running turn.", || json!({"type":"object","properties":{"me":{"type":"integer"},"active":{"type":"boolean"}},"required":["me"],"additionalProperties":false}), pending).doing(Hints::READS),
     Tool::new("ack", "Acknowledge messages after the harness accepts them.", || json!({"type":"object","properties":{"me":{"type":"integer"},"ids":{"type":"array","items":{"type":"integer"}}},"required":["me","ids"],"additionalProperties":false}), ack).doing(Hints::WRITES),
     Tool::new("detach", "Remove a closed native session.", || json!({"type":"object","properties":{"me":{"type":"integer"}},"required":["me"],"additionalProperties":false}), detach).doing(Hints::WRITES),
 ];
