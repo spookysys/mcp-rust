@@ -23,7 +23,7 @@ with socket.socket() as reservation:
     reservation.bind(('127.0.0.1', 0))
     port = reservation.getsockname()[1]
 url = f'http://127.0.0.1:{port}'
-env = dict(os.environ, OPENCODE_PASSWORD=secrets.token_hex(24), OPENCODE_CONFIG_CONTENT=json.dumps({'plugins': [str(repo / 'mcps/botparty/integrations/opencode')]}), XDG_RUNTIME_DIR=root.name, OPENCODE_CLI_CONFIG_CONTENT=json.dumps({'plugins': [str(repo / 'mcps/botparty/integrations/opencode')]}))
+env = dict(os.environ, OPENCODE_PASSWORD=secrets.token_hex(24), OPENCODE_CONFIG_CONTENT=json.dumps({'plugins': [str(repo / 'mcps/botparty/integrations/opencode')]}), XDG_RUNTIME_DIR=root.name, CODEX_HOME=str(Path(root.name) / 'codex'), OPENCODE_CLI_CONFIG_CONTENT=json.dumps({'plugins': [str(repo / 'mcps/botparty/integrations/opencode')]}))
 daemon = subprocess.Popen([str(repo / 'target/debug/botpartyd')], env=dict(env, XDG_DATA_HOME=root.name), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 server = subprocess.Popen(['opencode', 'serve', '--hostname', '127.0.0.1', '--port', str(port)], env=env, cwd=root.name, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 

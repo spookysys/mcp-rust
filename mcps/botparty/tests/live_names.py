@@ -26,7 +26,8 @@ def run():
             return call(method, params)
         native.rpc.call = only_test_session
         with tempfile.TemporaryDirectory(prefix="botparty-name-test-") as directory:
-            env = dict(os.environ, XDG_RUNTIME_DIR=directory, XDG_DATA_HOME=directory)
+            env = dict(os.environ, XDG_RUNTIME_DIR=directory, XDG_DATA_HOME=directory,
+                       CODEX_HOME=str(Path(directory) / "codex"))
             binary = Path(__file__).resolve().parents[3] / "target/debug/botpartyd"
             daemon = subprocess.Popen([str(binary)], env=env, stdout=subprocess.DEVNULL)
             party = page = None

@@ -61,3 +61,10 @@ The session can use `inbox` to read retained events. Restarting the daemon clear
 
 The implementation follows the official [channel reference](https://code.claude.com/docs/en/channels-reference)
 and [hook reference](https://code.claude.com/docs/en/hooks).
+
+## Verify name synchronization
+
+Run `python3 mcps/botparty/tests/live_claude_names.py` after installing Botparty.
+The optional test starts a synthetic Claude terminal and an isolated daemon. It changes the name through `/rename` and checks the same seat.
+It calls no model, reads no transcripts, and removes its temporary session files.
+This passed with Claude Code 2.1.302.
