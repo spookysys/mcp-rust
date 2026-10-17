@@ -21,8 +21,9 @@
 //!
 //! # Reading current conversations
 //!
-//! Search excerpts come from the cache and can be older than the source.
-//! `crate::work::read_chat` reads current source files, including continuation files added since the last refresh.
+//! Each session row records the cursor where its last read stopped. Searches read both the index and
+//! any newer turns from changed sources in memory, and refreshes append from that cursor unless a file
+//! was rewritten in place. `crate::work::read_chat` reads current source files directly.
 
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -260,25 +261,55 @@ pub fn refresh(
             }
             let key = (client.name().to_owned(), session.id.clone());
             session.stamp = folded_stamp(&at, &session);
-            match known.remove(&key) {
+            let before = match known.remove(&key) {
                 Some(before) if before.stamp == session.stamp => {
                     tally.current += 1;
                     continue;
                 }
-                _ => {}
-            }
+                other => other,
+            };
 
-            let read = match client.messages(&at, &session) {
-                Ok(read) => read,
-                Err(why) => {
-                    // One conversation that cannot be read is not the end of the refresh. The others
-                    // are still worth having, and the one that failed says why on the report.
-                    tally.trouble.push(format!("{}: {why}", client.label()));
-                    continue;
+            let turns = match before {
+                Some(ref before) if before.turns > 0 && !before.cursor.is_empty() => {
+                    match client.messages_from(&at, &session, Some(&before.cursor)) {
+                        Ok(read) if !read.restart => {
+                            let total = before.turns + read.messages.len();
+                            append(client, &session, before, &read)?;
+                            total
+                        }
+                        Ok(_) => {
+                            let read = match client.messages(&at, &session) {
+                                Ok(read) => read,
+                                Err(why) => {
+                                    tally.trouble.push(format!("{}: {why}", client.label()));
+                                    continue;
+                                }
+                            };
+                            let total = read.messages.len();
+                            write(client, &session, &read)?;
+                            total
+                        }
+                        Err(why) => {
+                            tally.trouble.push(format!("{}: {why}", client.label()));
+                            continue;
+                        }
+                    }
+                }
+                _ => {
+                    let read = match client.messages(&at, &session) {
+                        Ok(read) => read,
+                        Err(why) => {
+                            // One conversation that cannot be read is not the end of the refresh. The others
+                            // are still worth having, and the one that failed says why on the report.
+                            tally.trouble.push(format!("{}: {why}", client.label()));
+                            continue;
+                        }
+                    };
+                    let total = read.messages.len();
+                    write(client, &session, &read)?;
+                    total
                 }
             };
-            let turns = read.messages.len();
-            write(client, &session, &read)?;
             tally.read += 1;
             report(&format!(
                 "{}: {} - {} turns",
@@ -313,6 +344,12 @@ pub struct Known {
     pub cursor: String,
     /// How many turns the index holds for it, which is where a later read's turn numbers begin.
     pub turns: usize,
+    /// What the conversation is called in the index, kept when the source has no title of its own.
+    pub title: String,
+    /// When the index's newest turn for it was said.
+    pub updated: i64,
+    /// Whether every turn the index holds for it is a subagent's.
+    pub sub: bool,
 }
 
 /// Every conversation the index already has, with what says whether it needs another read.
@@ -320,7 +357,7 @@ pub fn known() -> Result<HashMap<(String, String), Known>, String> {
     with(|index| {
         let mut query = index
             .conn
-            .prepare("select client, id, stamp, cursor, turns from session")
+            .prepare("select client, id, stamp, cursor, turns, title, updated, sub from session")
             .map_err(|e| e.to_string())?;
         let rows = query
             .query_map([], |row| {
@@ -330,6 +367,9 @@ pub fn known() -> Result<HashMap<(String, String), Known>, String> {
                         stamp: row.get(2)?,
                         cursor: row.get(3)?,
                         turns: row.get::<_, i64>(4)?.max(0) as usize,
+                        title: row.get(5)?,
+                        updated: row.get(6)?,
+                        sub: row.get::<_, i64>(7)? != 0,
                     },
                 ))
             })
@@ -350,6 +390,82 @@ pub fn known() -> Result<HashMap<(String, String), Known>, String> {
 /// marker; this is what makes it answer "has this conversation changed" for this machine.
 pub(crate) fn folded_stamp(at: &Path, session: &Found) -> String {
     format!("{}:{}:{}", at.display(), session.key, session.stamp)
+}
+
+/// Append what a conversation said since its cursor, leaving its earlier turns in place.
+///
+/// One transaction: the new turns arrive at the end of the conversation, and the session row moves
+/// its count, stamp, and cursor forward with them.
+fn append(
+    client: Client,
+    found: &Found,
+    before: &Known,
+    read: &crate::source::Reading,
+) -> Result<(), String> {
+    let messages = &read.messages;
+    let updated = messages
+        .iter()
+        .map(|m| m.at)
+        .filter(|t| *t > 0)
+        .max()
+        .unwrap_or(found.updated)
+        .max(before.updated);
+    let title = if found.title.is_empty() {
+        before.title.clone()
+    } else {
+        found.title.clone()
+    };
+    let sub = found.sub || (before.sub && messages.iter().all(|m| m.sub));
+    let turns = (before.turns + messages.len()) as i64;
+    let base = before.turns;
+    let client_name = client.name().to_owned();
+    let cursor = read.cursor.clone();
+
+    with(move |index| {
+        let tx = index.conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "update session
+             set title = ?3, dir = ?4, sub = ?5, updated = ?6, turns = ?7,
+                 stamp = ?8, key = ?9, cursor = ?10
+             where client = ?1 and id = ?2",
+            params![
+                client_name,
+                found.id,
+                title,
+                found.dir,
+                sub as i64,
+                updated,
+                turns,
+                found.stamp,
+                found.key,
+                cursor
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+
+        let mut insert = tx
+            .prepare(
+                "insert into turn (text, client, session, ordinal, role, at, sub)
+                 values (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )
+            .map_err(|e| e.to_string())?;
+        for (position, message) in messages.iter().enumerate() {
+            insert
+                .execute(params![
+                    message.text,
+                    client_name,
+                    found.id,
+                    (base + position) as i64,
+                    message.role.name(),
+                    message.at,
+                    message.sub as i64
+                ])
+                .map_err(|e| e.to_string())?;
+        }
+        drop(insert);
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    })
 }
 
 /// Replace one conversation in the index with what was just read out of the source.

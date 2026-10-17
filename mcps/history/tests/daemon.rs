@@ -1154,7 +1154,31 @@ fn a_conversation_that_changed_is_read_again() {
 
     let again = conn.text("refresh", json!({ "wait": 60 }));
     assert!(again.contains("1 conversations read again"), "{again}");
-    assert!(!hits(&mut conn, "gross_total", json!({})).is_empty());
+    let appended = data(&conn.tool("search", json!({ "query": "gross_total" })));
+    assert!(!appended["hits"].as_array().unwrap().is_empty());
+    assert!(appended["fresh"].is_null(), "{appended:#?}");
+    assert!(!hits(&mut conn, CLAUDE_SAID, json!({})).is_empty());
+
+    // A file rewritten from the start falls back from the cursor append to a full replacement.
+    std::fs::write(
+        &file,
+        format!(
+            "{}\n",
+            json!({
+                "type": "user", "isSidechain": false, "cwd": "/home/you/work/app",
+                "sessionId": "claude-fixture", "timestamp": "2026-10-01T09:10:00.000Z",
+                "message": { "role": "user", "content": "rewritten from scratch with new_ledger_name" },
+            })
+        ),
+    )
+    .expect("rewritten transcript");
+    let replaced = conn.text("refresh", json!({ "wait": 60 }));
+    assert!(
+        replaced.contains("1 conversations read again"),
+        "{replaced}"
+    );
+    assert!(!hits(&mut conn, "new_ledger_name", json!({})).is_empty());
+    assert!(hits(&mut conn, "gross_total", json!({})).is_empty());
 }
 
 /// A conversation somebody deleted is dropped from the index: a search that answered from a walk

@@ -20,9 +20,10 @@
 //!
 //! - **Nothing writes.** These are other programs' files, open read-only, and a daemon that open a
 //!   second process's database for writing would be a surprising thing to find on your machine.
-//! - **Refreshes replace complete indexed conversations.** A changed source is read again before its index rows are replaced.
-//!   JSONL readers skip malformed lines, including an incomplete final line. A later refresh reads new completed lines.
-//!   [`Found::stamp`] determines whether a conversation needs another read.
+//! - **Readers continue from a cursor when a source grows.** Each read returns a [`Reading::cursor`]
+//!   that names where it stopped. JSONL readers hold a trailing line without a newline only when it
+//!   parses as a complete record; an incomplete final line stays for the next read. When a file shrinks
+//!   or its head changes, [`Reading::restart`] tells the caller to read the conversation from the start.
 
 pub mod agy;
 pub mod claude;

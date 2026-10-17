@@ -339,7 +339,8 @@ const DOORS: &[Door] = &[
              keyword, without guessed filters. `find_chats` matches words across turns in one conversation. \
              Search independent clues in parallel instead of combining them into a long query. \
              Use evidence turn numbers with `read_chat`. `search` requires all words in one turn. \
-             Refresh once when freshness matters; repeated refreshes do not broaden coverage. \
+             Every search also reads what the index has not caught up with, and the daemon appends \
+             changed conversations into the index in the background at most once an hour. \
              Explain the coverage limit when broad searches fail. `continue_command` returns the \
              command to resume a conversation. Source histories remain unchanged.",
         ),
