@@ -130,8 +130,10 @@ fn neither_door_can_call_the_other_ones_tools() {
         "no such tool: add_calendar"
     );
     assert_eq!(
-        admin.tool("list_events", json!({ "calendar": "x", "from": "1", "to": "2" }))["error"]
-            ["message"],
+        admin.tool(
+            "list_events",
+            json!({ "calendar": "x", "from": "1", "to": "2" })
+        )["error"]["message"],
         "no such tool: list_events"
     );
 }
@@ -153,8 +155,14 @@ fn every_tool_called_before_setup_says_what_is_missing() {
     assert!(said.contains("Cockpit"), "{said}");
 
     for (name, args) in [
-        ("list_events", json!({ "calendar": "ksabc", "from": "2026-10-01", "to": "2026-10-02" })),
-        ("create_event", json!({ "calendar": "ksabc", "summary": "x", "start": "2026-10-01", "end": "2026-10-01" })),
+        (
+            "list_events",
+            json!({ "calendar": "ksabc", "from": "2026-10-01", "to": "2026-10-02" }),
+        ),
+        (
+            "create_event",
+            json!({ "calendar": "ksabc", "summary": "x", "start": "2026-10-01", "end": "2026-10-01" }),
+        ),
         ("update_event", json!({ "calendar": "ksabc", "uid": "1" })),
         ("delete_event", json!({ "calendar": "ksabc", "uid": "1" })),
     ] {
@@ -163,7 +171,10 @@ fn every_tool_called_before_setup_says_what_is_missing() {
             said.contains("no calendar `ksabc` is set up"),
             "{name} said: {said}"
         );
-        assert!(said.contains("add_calendar"), "{name} must say where to go: {said}");
+        assert!(
+            said.contains("add_calendar"),
+            "{name} must say where to go: {said}"
+        );
     }
 }
 
@@ -321,7 +332,9 @@ fn each_door_says_what_it_is_for_when_a_client_connects() {
     let mut admin = daemon.door("admin");
     admin.open();
 
-    let on_calendar = calendar.instructions().expect("the calendar door instructs");
+    let on_calendar = calendar
+        .instructions()
+        .expect("the calendar door instructs");
     let on_admin = admin.instructions().expect("the admin door instructs");
 
     assert!(on_calendar.contains("list_calendars"), "{on_calendar}");

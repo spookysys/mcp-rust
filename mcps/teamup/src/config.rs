@@ -316,7 +316,11 @@ mod tests {
         for hostile in ["ksabc/../other", "../events", "a b c", "a%2fb", "", "short"] {
             assert!(calendar_key(hostile).is_err(), "{hostile} passed");
         }
-        for real in ["ks0123456789abcdef", "https://teamup.com/ks0123456789abcdef", "6ZuTvi"] {
+        for real in [
+            "ks0123456789abcdef",
+            "https://teamup.com/ks0123456789abcdef",
+            "6ZuTvi",
+        ] {
             assert!(calendar_key(real).is_ok(), "{real} was refused");
         }
     }

@@ -81,8 +81,7 @@ fn calendar_name(said: &Value, key: &str) -> String {
 /// sits in one or more of them. An inactive one holds nothing, so it is not offered.
 fn active_subcalendars(said: &Value) -> Value {
     json!(
-        said
-            .pointer("/configuration/subcalendars")
+        said.pointer("/configuration/subcalendars")
             .and_then(Value::as_array)
             .map(|list| {
                 list.iter()
@@ -224,12 +223,13 @@ fn agreed_when(
     if start.is_none() && end.is_none() {
         return Ok((None, None, None));
     }
-    let read = |given: Option<&str>, role: Role, what: &str| -> Result<Option<(Value, bool)>, String> {
-        given
-            .map(|text| written_when(text, role))
-            .transpose()
-            .map_err(|e| format!("`{what}`: {e}"))
-    };
+    let read =
+        |given: Option<&str>, role: Role, what: &str| -> Result<Option<(Value, bool)>, String> {
+            given
+                .map(|text| written_when(text, role))
+                .transpose()
+                .map_err(|e| format!("`{what}`: {e}"))
+        };
     let (start, start_day) = match read(start, Role::Start, "start")? {
         Some((value, whole)) => (Some(value), Some(whole)),
         None => (None, None),
@@ -258,15 +258,17 @@ fn agreed_when(
 /// Teamup requires a sub-calendar id on every event, but a calendar usually has one or two, so making a
 /// caller name it every time would be a question with one answer. A name that matches none is refused
 /// by name, with the ones there are.
-fn subcalendar_ids(teamup: &mut Teamup, calendar: &str, wanted: Option<&str>) -> Result<Vec<i64>, String> {
+fn subcalendar_ids(
+    teamup: &mut Teamup,
+    calendar: &str,
+    wanted: Option<&str>,
+) -> Result<Vec<i64>, String> {
     let said = teamup.configuration(calendar)?;
     let all: Vec<(i64, String)> = active_subcalendars(&said)
         .as_array()
         .map(|list| {
             list.iter()
-                .filter_map(|sub| {
-                    Some((sub["id"].as_i64()?, sub["name"].as_str()?.to_owned()))
-                })
+                .filter_map(|sub| Some((sub["id"].as_i64()?, sub["name"].as_str()?.to_owned())))
                 .collect()
         })
         .unwrap_or_default();
@@ -394,9 +396,11 @@ pub fn delete_event(ctx: &Ctx) -> Result<Out, String> {
 pub fn set_api_key(ctx: &Ctx) -> Result<Out, String> {
     config::set_api_key(ctx.str("api_key")?)?;
     mcp::changed(mcp::STATUS);
-    Ok("the API key is stored in the keyring. Now add one calendar key per calendar with \
+    Ok(
+        "the API key is stored in the keyring. Now add one calendar key per calendar with \
         `add_calendar`."
-        .into())
+            .into(),
+    )
 }
 
 /// Add one calendar key to the list this daemon serves.
@@ -414,10 +418,10 @@ pub fn add_calendar(ctx: &Ctx) -> Result<Out, String> {
 pub fn remove_calendar(ctx: &Ctx) -> Result<Out, String> {
     let key = config::remove_calendar(ctx.str("key")?)?;
     mcp::changed(mcp::STATUS);
-    Ok(format!(
-        "`{key}` is no longer served by this daemon; the calendar on Teamup is untouched."
+    Ok(
+        format!("`{key}` is no longer served by this daemon; the calendar on Teamup is untouched.")
+            .into(),
     )
-    .into())
 }
 
 /// Ask Teamup for every configured calendar's name. The one call that proves the API key and the
@@ -425,8 +429,10 @@ pub fn remove_calendar(ctx: &Ctx) -> Result<Out, String> {
 pub fn test_connection(_: &Ctx) -> Result<Out, String> {
     let keys = config::setup()?.calendars;
     if keys.is_empty() {
-        return Err("no calendar is set up yet. Add one key per calendar with `add_calendar` first."
-            .to_owned());
+        return Err(
+            "no calendar is set up yet. Add one key per calendar with `add_calendar` first."
+                .to_owned(),
+        );
     }
     config::with_teamup(|teamup| {
         let found = keys
@@ -515,8 +521,11 @@ mod tests {
             .expect_err("a refusal");
         assert!(refused.contains("both be days"), "{refused}");
 
-        let fine = agreed_when(Some("2026-10-01T14:30:00+02:00"), Some("2026-10-01T15:00:00+02:00"))
-            .expect("two times");
+        let fine = agreed_when(
+            Some("2026-10-01T14:30:00+02:00"),
+            Some("2026-10-01T15:00:00+02:00"),
+        )
+        .expect("two times");
         assert_eq!(fine.2, Some(false));
     }
 }

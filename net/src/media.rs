@@ -43,7 +43,10 @@ mod tests {
         assert_eq!(type_of("notes.md"), "text/markdown");
         assert_eq!(type_of("Report.PDF"), "application/pdf");
         assert_eq!(type_of("photo.jpeg"), "image/jpeg");
-        assert_eq!(type_of("2027 - minimal.odt"), "application/vnd.oasis.opendocument.text");
+        assert_eq!(
+            type_of("2027 - minimal.odt"),
+            "application/vnd.oasis.opendocument.text"
+        );
         // A name with no extension, or an unknown one, is left to the receiver.
         assert_eq!(type_of("no-extension"), "application/octet-stream");
         assert_eq!(type_of("archive.tar"), "application/octet-stream");

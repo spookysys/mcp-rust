@@ -41,7 +41,10 @@ impl Teamup {
     pub fn events(&mut self, key: &str, from: &str, to: &str, zone: &str) -> Result<Value, String> {
         self.call(
             "GET",
-            &format!("/{key}/events?startDate={from}&endDate={to}&tz={}", encode(zone)),
+            &format!(
+                "/{key}/events?startDate={from}&endDate={to}&tz={}",
+                encode(zone)
+            ),
             None,
         )
     }
@@ -97,7 +100,13 @@ fn answer(response: &Response) -> Result<Value, String> {
     let text = response.text();
     let said = match serde_json::from_str::<Value>(&text) {
         Ok(value) => value,
-        Err(_) => return Err(format!("Teamup answered {}: {}", response.status, first_line(&text))),
+        Err(_) => {
+            return Err(format!(
+                "Teamup answered {}: {}",
+                response.status,
+                first_line(&text)
+            ));
+        }
     };
     if response.ok() {
         return Ok(said);
@@ -109,7 +118,10 @@ fn answer(response: &Response) -> Result<Value, String> {
             .to_owned()
     };
     Err(match response.status {
-        400 => format!("Teamup refused the request as it stands: {}", reason("/error/message")),
+        400 => format!(
+            "Teamup refused the request as it stands: {}",
+            reason("/error/message")
+        ),
         401 => format!(
             "Teamup rejected the API key: {}. Check it on the Teamup page in Cockpit; a key that was \
              removed there keeps failing here until a new one is set.",
@@ -125,9 +137,11 @@ fn answer(response: &Response) -> Result<Value, String> {
              id from the tool that listed it.",
             reason("/error/message")
         ),
-        429 => "Teamup is limiting this API key: too many requests in a short time. Try again in a \
+        429 => {
+            "Teamup is limiting this API key: too many requests in a short time. Try again in a \
                 minute."
-            .to_owned(),
+                .to_owned()
+        }
         status => format!("Teamup answered {status}: {}", reason("/error/message")),
     })
 }
