@@ -167,7 +167,11 @@ fn join(ctx: &Ctx) -> Result<Out, String> {
         if !room.seats[at].peer.alive() {
             return Err("the native connection has closed; join without me".into());
         }
-        let actor = room.seats[at].actor();
+        let mut actor = room.seats[at].actor();
+        if let Some(name) = name {
+            actor.name = Some(name.clone());
+            room.seats[at].name = Some(name);
+        }
         let event = party::push(&mut room, Kind::Join, actor, None, String::new())?;
         let seat = &mut room.seats[at];
         seat.gone = false;
@@ -196,6 +200,7 @@ pub(crate) fn join_peer(
 ) -> Result<Out, String> {
     let mut room = party::room();
     let mut pushes = party::sweep(&mut room);
+    let name = name.or_else(|| party::remembered_name(&room, &harness, session_id.as_deref()));
 
     let mut backfill: Vec<Event> = room
         .events
@@ -213,6 +218,7 @@ pub(crate) fn join_peer(
     let id;
     if let Some(at) = existing {
         id = room.seats[at].id;
+        room.seats[at].session_id = session_id;
         if room.seats[at].name != name || room.seats[at].harness != harness {
             let actor = room.seats[at].actor();
             let event = party::push(
@@ -227,7 +233,6 @@ pub(crate) fn join_peer(
         room.seats[at].last_activity = Instant::now();
         room.seats[at].harness = harness.clone();
         room.seats[at].name = name.clone();
-        room.seats[at].session_id = session_id;
         room.seats[at].read = room.next_id - 1;
     } else {
         id = room.next_seat;
@@ -235,6 +240,7 @@ pub(crate) fn join_peer(
         let actor = Actor {
             seat: id,
             harness: harness.clone(),
+            session_id: session_id.clone(),
             name: name.clone(),
         };
         let event = party::push(&mut room, Kind::Join, actor, None, String::new())?;
@@ -725,6 +731,7 @@ fn human_say(ctx: &Ctx) -> Result<Out, String> {
     let actor = Actor {
         seat: 0,
         harness: "Human".to_owned(),
+        session_id: None,
         name: None,
     };
     let event = party::push_message(&mut room, kind, actor, to, text, priority)?;
@@ -789,6 +796,7 @@ fn kick_inactive(ctx: &Ctx) -> Result<Out, String> {
             Actor {
                 seat: 0,
                 harness: "Botparty".into(),
+                session_id: None,
                 name: None,
             },
             Some(id),

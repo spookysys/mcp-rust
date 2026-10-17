@@ -368,7 +368,9 @@ impl Mcp for History {
     /// The settings, what the index holds, and how far along a read is. Every field here is a small
     /// file read or a count over the index, so the page can ask for this as often as it likes.
     fn status() -> Value {
-        let mut out = json!({ "clients": clients_card(), "index": work::card() });
+        let index = work::card();
+        let clients = clients_card_with(&index);
+        let mut out = json!({ "clients": clients, "index": index });
         let mut trouble: Vec<String> = Vec::new();
         if let Err(why) = settings::all() {
             trouble.push(why);
@@ -387,6 +389,10 @@ impl Mcp for History {
 /// there, and what the index has read from it.
 pub(crate) fn clients_card() -> Vec<Value> {
     let counts = index::counts().unwrap_or(Value::Null);
+    clients_card_with(&counts)
+}
+
+fn clients_card_with(counts: &Value) -> Vec<Value> {
     let settings = settings::all().unwrap_or_default();
     settings
         .into_iter()

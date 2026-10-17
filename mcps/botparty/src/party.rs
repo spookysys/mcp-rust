@@ -106,6 +106,9 @@ pub struct Event {
     pub kind: Kind,
     pub seat: u64,
     pub harness: String,
+    /// The harness's session ID, when the seat has one. Kept in the file so a session keeps its
+    /// name across reconnects and daemon restarts.
+    pub session_id: Option<String>,
     /// The name of the seat at that moment. For a name change, the name it had before.
     pub name: Option<String>,
     /// The recipient of a private message.
@@ -125,6 +128,7 @@ impl Event {
             "kind": self.kind.name(),
             "seat": self.seat,
             "harness": self.harness,
+            "session_id": self.session_id,
             "name": self.name,
             "to": self.to,
             "text": self.text,
@@ -156,6 +160,11 @@ impl Event {
                 _ => Err(format!("`{field}` must be a string or null")),
             }
         };
+        let session_id = match value.get("session_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) => Some(text.clone()),
+            _ => return Err("`session_id` must be a string or null".to_owned()),
+        };
         if value.get("to") != Some(&Value::Null) {
             return Err("a saved room event must have a null `to` field".to_owned());
         }
@@ -169,6 +178,7 @@ impl Event {
                 .ok_or("`kind` is missing and must be an event kind")?,
             seat: number("seat")?,
             harness: text("harness")?,
+            session_id,
             name: optional_text("name")?,
             to: value.get("to").and_then(Value::as_u64),
             text: text("text")?,
@@ -218,6 +228,7 @@ impl Event {
 pub struct Actor {
     pub seat: u64,
     pub harness: String,
+    pub session_id: Option<String>,
     pub name: Option<String>,
 }
 
@@ -253,9 +264,32 @@ impl Seat {
         Actor {
             seat: self.id,
             harness: self.harness.clone(),
+            session_id: self.session_id.clone(),
             name: self.name.clone(),
         }
     }
+}
+
+/// The name the room remembers for a session across reconnects and restarts.
+pub fn remembered_name(room: &Room, harness: &str, session_id: Option<&str>) -> Option<String> {
+    let session = session_id?;
+    if let Some(name) = room
+        .seats
+        .iter()
+        .rev()
+        .find(|seat| seat.harness == harness && seat.session_id.as_deref() == Some(session))
+        .and_then(|seat| seat.name.clone())
+    {
+        return Some(name);
+    }
+    room.events
+        .iter()
+        .rev()
+        .find(|event| event.harness == harness && event.session_id.as_deref() == Some(session))
+        .and_then(|event| match event.kind {
+            Kind::Name => Some(event.text.clone()),
+            _ => event.name.clone(),
+        })
 }
 
 /// Who is here, what happened, and where the memory of it lives.
@@ -458,6 +492,7 @@ pub fn push_message(
         kind,
         seat: actor.seat,
         harness: actor.harness,
+        session_id: actor.session_id,
         name: actor.name,
         to,
         text,

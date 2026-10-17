@@ -94,13 +94,15 @@ fn attach(ctx: &Ctx) -> Result<Out, String> {
     };
     let id = room.next_seat;
     room.next_seat += 1;
+    let name = party::remembered_name(&room, harness, Some(session));
     let event = party::push(
         &mut room,
         Kind::Join,
         Actor {
             seat: id,
             harness: harness.into(),
-            name: None,
+            session_id: Some(session.into()),
+            name: name.clone(),
         },
         None,
         String::new(),
@@ -109,7 +111,7 @@ fn attach(ctx: &Ctx) -> Result<Out, String> {
         id,
         harness: harness.into(),
         session_id: Some(session.into()),
-        name: None,
+        name,
         peer: ctx.peer(),
         aliases: Vec::new(),
         joined: event.at.clone(),

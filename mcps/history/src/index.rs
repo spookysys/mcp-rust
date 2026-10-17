@@ -945,7 +945,7 @@ pub fn counts() -> Result<Value, String> {
             .conn
             .prepare(
                 "select client, count(*), coalesce(sum(turns), 0), coalesce(max(updated), 0)
-                 from session group by client",
+                 from session where turns > 0 group by client",
             )
             .map_err(|e| e.to_string())?;
         let rows = query
@@ -959,14 +959,15 @@ pub fn counts() -> Result<Value, String> {
             })
             .map_err(|e| e.to_string())?;
         let mut by_client = serde_json::Map::new();
+        let mut total = 0i64;
         for row in rows {
             let (client, sessions, turns, newest) = row.map_err(|e| e.to_string())?;
+            total += turns;
             by_client.insert(
                 client,
                 json!({ "sessions": sessions, "turns": turns, "newest": newest }),
             );
         }
-        let total = total_turns_in(&index.conn)?;
         Ok(json!({ "turns": total, "by_client": Value::Object(by_client) }))
     })
 }
@@ -976,9 +977,11 @@ fn total_turns() -> Result<usize, String> {
 }
 
 fn total_turns_in(conn: &Connection) -> Result<usize, String> {
-    conn.query_row("select count(*) from turn", [], |row| row.get::<_, i64>(0))
-        .map(|n| n as usize)
-        .map_err(|e| e.to_string())
+    conn.query_row("select coalesce(sum(turns), 0) from session", [], |row| {
+        row.get::<_, i64>(0)
+    })
+    .map(|n| n.max(0) as usize)
+    .map_err(|e| e.to_string())
 }
 
 /// Whether anything has been indexed at all, which is what a first search says when it finds none.

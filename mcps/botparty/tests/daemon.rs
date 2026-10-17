@@ -625,6 +625,45 @@ fn seat_numbers_survive_compaction_and_repeated_restarts() {
 }
 
 #[test]
+fn a_session_keeps_its_name_across_daemon_restarts() {
+    let _held = serial();
+    let _ = std::fs::remove_dir_all(data_dir());
+    {
+        let daemon = start();
+        let mut delivery = daemon.door("delivery");
+        delivery.open();
+        delivery_data(
+            &mut delivery,
+            "attach",
+            json!({"harness":"opencode","session_id":"persistent-session"}),
+        );
+        let mut agent = daemon.connect();
+        agent.open();
+        agent.text(
+            "join",
+            json!({"harness":"opencode","session_id":"persistent-session","name":"Survives restart"}),
+        );
+    }
+    let daemon = start();
+    let mut delivery = daemon.door("delivery");
+    delivery.open();
+    let seat = delivery_data(
+        &mut delivery,
+        "attach",
+        json!({"harness":"opencode","session_id":"persistent-session"}),
+    )["seat"]
+        .as_u64()
+        .unwrap();
+    let mut agent = daemon.connect();
+    agent.open();
+    assert!(
+        agent
+            .text("roster", json!({"me":seat}))
+            .contains("Survives restart")
+    );
+}
+
+#[test]
 fn bare_connections_stay_out_of_the_room_until_a_session_joins() {
     let daemon = daemon();
     let mut page = daemon.door("admin");
@@ -975,8 +1014,16 @@ fn kicked_sessions_receive_one_normal_notice_and_rejoin_explicitly() {
     agent.open();
     assert!(
         agent
-            .text("join", json!({"harness":"synthetic","me":seat}))
+            .text(
+                "join",
+                json!({"harness":"synthetic","me":seat,"name":"Kept on rejoin"})
+            )
             .contains("rejoined")
+    );
+    assert!(
+        agent
+            .text("roster", json!({"me":seat}))
+            .contains("Kept on rejoin")
     );
     admin.text("human_say", json!({"text":"after rejoin"}));
     let pending = delivery_data(&mut delivery, "pending", json!({"me":seat}));
@@ -1004,5 +1051,22 @@ fn kicked_sessions_receive_one_normal_notice_and_rejoin_explicitly() {
     assert_eq!(
         delivery_data(&mut admin, "kick_inactive", json!({"threshold_seconds":1}))["kicked"],
         json!([])
+    );
+
+    // A session that detaches and re-attaches (or reconnects after a daemon restart) keeps its
+    // remembered task name.
+    delivery_data(&mut delivery, "detach", json!({"me":seat}));
+    let reattached = delivery_data(
+        &mut delivery,
+        "attach",
+        json!({"harness":"synthetic","session_id":"idle"}),
+    )["seat"]
+        .as_u64()
+        .unwrap();
+    assert_ne!(reattached, seat);
+    assert!(
+        agent
+            .text("roster", json!({"me":reattached}))
+            .contains("Active again")
     );
 }

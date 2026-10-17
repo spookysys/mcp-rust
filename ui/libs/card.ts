@@ -6,10 +6,12 @@ import type { Mcp } from "./mcp.ts";
 
 export const STATUS = "mcp://status";
 
-export async function statusCard(mcp: Mcp): Promise<HTMLElement> {
+export async function statusCard(
+    mcp: Mcp,
+    initial?: Record<string, unknown>,
+): Promise<HTMLElement> {
     const card = el("section", { class: "card" });
-    const draw = async () => {
-        const status = await mcp.resource(STATUS);
+    const render = (status: Record<string, unknown> | undefined) => {
         const { name, version, connections, ...rest } = status ?? {};
         fill(
             card,
@@ -22,11 +24,18 @@ export async function statusCard(mcp: Mcp): Promise<HTMLElement> {
             view({ connections: connections ?? 0, ...brief(rest) }),
         );
     };
+    const draw = async () => render(await mcp.resource(STATUS));
+    let first = initial !== undefined;
     // The daemon pushes when the resource changes; the card redraws on the push, never on a timer. A
     // push has nobody to return a rejection to, so a failed redraw is reported rather than dropped -
     // otherwise the card goes on showing the last figures it managed to read, with nothing to say they
     // have stopped being current.
     await mcp.watch(STATUS, () => {
+        if (first) {
+            first = false;
+            render(initial);
+            return;
+        }
         draw().catch((e) => console.error("mcp: the status card stopped redrawing:", e));
     });
     return card;

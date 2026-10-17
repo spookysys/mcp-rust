@@ -180,7 +180,12 @@ export function clientsPanel(mcp: Mcp, status: Record<string, unknown>): HTMLEle
 
     // What the daemon reports changes as the index moves, so the lines under the boxes follow it.
     // The boxes themselves are left alone: a path somebody is half way through typing is theirs.
+    let first = true;
     mcp.watch(STATUS, () => {
+        if (first) {
+            first = false;
+            return;
+        }
         mcp.resource(STATUS)
             .then((latest) => {
                 status.clients = latest?.clients ?? [];
@@ -336,7 +341,12 @@ export function indexPanel(mcp: Mcp, reading: Mcp, status: Record<string, unknow
         return made;
     }
 
+    let first = true;
     mcp.watch(STATUS, () => {
+        if (first) {
+            first = false;
+            return;
+        }
         mcp.resource(STATUS)
             .then((latest) => {
                 status.index = latest?.index ?? {};

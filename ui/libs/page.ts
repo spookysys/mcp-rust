@@ -56,13 +56,14 @@ export async function page(backend: string, title: string, options: Options = {}
 
         // The card and the tool listing need nothing from each other, so both round trips are in
         // flight before either is awaited. Each one is a Cockpit round trip, the only wait here.
-        const card = statusCard(mcp);
+        const initial = mcp.resource(STATUS);
         const listing = mcp.tools();
         // Marks the listing's rejection handled if the card throws first. The await below still
         // throws, so `fail` still runs; this only keeps a second rejection reaching the frame.
         listing.catch(() => {});
 
-        main.append(await card);
+        const read = await initial;
+        main.append(await statusCard(mcp, read));
 
         const tools = await listing;
         // The card's own fields are about the daemon, never a setting, so they preset nothing: a
@@ -73,7 +74,7 @@ export async function page(backend: string, title: string, options: Options = {}
             connections: _connections,
             doors = [],
             ...status
-        } = (await mcp.resource(STATUS)) ?? {};
+        } = read ?? {};
 
         if (options.view) main.append(await options.view({ mcp, main, status, tools }));
 
