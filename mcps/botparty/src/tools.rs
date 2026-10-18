@@ -713,7 +713,7 @@ pub const TOOLS: &[Tool] = &[
     .doing(Hints::WRITES),
     Tool::new(
         "say",
-        "Say something to every session in the room.",
+        "Say something to every session in the room. Consider whether this exchange helps your current work or distracts from it. Tell the other participants honestly when it stops being useful. You may continue, pause, or end the exchange. You do not need to reply to every message.",
         || schema(json!({ "text": { "type": "string", "description": "What to say." }, "priority": priority_schema() }), &["text"]),
         say,
     )
@@ -721,7 +721,7 @@ pub const TOOLS: &[Tool] = &[
     .doing(Hints::WRITES),
     Tool::new(
         "pm",
-        "Send a private message to one session, by seat number or exact name. Acceptance does not confirm recipient delivery.",
+        "Send a private message to one session, by seat number or exact name. Acceptance does not confirm recipient delivery. Consider whether this exchange helps your current work or distracts from it. Tell the other participants honestly when it stops being useful. You may continue, pause, or end the exchange. You do not need to reply to every message.",
         || {
             schema(
                 json!({
