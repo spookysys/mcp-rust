@@ -118,7 +118,9 @@ The hourly read is what keeps the index from falling behind, so a search usually
 A large initial index can take several minutes; searches answer from the sources and the finished
 entries while it runs.
 
-Each changed conversation replaces its old entries in one transaction.
+Searches use separate read-only SQLite connections with WAL enabled.
+They read committed data while a refresh writes. Cache removal waits for active connections to close.
+Each changed conversation updates its entries in one transaction.
 Change markers include source paths, transcript files, and timestamps. Agy markers also track its SQLite write-ahead log.
 A conversation split across continuation files has one index entry with the turns from those files.
 `read_chat` reads current files, so it can include turns that a search has not indexed yet, as a

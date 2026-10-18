@@ -14,10 +14,8 @@
 //!
 //! # Reading it while it is being written
 //!
-//! A refresh runs one session at a time and takes the lock around one session's write, never around
-//! the whole walk. So a search that arrives while the index is being built waits for at most one
-//! conversation, and answers from what is already in. A search that arrives before the first
-//! conversation has been read answers with nothing and says so, which is the truth.
+//! Searches use independent read-only connections. WAL lets them read committed data during refresh writes.
+//! Each conversation update remains atomic. Cache removal waits for all active connections to close.
 //!
 //! # Reading current conversations
 //!
@@ -28,22 +26,39 @@
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{RwLock, RwLockReadGuard};
 
 use mcp::{Value, json};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OpenFlags, params};
 
 use crate::settings;
 use crate::source::{Client, Found};
 
-/// The open index, made on first use. `None` until something asks for it, and `None` again after
-/// [`forget`], which is why it is an `Option` and not a count of anything.
-static INDEX: Mutex<Option<Index>> = Mutex::new(None);
+// Readers and refreshes share this guard. Cache removal needs exclusive access.
+static READY: RwLock<bool> = RwLock::new(false);
 
-/// The one connection this daemon keeps. One, because SQLite already locks the file and a pool of
-/// connections to a cache buys nothing but a second set of assumptions about it.
 struct Index {
     conn: Connection,
+}
+
+fn poisoned() -> ! {
+    eprintln!("the search index lifecycle lock is poisoned");
+    std::process::abort()
+}
+
+fn ready() -> Result<RwLockReadGuard<'static, bool>, String> {
+    loop {
+        let guard = READY.read().unwrap_or_else(|_| poisoned());
+        if *guard {
+            return Ok(guard);
+        }
+        drop(guard);
+        let mut guard = READY.write().unwrap_or_else(|_| poisoned());
+        if !*guard {
+            connect(&path()?)?;
+            *guard = true;
+        }
+    }
 }
 
 /// The index file's name, in the cache directory.
@@ -124,23 +139,29 @@ pub fn readable(bytes: u64) -> String {
     }
 }
 
-/// Run something with the index, opening it first if this is the first time.
-///
-/// The lock is taken for the whole of `work`, so keep the work short: one query, or one session's
-/// write. A refresh calls this once per conversation rather than once per walk, which is what lets a
-/// search in while the index is being built.
+/// Hold the cache lifecycle guard, but let SQLite coordinate independent connections.
+fn access<T>(
+    readonly: bool,
+    work: impl FnOnce(&mut Index) -> Result<T, String>,
+) -> Result<T, String> {
+    let _guard = ready()?;
+    let flags = if readonly {
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+    };
+    let conn = Connection::open_with_flags(path()?, flags).map_err(|e| e.to_string())?;
+    conn.busy_timeout(std::time::Duration::from_secs(10))
+        .map_err(|e| e.to_string())?;
+    work(&mut Index { conn })
+}
+
 fn with<T>(work: impl FnOnce(&mut Index) -> Result<T, String>) -> Result<T, String> {
-    let mut slot = mcp::lock(&INDEX, "the search index");
-    if slot.is_none() {
-        *slot = Some(Index {
-            conn: connect(&path()?)?,
-        });
-    }
-    let index = slot.as_mut().expect("just filled in");
-    let done = work(index)?;
-    // A write is worth waiting for: everything after this one reads it. A read is not, because the
-    // next writer would only wait for the disk anyway.
-    Ok(done)
+    access(false, work)
+}
+
+fn read<T>(work: impl FnOnce(&mut Index) -> Result<T, String>) -> Result<T, String> {
+    access(true, work)
 }
 
 /// Open the file and make sure the schema is there.
@@ -166,6 +187,8 @@ fn connect(at: &Path) -> Result<Connection, String> {
     let conn = Connection::open(at).map_err(|e| format!("cannot open {}: {e}", at.display()))?;
     // A page and a search can want the index at once, and the writer is one transaction at a time.
     let _ = conn.busy_timeout(std::time::Duration::from_secs(10));
+    conn.execute_batch("pragma journal_mode=WAL;")
+        .map_err(|e| e.to_string())?;
     let version: i64 = conn
         .query_row("pragma user_version", [], |row| row.get(0))
         .map_err(|e| format!("cannot read {}: {e}", at.display()))?;
@@ -185,11 +208,10 @@ fn connect(at: &Path) -> Result<Connection, String> {
 /// Throw the index away and start again. The next use makes a new one.
 pub fn forget() -> Result<String, String> {
     let at = path()?;
-    let mut slot = mcp::lock(&INDEX, "the search index");
-    *slot = None;
+    let mut slot = READY.write().unwrap_or_else(|_| poisoned());
+    *slot = false;
     let mut removed = 0;
-    // SQLite's write-ahead log and shared memory sit beside the file. A read-only index has neither,
-    // and one left over from a version that used WAL would be a file nobody looked at again.
+    // The exclusive guard ensures that no connection still uses these files.
     for extra in ["", "-wal", "-shm"] {
         let one = PathBuf::from(format!("{}{extra}", at.display()));
         match std::fs::remove_file(&one) {
@@ -354,7 +376,7 @@ pub struct Known {
 
 /// Every conversation the index already has, with what says whether it needs another read.
 pub fn known() -> Result<HashMap<(String, String), Known>, String> {
-    with(|index| {
+    read(|index| {
         let mut query = index
             .conn
             .prepare("select client, id, stamp, cursor, turns, title, updated, sub from session")
@@ -790,7 +812,7 @@ fn search_expression(
         Some(conn) => query_on(conn, &match_expression, wanted)?,
         None => Vec::new(),
     };
-    let from_index = with(|index| query_on(&index.conn, &match_expression, wanted))?;
+    let from_index = read(|index| query_on(&index.conn, &match_expression, wanted))?;
     hits.extend(from_index.into_iter().filter(|hit| {
         !fresh
             .replaced
@@ -880,7 +902,7 @@ pub fn sessions(
 ) -> Result<Vec<Value>, String> {
     let client = client.map(str::to_owned);
     let named = client.clone();
-    let mut out = with(move |index| sessions_on(&index.conn, named.as_deref(), sub, limit))?;
+    let mut out = read(move |index| sessions_on(&index.conn, named.as_deref(), sub, limit))?;
     if let Some(conn) = &fresh.conn {
         // A conversation whose source changed is listed as the source has it now: its name, its
         // directory and its newest turn are the ones on disk, not the ones the index read.
@@ -940,7 +962,7 @@ fn sessions_on(
 
 /// What the index holds, by client. Cheap: a count over the rows that say so.
 pub fn counts() -> Result<Value, String> {
-    with(|index| {
+    read(|index| {
         let mut query = index
             .conn
             .prepare(
@@ -973,7 +995,7 @@ pub fn counts() -> Result<Value, String> {
 }
 
 fn total_turns() -> Result<usize, String> {
-    with(|index| total_turns_in(&index.conn))
+    read(|index| total_turns_in(&index.conn))
 }
 
 fn total_turns_in(conn: &Connection) -> Result<usize, String> {

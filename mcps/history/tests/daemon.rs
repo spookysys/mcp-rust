@@ -1478,3 +1478,45 @@ fn only_the_owner_can_read_the_cached_conversations() {
         0o600
     );
 }
+
+#[test]
+fn searches_read_latest_source_while_a_refresh_write_is_blocked() {
+    let alone = daemon();
+    let mut conn = alone.connect();
+    conn.open();
+    indexed(&mut conn);
+    let db = rusqlite::Connection::open(scratch().join("cache/mcp-history/index.sqlite")).unwrap();
+    let mode: String = db
+        .query_row("pragma journal_mode", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "wal");
+    db.execute_batch("begin immediate; update session set title='uncommitted sentinel';")
+        .unwrap();
+
+    let file = alone
+        .stores
+        .claude_dir()
+        .join("-home-you-work-app/claude-fixture.jsonl");
+    let mut text = std::fs::read_to_string(&file).unwrap();
+    text.push('\n');
+    text.push_str(&json!({
+        "type":"assistant", "isSidechain":false, "cwd":"/home/you/work/app",
+        "timestamp":"2026-10-01T09:05:00.000Z",
+        "message":{"role":"assistant","content":[{"type":"text","text":"freshnessunderwriteblock"}]}
+    }).to_string());
+    std::fs::write(file, text).unwrap();
+    conn.text("refresh", json!({"wait":0}));
+    // Let the refresh reach the transaction held by this test.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let start = std::time::Instant::now();
+    let found = data(&conn.tool("search", json!({"query":"freshnessunderwriteblock"})));
+    let elapsed = start.elapsed();
+    db.execute_batch("rollback").unwrap();
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "search waited {elapsed:?}"
+    );
+    assert_eq!(found["hits"].as_array().unwrap().len(), 1, "{found}");
+    assert_ne!(found["hits"][0]["title"], "uncommitted sentinel");
+    indexed(&mut conn);
+}
