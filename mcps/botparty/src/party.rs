@@ -232,6 +232,13 @@ pub struct Actor {
     pub name: Option<String>,
 }
 
+/// An explicit departure prevents automatic registration until the session calls `join`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Removal {
+    Left,
+    Kicked,
+}
+
 /// One agent session in the room.
 pub struct Seat {
     pub id: u64,
@@ -255,7 +262,7 @@ pub struct Seat {
     /// True once the seat said `leave`, or its connection was found gone. The seat stays in the list
     /// so its number is not given to another session.
     pub gone: bool,
-    pub kicked: bool,
+    pub removal: Option<Removal>,
     pub kick_notice: Option<Event>,
     pub last_activity: std::time::Instant,
     pub busy: bool,
@@ -297,7 +304,7 @@ struct Identity {
     event: u64,
     seat: u64,
     name: Option<String>,
-    kicked: bool,
+    removal: Option<Removal>,
 }
 
 fn remember(identities: &mut BTreeMap<(String, String), Identity>, event: &Event) {
@@ -309,10 +316,11 @@ fn remember(identities: &mut BTreeMap<(String, String), Identity>, event: &Event
     if previous.is_some_and(|old| old.event >= event.id) {
         return;
     }
-    let kicked = match event.kind {
-        Kind::Join => false,
-        Kind::Leave if event.text == "kicked" => true,
-        _ => previous.is_some_and(|old| old.kicked),
+    let removal = match event.kind {
+        Kind::Join => None,
+        Kind::Leave if event.text == "kicked" => Some(Removal::Kicked),
+        Kind::Leave if event.text == "left" => Some(Removal::Left),
+        _ => previous.and_then(|old| old.removal),
     };
     let name = if event.kind == Kind::Name {
         (!event.text.is_empty()).then(|| event.text.clone())
@@ -325,15 +333,15 @@ fn remember(identities: &mut BTreeMap<(String, String), Identity>, event: &Event
             event: event.id,
             seat: event.seat,
             name,
-            kicked,
+            removal,
         },
     );
 }
 
-pub fn was_kicked(room: &Room, harness: &str, session: Option<&str>) -> bool {
+pub fn removal(room: &Room, harness: &str, session: Option<&str>) -> Option<Removal> {
     session
         .and_then(|id| room.identities.get(&(harness.to_owned(), id.to_owned())))
-        .is_some_and(|identity| identity.kicked)
+        .and_then(|identity| identity.removal)
 }
 
 /// Who is here, what happened, and where the memory of it lives.
@@ -457,13 +465,27 @@ pub fn load() -> Result<(), String> {
             let kicked = entry["kicked"]
                 .as_bool()
                 .ok_or("invalid session kick flag")?;
+            let left = match entry.get("left") {
+                None => false,
+                Some(value) => value.as_bool().ok_or("invalid session departure flag")?,
+            };
+            if kicked && left {
+                return Err("conflicting session departure flags".into());
+            }
+            let removal = if kicked {
+                Some(Removal::Kicked)
+            } else if left {
+                Some(Removal::Left)
+            } else {
+                None
+            };
             identities.insert(
                 (harness.to_owned(), session.to_owned()),
                 Identity {
                     event,
                     seat,
                     name,
-                    kicked,
+                    removal,
                 },
             );
         }
@@ -536,7 +558,7 @@ pub fn load() -> Result<(), String> {
 fn rewrite(file: &Path) -> Result<(), String> {
     let room = room();
     let identities: Vec<Value> = room.identities.iter().map(|((harness, session), identity)| {
-        json!({"harness":harness,"session_id":session,"event":identity.event,"seat":identity.seat,"name":identity.name,"kicked":identity.kicked})
+        json!({"harness":harness,"session_id":session,"event":identity.event,"seat":identity.seat,"name":identity.name,"kicked":identity.removal == Some(Removal::Kicked),"left":identity.removal == Some(Removal::Left)})
     }).collect();
     mcp::store::save(file.parent().unwrap(), "sessions.json", &json!(identities))?;
     let mut text = String::new();

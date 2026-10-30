@@ -169,29 +169,50 @@ class Bridge:
         self.seats = {}
         self.after = {}
         self.accepted = {}
+        self.last_warning = None
+
+    def warn(self):
+        now = time.monotonic()
+        if self.last_warning is None or now - self.last_warning >= 60:
+            print("botparty delivery: receiver operation failed; retrying", file=sys.stderr)
+            self.last_warning = now
 
     def poll(self):
         sessions = self.native.sessions()
         for session in self.seats.keys() - sessions.keys():
-            self.party.tool("detach", me=self.seats.pop(session))
+            try:
+                self.party.tool("detach", me=self.seats[session])
+            except RuntimeError:
+                self.warn()
+                continue
+            del self.seats[session]
+            self.after.pop(session, None)
+            self.accepted.pop(session, None)
         for session, metadata in sessions.items():
-            status = metadata["status"]
-            self.seats[session] = self.party.tool("attach", harness=self.native.harness, session_id=session,
-                **({"name": metadata["name"]} if "name" in metadata else {}),
-                **({"after": self.after[session]} if session in self.after else {}))["seat"]
-            seat = self.seats[session]
-            if session in self.accepted:
-                result = self.party.tool("ack", me=seat, ids=self.accepted[session])
+            try:
+                self.poll_session(session, metadata)
+            except RuntimeError:
+                # Receiver errors must not block other sessions. Transport errors reach the reconnect loop.
+                self.warn()
+
+    def poll_session(self, session, metadata):
+        status = metadata["status"]
+        self.seats[session] = self.party.tool("attach", harness=self.native.harness, session_id=session,
+            **({"name": metadata["name"]} if "name" in metadata else {}),
+            **({"after": self.after[session]} if session in self.after else {}))["seat"]
+        seat = self.seats[session]
+        if session in self.accepted:
+            result = self.party.tool("ack", me=seat, ids=self.accepted[session])
+            self.after[session] = result["after"]
+            del self.accepted[session]
+        pending = self.party.tool("pending", me=seat, active=status != "idle")["events"]
+        if pending:
+            accepted = self.native.deliver(session, seat, pending, status)
+            if accepted:
+                self.accepted[session] = accepted
+                result = self.party.tool("ack", me=seat, ids=accepted)
                 self.after[session] = result["after"]
                 del self.accepted[session]
-            pending = self.party.tool("pending", me=seat, active=status != "idle")["events"]
-            if pending:
-                accepted = self.native.deliver(session, seat, pending, status)
-                if accepted:
-                    self.accepted[session] = accepted
-                    result = self.party.tool("ack", me=seat, ids=accepted)
-                    self.after[session] = result["after"]
-                    del self.accepted[session]
 
 
 def parent_closed(delay):

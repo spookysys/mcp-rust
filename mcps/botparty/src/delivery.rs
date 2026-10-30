@@ -7,12 +7,19 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use crate::party::{self, Actor, Kind, Seat};
+use crate::party::{self, Actor, Kind, Removal, Seat};
 use mcp::{Ctx, Hints, Out, Tool, Value, json};
 
 pub struct Cursor {
     after: u64,
     accepted: BTreeSet<u64>,
+}
+
+impl Cursor {
+    pub fn restart(&mut self, after: u64) {
+        self.after = after;
+        self.accepted.clear();
+    }
 }
 
 fn script() -> Option<PathBuf> {
@@ -73,7 +80,7 @@ fn attach(ctx: &Ctx) -> Result<Out, String> {
     let mut room = party::room();
     let mut pushes = party::sweep(&mut room);
     if let Some(at) = room.seats.iter().position(|seat| {
-        (!seat.gone || seat.kicked)
+        (!seat.gone || seat.removal.is_some())
             && seat.harness == harness
             && seat.session_id.as_deref() == Some(session)
     }) {
@@ -86,7 +93,7 @@ fn attach(ctx: &Ctx) -> Result<Out, String> {
                 accepted: BTreeSet::new(),
             });
         }
-        if seat.kicked && !seat.peer.alive() {
+        if seat.removal.is_some() && !seat.peer.alive() {
             seat.peer = ctx.peer();
         }
         if seat.peer != ctx.peer() {
@@ -106,7 +113,7 @@ fn attach(ctx: &Ctx) -> Result<Out, String> {
         }
         return Ok(result.into());
     }
-    let kicked = party::was_kicked(&room, harness, Some(session));
+    let removal = party::removal(&room, harness, Some(session));
     let after = match ctx.args.get("after") {
         None => room.next_id - 1,
         Some(value) => value
@@ -124,7 +131,7 @@ fn attach(ctx: &Ctx) -> Result<Out, String> {
     };
     let name_from_harness = name.is_some();
     let name = name.unwrap_or(remembered_name);
-    let event = if kicked {
+    let event = if removal.is_some() {
         None
     } else {
         Some(party::push(
@@ -156,8 +163,8 @@ fn attach(ctx: &Ctx) -> Result<Out, String> {
         seat.aliases.clear();
         seat.joined = joined.clone();
         seat.read = after;
-        seat.gone = kicked;
-        seat.kicked = kicked;
+        seat.gone = removal.is_some();
+        seat.removal = removal;
         seat.kick_notice = None;
         seat.last_activity = std::time::Instant::now();
         seat.busy = false;
@@ -178,8 +185,8 @@ fn attach(ctx: &Ctx) -> Result<Out, String> {
             read: after,
             notify_chat: true,
             notify_pm: true,
-            gone: kicked,
-            kicked,
+            gone: removal.is_some(),
+            removal,
             kick_notice: None,
             last_activity: std::time::Instant::now(),
             busy: false,
@@ -208,7 +215,7 @@ fn owned(ctx: &Ctx, room: &party::Room) -> Result<usize, String> {
         .iter()
         .position(|seat| {
             seat.id == id
-                && (!seat.gone || seat.kicked)
+                && (!seat.gone || seat.removal.is_some())
                 && seat.peer == ctx.peer()
                 && seat.delivery.is_some()
         })
@@ -225,7 +232,7 @@ fn pending(ctx: &Ctx) -> Result<Out, String> {
         }
         seat.busy = active;
     }
-    if room.seats[at].kicked {
+    if room.seats[at].removal.is_some() {
         let events: Vec<Value> = room.seats[at]
             .kick_notice
             .iter()
@@ -239,18 +246,11 @@ fn pending(ctx: &Ctx) -> Result<Out, String> {
                 value
             })
             .collect();
-        return Ok(json!({"events":events,"kicked":true,"through":room.next_id-1}).into());
+        return Ok(json!({"events":events,"kicked":room.seats[at].removal == Some(Removal::Kicked),"left":room.seats[at].removal == Some(Removal::Left),"through":room.next_id-1}).into());
     }
-    advance(&mut room, at);
+    advance(&mut room, at)?;
     let seat = &room.seats[at];
     let cursor = seat.delivery.as_ref().unwrap();
-    if room
-        .events
-        .front()
-        .is_some_and(|event| event.id > cursor.after + 1)
-    {
-        return Err("delivery queue exceeded retained history; reconnect with a new cursor".into());
-    }
     let events: Vec<Value> = room
         .events
         .iter()
@@ -280,9 +280,16 @@ fn pending(ctx: &Ctx) -> Result<Out, String> {
 
 /// Move a seat's delivery cursor past events that need no delivery, so a quiet receiver does not fall
 /// behind the retained room history while others talk.
-fn advance(room: &mut party::Room, at: usize) -> u64 {
+fn advance(room: &mut party::Room, at: usize) -> Result<u64, String> {
     let seat = &room.seats[at];
     let cursor = seat.delivery.as_ref().unwrap();
+    if room
+        .events
+        .front()
+        .is_some_and(|event| event.id > cursor.after + 1)
+    {
+        return Err("delivery queue exceeded retained history; reconnect with a new cursor".into());
+    }
     let after = room
         .events
         .iter()
@@ -302,7 +309,7 @@ fn advance(room: &mut party::Room, at: usize) -> u64 {
     let cursor = room.seats[at].delivery.as_mut().unwrap();
     cursor.after = after;
     cursor.accepted.retain(|id| *id > after);
-    after
+    Ok(after)
 }
 
 fn ack(ctx: &Ctx) -> Result<Out, String> {
@@ -316,7 +323,7 @@ fn ack(ctx: &Ctx) -> Result<Out, String> {
     if ids.iter().any(|id| *id >= room.next_id) {
         return Err("unknown event id".into());
     }
-    if room.seats[at].kicked {
+    if room.seats[at].removal.is_some() {
         if room.seats[at]
             .kick_notice
             .as_ref()
@@ -335,15 +342,15 @@ fn ack(ctx: &Ctx) -> Result<Out, String> {
         .accepted
         .extend(ids);
     // Advance only across events which no longer need delivery. Urgent messages may pass normal ones.
-    let after = advance(&mut room, at);
+    let after = advance(&mut room, at)?;
     Ok(json!({"after": after}).into())
 }
 
 fn detach(ctx: &Ctx) -> Result<Out, String> {
     let mut room = party::room();
     let at = owned(ctx, &room)?;
-    if room.seats[at].kicked {
-        room.seats[at].kicked = false;
+    if room.seats[at].removal.is_some() {
+        room.seats[at].removal = None;
         room.seats[at].kick_notice = None;
         return Ok(json!({}).into());
     }

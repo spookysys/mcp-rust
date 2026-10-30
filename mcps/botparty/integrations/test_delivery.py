@@ -187,6 +187,36 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(party.names[-1], None)
         self.assertEqual(bridge.seats, {"session": 4})
 
+class ReceiverIsolationTests(unittest.TestCase):
+    def test_receiver_failures_do_not_block_healthy_receivers(self):
+        for failed_operation in ('attach', 'pending', 'deliver', 'ack'):
+            with self.subTest(operation=failed_operation):
+                class Party:
+                    def tool(self, operation, **args):
+                        bad = args.get('session_id') == 'bad' or args.get('me') == 1
+                        if bad and operation == failed_operation:
+                            raise RuntimeError('receiver failure')
+                        if operation == 'attach':
+                            return {'seat': 1 if bad else 2}
+                        if operation == 'pending':
+                            return {'events': [event(args['me'], 'normal')]}
+                        return {'after': 2}
+                class Native:
+                    harness = 'synthetic'
+                    attempted = []
+                    def sessions(self):
+                        return {'bad': {'status': 'idle'}, 'healthy': {'status': 'idle'}}
+                    def deliver(self, session, seat, events, status):
+                        self.attempted.append(session)
+                        if session == 'bad' and failed_operation == 'deliver':
+                            raise RuntimeError('receiver failure')
+                        return [events[0]['id']]
+                native = Native()
+                bridge = Bridge(Party(), native)
+                for _ in range(3):
+                    bridge.poll()
+                self.assertEqual(native.attempted.count('healthy'), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

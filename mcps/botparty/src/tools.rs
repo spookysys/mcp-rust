@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use mcp::{Ctx, Hints, Out, Tool, Value, json};
 use net::Stamp;
 
-use crate::party::{self, Actor, Event, Kind, Priority, Room, Seat};
+use crate::party::{self, Actor, Event, Kind, Priority, Removal, Room, Seat};
 
 /// The schema of a tool that takes `me` and its own arguments besides.
 fn schema(properties: Value, required: &[&str]) -> Value {
@@ -185,8 +185,8 @@ fn join_session(
     automatic: bool,
 ) -> Result<Out, String> {
     let mut room = party::room();
-    if automatic && party::was_kicked(&room, &harness, session_id.as_deref()) {
-        return Err("This session was kicked. Call join explicitly to return.".into());
+    if automatic && party::removal(&room, &harness, session_id.as_deref()).is_some() {
+        return Err("This session left or was kicked. Call join explicitly to return.".into());
     }
     let mut pushes = party::sweep(&mut room);
     // Taken before this call writes anything, so a seat's own join or name change is not echoed back
@@ -198,7 +198,7 @@ fn join_session(
         None
     };
     let existing = room.seats.iter().position(|seat| {
-        (!seat.gone || seat.kicked)
+        (!seat.gone || (seat.removal.is_some() && (seat.peer.alive() || me.is_some())))
             && seat.harness == harness
             && match me {
                 Some(id) => {
@@ -214,12 +214,16 @@ fn join_session(
             }
     });
     if me.is_some() && existing.is_none() {
-        return Err("no active or kicked seat matches this harness, me, and session_id".into());
+        return Err(
+            "no active or explicitly departed seat matches this harness, me, and session_id".into(),
+        );
     }
     if existing.is_none()
         && session_id.is_none()
         && room.seats.iter().any(|seat| {
-            (!seat.gone || seat.kicked) && seat.harness == harness && seat.session_id.is_some()
+            (!seat.gone || seat.removal.is_some())
+                && seat.harness == harness
+                && seat.session_id.is_some()
         })
     {
         return Err(format!(
@@ -250,12 +254,16 @@ fn join_session(
             room.seats[old].gone = true;
             pushes.extend(party::announce(&room, &event, 0));
         }
-        let rejoined = room.seats[at].kicked;
+        let rejoined = room.seats[at].removal.is_some();
         if rejoined {
             let mut actor = room.seats[at].actor();
             actor.name = name.clone().or(actor.name);
             let event = party::push(&mut room, Kind::Join, actor, None, String::new())?;
             room.seats[at].gone = false;
+            room.seats[at].read = event.id;
+            if let Some(cursor) = &mut room.seats[at].delivery {
+                cursor.restart(event.id);
+            }
             pushes.extend(party::announce(&room, &event, id));
         } else if let Some(name) = &name
             && room.seats[at].name.as_ref() != Some(name)
@@ -268,7 +276,7 @@ fn join_session(
         if name.is_some() {
             seat.name = name;
         }
-        seat.kicked = false;
+        seat.removal = None;
         seat.kick_notice = None;
         seat.last_activity = Instant::now();
         if seat.peer != peer && !seat.aliases.contains(&peer) {
@@ -296,10 +304,14 @@ fn join_session(
     let remembered = party::remembered(&room, &harness, session_id.as_deref());
     let name = name.or_else(|| remembered.as_ref().and_then(|(_, name)| name.clone()));
 
-    let existing = room
-        .seats
-        .iter()
-        .position(|seat| !seat.gone && seat.peer == peer);
+    let existing = room.seats.iter().position(|seat| {
+        !seat.gone
+            && seat.peer == peer
+            && seat.session_id.is_none()
+            && seat.harness == harness
+            && seat.delivery.is_none()
+            && remembered.is_none()
+    });
     let id;
     if let Some(at) = existing {
         if room.seats[at].name_from_harness {
@@ -309,18 +321,14 @@ fn join_session(
             );
         }
         id = room.seats[at].id;
-        room.seats[at].session_id = session_id;
-        if room.seats[at].name != name || room.seats[at].harness != harness {
-            let actor = room.seats[at].actor();
-            let event = party::push(
-                &mut room,
-                Kind::Name,
-                actor,
-                None,
-                name.clone().unwrap_or_else(|| harness.clone()),
-            )?;
+        if session_id.is_some() || room.seats[at].name != name {
+            let mut actor = room.seats[at].actor();
+            actor.session_id = session_id.clone();
+            actor.name = name.clone();
+            let event = party::push(&mut room, Kind::Join, actor, None, String::new())?;
             pushes.extend(party::announce(&room, &event, id));
         }
+        room.seats[at].session_id = session_id;
         room.seats[at].last_activity = Instant::now();
         room.seats[at].harness = harness.clone();
         room.seats[at].name = name.clone();
@@ -357,7 +365,7 @@ fn join_session(
             seat.joined = net::tz::format(Stamp::now());
             seat.read = event.id;
             seat.gone = false;
-            seat.kicked = false;
+            seat.removal = None;
             seat.kick_notice = None;
             seat.last_activity = std::time::Instant::now();
             seat.busy = false;
@@ -376,7 +384,7 @@ fn join_session(
                 notify_chat: true,
                 notify_pm: true,
                 gone: false,
-                kicked: false,
+                removal: None,
                 kick_notice: None,
                 last_activity: std::time::Instant::now(),
                 busy: false,
@@ -688,8 +696,9 @@ fn leave(ctx: &Ctx) -> Result<Out, String> {
     let mut pushes = party::sweep(&mut room);
     let at = present(&room, me)?;
     let actor = room.seats[at].actor();
-    let event = party::push(&mut room, Kind::Leave, actor, None, String::new())?;
+    let event = party::push(&mut room, Kind::Leave, actor, None, "left".into())?;
     room.seats[at].gone = true;
+    room.seats[at].removal = Some(Removal::Left);
     pushes.extend(party::announce(&room, &event, me));
     drop(room);
 
@@ -910,10 +919,10 @@ fn kick_inactive(ctx: &Ctx) -> Result<Out, String> {
     let mut kicked = Vec::new();
     for at in targets {
         let id = room.seats[at].id;
-        if let Some(selected) = ctx.args.get("seats").and_then(Value::as_array) {
-            if !selected.iter().any(|value| value.as_u64() == Some(id)) {
-                continue;
-            }
+        if let Some(selected) = ctx.args.get("seats").and_then(Value::as_array)
+            && !selected.iter().any(|value| value.as_u64() == Some(id))
+        {
+            continue;
         }
         let actor = room.seats[at].actor();
         let event = party::push(&mut room, Kind::Leave, actor, None, "kicked".into())?;
@@ -934,7 +943,7 @@ fn kick_inactive(ctx: &Ctx) -> Result<Out, String> {
         )?;
         pushes.push(party::kick_notice(&room.seats[at], &notice));
         room.seats[at].kick_notice = Some(notice);
-        room.seats[at].kicked = true;
+        room.seats[at].removal = Some(Removal::Kicked);
         kicked.push(room.seats[at].id);
         room.seats[at].gone = true;
         pushes.extend(party::announce(&room, &event, 0));

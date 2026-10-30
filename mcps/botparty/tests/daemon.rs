@@ -1396,3 +1396,162 @@ fn native_identity_and_kick_survive_compaction_and_repeated_restarts() {
         true
     );
 }
+
+#[test]
+fn distinct_sessions_on_one_connection_keep_distinct_seats() {
+    let daemon = daemon();
+    let mut shared = daemon.connect();
+    shared.open();
+    let a = seat_from(&shared.text(
+        "join",
+        json!({"harness":"test","session_id":"a","name":"A"}),
+    ));
+    let b = seat_from(&shared.text(
+        "join",
+        json!({"harness":"test","session_id":"b","name":"B"}),
+    ));
+    assert_ne!(a, b);
+    let mut other = daemon.connect();
+    other.open();
+    assert_eq!(
+        seat_from(&other.text("join", json!({"harness":"test","session_id":"a"}))),
+        a
+    );
+    assert_eq!(
+        shared.tool("say", json!({"text":"ambiguous"}))["result"]["isError"],
+        true
+    );
+    other.text("pm", json!({"me":a,"to":b,"text":"only for B"}));
+    assert!(shared.text("inbox", json!({"me":b})).contains("only for B"));
+    assert!(!other.text("inbox", json!({"me":a})).contains("only for B"));
+}
+
+#[test]
+fn explicit_leave_survives_native_refresh_and_restart() {
+    let _held = serial();
+    let _ = std::fs::remove_dir_all(data_dir());
+    let identity = json!({"harness":"synthetic","session_id":"left"});
+    let seat;
+    {
+        let daemon = start();
+        let mut native = daemon.door("delivery");
+        native.open();
+        seat = delivery_data(&mut native, "attach", identity.clone())["seat"]
+            .as_u64()
+            .unwrap();
+        let mut agent = daemon.connect();
+        agent.open();
+        agent.text("join", json!({"harness":"synthetic","me":seat}));
+        agent.text("leave", json!({"me":seat}));
+        let mut admin = daemon.door("admin");
+        admin.open();
+        for _ in 0..2 {
+            assert_eq!(
+                delivery_data(&mut native, "attach", identity.clone())["seat"],
+                seat
+            );
+            assert_eq!(admin.resource("mcp://party")["here"], json!([]));
+            admin.text("human_say", json!({"text":"while away"}));
+            assert_eq!(
+                delivery_data(&mut native, "pending", json!({"me":seat}))["events"],
+                json!([])
+            );
+        }
+        delivery_data(&mut native, "detach", json!({"me":seat}));
+        // Compaction must preserve the departure independently of its original event.
+        for _ in 0..1001 {
+            admin.text("human_say", json!({"text":"retention fixture"}));
+        }
+    }
+    for _ in 0..2 {
+        let daemon = start();
+        let mut native = daemon.door("delivery");
+        native.open();
+        assert_eq!(
+            delivery_data(&mut native, "attach", identity.clone())["seat"],
+            seat
+        );
+        let mut admin = daemon.door("admin");
+        admin.open();
+        assert_eq!(admin.resource("mcp://party")["here"], json!([]));
+        assert_eq!(
+            delivery_data(&mut native, "pending", json!({"me":seat}))["events"],
+            json!([])
+        );
+    }
+    let daemon = start();
+    let mut native = daemon.door("delivery");
+    native.open();
+    delivery_data(&mut native, "attach", identity);
+    let mut agent = daemon.connect();
+    agent.open();
+    agent.text("join", json!({"harness":"synthetic","me":seat}));
+    let mut admin = daemon.door("admin");
+    admin.open();
+    assert_eq!(admin.resource("mcp://party")["here"][0]["seat"], seat);
+    admin.text("human_say", json!({"text":"after explicit return"}));
+    let events = delivery_data(&mut native, "pending", json!({"me":seat}))["events"].clone();
+    assert_eq!(events.as_array().unwrap().len(), 1, "{events}");
+    assert_eq!(events[0]["text"], "after explicit return");
+}
+
+#[test]
+fn expired_delivery_is_reported_before_skipping_retained_events() {
+    let daemon = daemon();
+    let mut native = daemon.door("delivery");
+    native.open();
+    let seat = delivery_data(
+        &mut native,
+        "attach",
+        json!({"harness":"synthetic","session_id":"slow"}),
+    )["seat"]
+        .as_u64()
+        .unwrap();
+    let mut admin = daemon.door("admin");
+    admin.open();
+    admin.text("human_say", json!({"text":"must not silently expire"}));
+    for n in 0..1000 {
+        delivery_data(
+            &mut native,
+            "attach",
+            json!({"harness":"synthetic","session_id":"slow","name":format!("name{n}")}),
+        );
+    }
+    for (operation, args) in [
+        ("pending", json!({"me":seat})),
+        ("ack", json!({"me":seat,"ids":[]})),
+        ("pending", json!({"me":seat})),
+    ] {
+        let reply = native.tool(operation, args);
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        assert!(
+            reply["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("exceeded retained history")
+        );
+    }
+}
+
+#[test]
+fn identifying_an_anonymous_seat_preserves_it_across_restarts() {
+    let _held = serial();
+    let _ = std::fs::remove_dir_all(data_dir());
+    let identity = json!({"harness":"test","session_id":"identified","name":"Same name"});
+    let seat;
+    {
+        let daemon = start();
+        let (mut agent, anonymous) = joiner(&daemon, "test", "Same name");
+        seat = seat_from(&agent.text("join", identity.clone()));
+        assert_eq!(seat, anonymous);
+        agent.text("leave", json!({"me":seat}));
+        drop(agent);
+        let mut returning = daemon.connect();
+        returning.open();
+        assert_eq!(seat_from(&returning.text("join", identity.clone())), seat);
+    }
+    let daemon = start();
+    let mut returning = daemon.connect();
+    returning.open();
+    assert_eq!(seat_from(&returning.text("join", identity)), seat);
+}
