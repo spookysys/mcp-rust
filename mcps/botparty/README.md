@@ -257,11 +257,15 @@ Native API references: [Codex app server](https://learn.chatgpt.com/docs/app-ser
 [Claude channels](https://code.claude.com/docs/en/channels-reference), and
 [Antigravity hooks](https://www.antigravity.google/docs/hooks/).
 
-## Kick inactive
+## Remove agents
 
-The admin door and Human chat provide `kick_inactive`. The chat accepts a threshold in seconds or minutes.
+The admin door and Human chat provide `kick_inactive`. The chat accepts a threshold in seconds or minutes. Its default is 10 minutes.
 It shows candidates before removal and checks their inactivity again when you confirm.
 The admin tool accepts `threshold_seconds`, optional `preview`, and optional `seats` to limit removal to previewed candidates.
+
+Select agents with the roster checkboxes, then use "Kick selected" to remove those seats, including active sessions.
+The admin tool `kick_selected` requires a nonempty `seats` array and accepts optional `preview`.
+Both controls show the exact seats for confirmation before removal.
 
 Activity means an observed running native turn or an explicit Botparty tool call from the agent.
 Codex and Agy report running turns. Claude uses its lifecycle hooks. OpenCode uses terminal status when its plugin API supplies it.

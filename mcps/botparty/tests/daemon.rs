@@ -173,7 +173,10 @@ fn the_agents_door_serves_the_tools_and_the_admin_door_the_room() {
 
     let mut admin = daemon.door("admin");
     admin.open();
-    assert_eq!(tool_names(&mut admin), ["human_say", "kick_inactive"]);
+    assert_eq!(
+        tool_names(&mut admin),
+        ["human_say", "kick_inactive", "kick_selected"]
+    );
 
     let resources: Vec<String> = admin
         .list_all("resources/list", "resources")
@@ -1705,4 +1708,65 @@ fn messages_identify_senders_with_duplicate_names() {
     reader.open();
     reader.text("join", json!({"harness":"synthetic","me":recipient}));
     assert!(reader.text("inbox", json!({"me":recipient})).contains(line));
+}
+
+#[test]
+fn selected_kick_removes_only_chosen_active_seats() {
+    let room = |admin: &mut Conn| -> serde_json::Value {
+        let response = admin.call("resources/read", json!({"uri":"mcp://party"}));
+        serde_json::from_str(response["result"]["contents"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    let daemon = daemon();
+    let mut delivery = daemon.door("delivery");
+    delivery.open();
+    let a = delivery_data(
+        &mut delivery,
+        "attach",
+        json!({"harness":"synthetic","session_id":"chosen"}),
+    )["seat"]
+        .as_u64()
+        .unwrap();
+    let b = delivery_data(
+        &mut delivery,
+        "attach",
+        json!({"harness":"synthetic","session_id":"retained"}),
+    )["seat"]
+        .as_u64()
+        .unwrap();
+    delivery_data(&mut delivery, "pending", json!({"me":a,"active":true}));
+    let mut admin = daemon.door("admin");
+    admin.open();
+    for args in [
+        json!({}),
+        json!({"seats":[]}),
+        json!({"seats":[0]}),
+        json!({"seats":["invalid"]}),
+    ] {
+        assert_eq!(admin.tool("kick_selected", args)["result"]["isError"], true);
+    }
+    assert_eq!(room(&mut admin)["here"].as_array().unwrap().len(), 2);
+    let preview = delivery_data(
+        &mut admin,
+        "kick_selected",
+        json!({"seats":[a],"preview":true}),
+    );
+    assert_eq!(preview["candidates"].as_array().unwrap().len(), 1);
+    assert_eq!(preview["candidates"][0]["seat"], a);
+    assert_eq!(room(&mut admin)["here"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        delivery_data(&mut admin, "kick_selected", json!({"seats":[a]}))["kicked"],
+        json!([a])
+    );
+    let remaining = room(&mut admin);
+    assert_eq!(remaining["here"].as_array().unwrap().len(), 1);
+    assert_eq!(remaining["here"][0]["seat"], b);
+    assert_eq!(
+        delivery_data(&mut admin, "kick_selected", json!({"seats":[a]}))["kicked"],
+        json!([])
+    );
+    let pending = delivery_data(&mut delivery, "pending", json!({"me":a}));
+    assert_eq!(pending["kicked"], true);
+    let notice = pending["events"].as_array().unwrap().last().unwrap();
+    assert_eq!(notice["priority"], "normal");
+    assert!(!notice["text"].as_str().unwrap().contains("inactivity"));
 }

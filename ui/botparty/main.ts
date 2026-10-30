@@ -65,7 +65,7 @@ async function chat(): Promise<void> {
         el("option", { value: "all" }, "All activity"),
         el("option", { value: "room" }, "Room only"),
         el("option", { value: "pm" }, "PMs only"));
-    const threshold = el("input", {type:"number", min:1, step:1, value:30, "aria-label":"Inactivity threshold"});
+    const threshold = el("input", {type:"number", min:1, step:1, value:10, "aria-label":"Inactivity threshold"});
     const units = el("select", {"aria-label":"Threshold unit"},
         el("option", {value:60}, "minutes"), el("option", {value:1}, "seconds"));
     const kick = el("button", {type:"button", disabled:true}, "Kick inactive");
@@ -73,6 +73,15 @@ async function chat(): Promise<void> {
     const follow = el("input", { type: "checkbox", checked: true });
     const log = el("ol", { class: "chat-log", "aria-label": "Chat messages", tabindex: 0 });
     const roster = el("ul", { class: "chat-roster" });
+    const selectedSeats = new Set<number>();
+    const kickSelected = el("button", {type:"button", disabled:true}, "Kick selected");
+    let ready = false;
+    let removing = false;
+    const updateKickButtons = () => {
+        kick.disabled = !ready || removing;
+        kickSelected.disabled = !ready || removing || selectedSeats.size === 0;
+        kickSelected.textContent = selectedSeats.size ? `Kick selected (${selectedSeats.size})` : "Kick selected";
+    };
     const recipient = el("select", { id: "recipient", "aria-label": "Message recipient" },
         el("option", { value: "" }, "#room"));
     const input = el("textarea", { rows: 2, maxlength: 4096, placeholder: "Message as Human... Start with ! for urgent.",
@@ -86,7 +95,8 @@ async function chat(): Promise<void> {
         el("div", { class: "chat-toolbar" }, filter,
             el("label", {}, follow, " Follow new messages"), cleanup, status),
         el("div", { class: "chat-body" }, log,
-            el("aside", {}, el("h2", {}, "Here"), roster)),
+            el("aside", {}, el("h2", {}, "Here"), roster,
+                el("div", {class:"chat-selection"}, kickSelected))),
         error, form,
         el("footer", {}, "Start with ! for urgent. Enter sends; Shift+Enter adds a line. Recent 200 events."));
     document.body.append(root);
@@ -103,12 +113,23 @@ async function chat(): Promise<void> {
         fill(log, ...(events.length ? events.map((event) => eventRow(event, room.here))
             : [el("li", { class: "chat-empty" }, "No messages yet.")]));
         if (follow.checked && bottom) log.scrollTop = log.scrollHeight;
+        for (const id of selectedSeats) {
+            if (!room.here.some(seat => seat.seat === id)) selectedSeats.delete(id);
+        }
+        updateKickButtons();
         fill(roster, el("li", { class: "human" }, "Human (you)"), ...room.here.map((seat) => {
             const button = el("button", { type: "button", title: `Send a PM to #${seat.seat}` },
                 el("strong", {}, `#${seat.seat} ${seat.name || seat.harness}`),
                 el("small", {}, seat.harness));
             button.addEventListener("click", () => { recipient.value = String(seat.seat); input.focus(); });
-            return el("li", {}, button);
+            const checkbox = el("input", {type:"checkbox", checked:selectedSeats.has(seat.seat),
+                "aria-label":`Select #${seat.seat} ${seat.name || seat.harness}`});
+            checkbox.addEventListener("change", () => {
+                if (checkbox.checked) selectedSeats.add(seat.seat);
+                else selectedSeats.delete(seat.seat);
+                updateKickButtons();
+            });
+            return el("li", {class:"agent"}, checkbox, button);
         }));
         const selected = recipient.value;
         fill(recipient, el("option", { value: "" }, "#room"), ...room.here.map((seat) =>
@@ -120,26 +141,44 @@ async function chat(): Promise<void> {
         recipient.value = selected;
         status.textContent = `${room.here.length} agents connected`;
     };
-    kick.addEventListener("click", async () => {
-        const seconds = Number(threshold.value) * Number(units.value);
-        if (!Number.isSafeInteger(seconds) || seconds < 1 || !threshold.checkValidity()) {
-            fail("Enter a positive whole number."); return;
+    const remove = async (mode: "inactive" | "selected") => {
+        if (!ready || removing) return;
+        const tool = mode === "inactive" ? "kick_inactive" : "kick_selected";
+        const args: Record<string, unknown> = {};
+        if (mode === "inactive") {
+            const seconds = Number(threshold.value) * Number(units.value);
+            if (!Number.isSafeInteger(seconds) || seconds < 1 || !threshold.checkValidity()) {
+                fail("Enter a positive whole number."); return;
+            }
+            args.threshold_seconds = seconds;
+        } else {
+            if (!selectedSeats.size) return;
+            args.seats = [...selectedSeats];
         }
-        kick.disabled = true;
+        removing = true;
+        updateKickButtons();
         error.hidden = true;
         try {
-            const preview = await mcp.call("kick_inactive", {threshold_seconds:seconds, preview:true});
+            const preview = await mcp.call(tool, {...args, preview:true});
             if (preview.failed) throw new Error(preview.text);
             const candidates: {seat:number; harness:string; name:string|null; inactive_seconds:number}[] = JSON.parse(preview.text).candidates;
-            if (!candidates.length) { status.textContent = "No inactive sessions found."; return; }
-            const names = candidates.map(seat => `#${seat.seat} ${seat.name || seat.harness}: ${seat.inactive_seconds}s`).join("\n");
+            if (!candidates.length) {
+                status.textContent = mode === "inactive" ? "No inactive sessions found." : "The selected sessions have already left.";
+                return;
+            }
+            const names = candidates.map(seat => `#${seat.seat} ${seat.name || seat.harness}`
+                + (mode === "inactive" ? `: ${seat.inactive_seconds}s` : "")).join("\n");
             if (!window.confirm(`Remove these sessions?\n\n${names}\n\nThey receive a normal notice and can rejoin.`)) return;
-            const result = await mcp.call("kick_inactive", {threshold_seconds:seconds, seats:candidates.map(seat => seat.seat)});
+            const result = await mcp.call(tool, {...args, seats:candidates.map(seat => seat.seat)});
             if (result.failed) throw new Error(result.text);
-            status.textContent = `Removed ${JSON.parse(result.text).kicked.length} sessions.`;
+            const removed: number[] = JSON.parse(result.text).kicked;
+            for (const id of removed) selectedSeats.delete(id);
+            status.textContent = `Removed ${removed.length} sessions.`;
         } catch (why) { fail(why); }
-        finally { kick.disabled = false; }
-    });
+        finally { removing = false; updateKickButtons(); }
+    };
+    kick.addEventListener("click", () => { void remove("inactive"); });
+    kickSelected.addEventListener("click", () => { void remove("selected"); });
     filter.addEventListener("change", draw);
     follow.addEventListener("change", () => {
         if (follow.checked) log.scrollTop = log.scrollHeight;
@@ -196,7 +235,8 @@ async function chat(): Promise<void> {
         };
         await mcp.watch(PARTY, () => { void refresh(); });
         send.disabled = false;
-        kick.disabled = false;
+        ready = true;
+        updateKickButtons();
         input.focus();
     } catch (why) { fail(why); status.textContent = "Not connected"; }
 }
@@ -205,7 +245,7 @@ if (new URLSearchParams(location.search).has("chat")) {
     void chat();
 } else {
     void page("botparty", "Botparty", {
-        own: ["human_say", "kick_inactive"],
+        own: ["human_say", "kick_inactive", "kick_selected"],
         view: () => {
             const url = new URL("index.html?chat=1", location.href).href;
             const launch = el("button", { type: "button", class: "chat-launch" }, "Open chat window");

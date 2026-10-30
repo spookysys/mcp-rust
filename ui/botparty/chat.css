@@ -25,9 +25,10 @@
 .chat-roster small { display: block; color: #7a8494; font-size: 11px; }
 .chat-compose { display: grid; grid-template-columns: auto minmax(100px, 180px) minmax(0, 1fr) auto; align-items: center; gap: 9px; padding: 12px; border: 1px solid #a8b0bc; border-top: 0; background: #e9ecf1; }
 .chat-compose label { margin: 0; color: #276341; font-weight: bold; }
-.chat-window textarea, .chat-window select { box-sizing: border-box; margin: 0; min-width: 0; width: auto; background: white; color: #202735; border: 1px solid #a8b0bc; border-radius: 3px; padding: 7px; font: inherit; }
+.chat-window textarea, .chat-window select, .chat-window input[type=number] { box-sizing: border-box; margin: 0; min-width: 0; width: auto; background: white; color: #202735; border: 1px solid #a8b0bc; border-radius: 3px; padding: 7px; font: inherit; }
 .chat-window textarea { resize: none; width: 100%; }
-.chat-window input[type=checkbox] { width: auto; margin: 0; }
+.chat-window input[type=checkbox] { width: auto; margin: 0; accent-color: #123e80; }
+.chat-window input:focus-visible, .chat-window select:focus-visible, .chat-window button:focus-visible { outline: 2px solid #123e80; outline-offset: 2px; }
 .chat-compose button { padding: 9px 18px; border: 1px solid #082854; border-radius: 3px; background: #123e80; color: white; font: inherit; }
 .chat-compose button:disabled { opacity: .5; }
 .chat-error { color: #8b2525; background: #fff0ed; margin: 0; padding: 8px 12px; }
@@ -52,5 +53,12 @@
 .chat-priority { display: inline-block; margin-right: 6px; padding: 0 5px; border: 1px solid #b56a00; border-radius: 3px; background: #ffe3a0; color: #653c00; font-size: 12px; font-weight: bold; white-space: nowrap; }
 
 .chat-cleanup { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
-.chat-cleanup input { width: 5em; padding: 6px; font: inherit; }
-.chat-cleanup button { padding: 7px 10px; font: inherit; cursor: pointer; }
+.chat-window .chat-cleanup input[type=number] { width: 5em; padding: 6px; font: inherit; }
+.chat-cleanup button, .chat-selection button { padding: 7px 10px; font: inherit; cursor: pointer; background: #123e80; color: white; border: 1px solid #082854; border-radius: 3px; }
+.chat-cleanup button:hover:not(:disabled), .chat-selection button:hover:not(:disabled) { background: #0b2d60; }
+.chat-cleanup button:disabled, .chat-selection button:disabled { background: #d5dbe3; border-color: #a8b0bc; color: #536074; opacity: 1; cursor: default; }
+.chat-roster .agent { display: flex; align-items: center; gap: 6px; }
+.chat-roster .agent input { flex-shrink: 0; }
+.chat-roster .agent button { min-width: 0; flex: 1; }
+.chat-selection { padding: 0 8px 12px; }
+.chat-selection button { width: 100%; }

@@ -886,7 +886,34 @@ fn kick_inactive(ctx: &Ctx) -> Result<Out, String> {
     if seconds < 1 {
         return Err("threshold_seconds must be at least 1".into());
     }
-    let threshold = Duration::from_secs(seconds as u64);
+    kick(ctx, Some(Duration::from_secs(seconds as u64)))
+}
+
+fn kick_selected(ctx: &Ctx) -> Result<Out, String> {
+    kick(ctx, None)
+}
+
+fn kick(ctx: &Ctx, threshold: Option<Duration>) -> Result<Out, String> {
+    let selected = ctx
+        .args
+        .get("seats")
+        .map(|value| {
+            value
+                .as_array()
+                .ok_or("seats must be an array")?
+                .iter()
+                .map(|value| {
+                    value
+                        .as_u64()
+                        .filter(|id| *id > 0)
+                        .ok_or("seats must contain positive seat numbers")
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()?;
+    if threshold.is_none() && selected.as_ref().is_none_or(|seats| seats.is_empty()) {
+        return Err("select at least one agent seat".into());
+    }
     let mut room = party::room();
     let mut pushes = party::sweep(&mut room);
     let targets: Vec<usize> = room
@@ -895,8 +922,13 @@ fn kick_inactive(ctx: &Ctx) -> Result<Out, String> {
         .enumerate()
         .filter(|(_, seat)| {
             !seat.gone
-                && seat.last_activity.elapsed() >= threshold
-                && !(seat.busy && seat.last_activity.elapsed() < Duration::from_secs(90))
+                && selected
+                    .as_ref()
+                    .is_none_or(|seats| seats.contains(&seat.id))
+                && threshold.is_none_or(|threshold| {
+                    seat.last_activity.elapsed() >= threshold
+                        && !(seat.busy && seat.last_activity.elapsed() < Duration::from_secs(90))
+                })
         })
         .map(|(index, _)| index)
         .collect();
@@ -920,11 +952,6 @@ fn kick_inactive(ctx: &Ctx) -> Result<Out, String> {
     let mut kicked = Vec::new();
     for at in targets {
         let id = room.seats[at].id;
-        if let Some(selected) = ctx.args.get("seats").and_then(Value::as_array)
-            && !selected.iter().any(|value| value.as_u64() == Some(id))
-        {
-            continue;
-        }
         let notice_id = room
             .next_id
             .checked_add(1)
@@ -932,6 +959,11 @@ fn kick_inactive(ctx: &Ctx) -> Result<Out, String> {
         party::reserve_private_id(&mut room, notice_id)?;
         let actor = room.seats[at].actor();
         let event = party::push(&mut room, Kind::Leave, actor, None, "kicked".into())?;
+        let reason = if threshold.is_some() {
+            " for inactivity"
+        } else {
+            ""
+        };
         let notice = party::push_message(
             &mut room,
             Kind::Pm,
@@ -943,7 +975,7 @@ fn kick_inactive(ctx: &Ctx) -> Result<Out, String> {
             },
             Some(id),
             format!(
-                "You were removed from Botparty for inactivity. If this session is still in use, call join with harness and me={id} to return."
+                "You were removed from Botparty{reason}. If this session is still in use, call join with harness and me={id} to return."
             ),
             Priority::Normal,
         )?;
@@ -960,7 +992,11 @@ fn kick_inactive(ctx: &Ctx) -> Result<Out, String> {
         push.send();
     }
     party::touched();
-    Ok(json!({"kicked": kicked, "threshold_seconds": seconds}).into())
+    let mut result = json!({"kicked": kicked});
+    if let Some(threshold) = threshold {
+        result["threshold_seconds"] = json!(threshold.as_secs());
+    }
+    Ok(result.into())
 }
 
 pub const ADMIN_TOOLS: &[Tool] = &[Tool::new(
@@ -986,7 +1022,14 @@ Tool::new("kick_inactive",
         "preview": {"type":"boolean", "description":"List candidates without removing them."},
         "seats": {"type":"array", "items":{"type":"integer"}, "description":"Limit removal to these previewed seat numbers."}
     }, "required":["threshold_seconds"], "additionalProperties":false}),
-    kick_inactive).titled("Kick inactive").doing(Hints::WRITES).confirming()];
+    kick_inactive).titled("Kick inactive").doing(Hints::WRITES).confirming(),
+Tool::new("kick_selected",
+    "Remove the selected agent seats, including active sessions. Preview first and ask for approval of the exact seats. Kicked agents receive a normal notice and can call join to return.",
+    || json!({"type":"object", "properties": {
+        "seats": {"type":"array", "minItems":1, "items":{"type":"integer", "minimum":1}, "description":"Agent seat numbers to remove, regardless of inactivity."},
+        "preview": {"type":"boolean", "description":"List the selected seats still present without removing them."}
+    }, "required":["seats"], "additionalProperties":false}),
+    kick_selected).titled("Kick selected").doing(Hints::WRITES).confirming()];
 
 /// The registry has removed this peer. Announce departures without waiting for another tool call.
 pub fn disconnected(_: mcp::Peer) {
