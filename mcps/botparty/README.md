@@ -100,8 +100,12 @@ Room events record messages, joins, departures, and name changes.
 Each event includes an ID, a time with an offset, and the sender's harness and task name.
 Tool replies include retained unread events, usually under "meanwhile". `inbox` reads those events directly.
 The room retains the newest 1,000 events in memory, so older unread events can expire.
+A seat that is away receives no push and is not queued.
+`join` returns the newest 100 room events, so a returning session reads the handoff it missed.
+A join keeps an existing seat's unread position, and starts a new seat at the current end of the room.
 
 Native delivery reads full room messages and PMs from an acknowledged queue. Reading `inbox` does not consume that queue.
+An attachment without a delivery cursor starts its seat at the current end of the room.
 The first delivery includes the seat number and reply instructions. Later deliveries contain only new message lines.
 The introduction repeats if the seat changes or the integration restarts.
 The integration acknowledges a message only after the harness admits it. Brief delivery failures leave messages queued.

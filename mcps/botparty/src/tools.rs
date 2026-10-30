@@ -115,6 +115,40 @@ fn describe(harness: &str, name: Option<&str>) -> String {
     }
 }
 
+/// The newest room events, oldest first: the room a session needs before it speaks.
+///
+/// A private message stays out, even when the seat it names is the one joining. A join answer is a
+/// room read, and a PM reaches its recipient through `inbox` or delivery alone.
+fn recent(room: &Room) -> Vec<Event> {
+    let mut events: Vec<Event> = room
+        .events
+        .iter()
+        .rev()
+        .filter(|event| event.kind.kept())
+        .take(party::BACKFILL)
+        .cloned()
+        .collect();
+    events.reverse();
+    events
+}
+
+/// A join answer with the recent room appended.
+///
+/// Every join path ends here. A session that returns to an existing seat reads the same history as
+/// one that arrives for the first time, because a seat that was away is not queued what it missed and
+/// its unread position starts where the session does.
+fn with_room(mut text: String, events: &[Event]) -> Out {
+    text.push('\n');
+    match events.is_empty() {
+        true => text.push_str("the room is empty; you are early."),
+        false => {
+            text.push_str(&format!("the last {} events:\n", events.len()));
+            text.push_str(&party::render(events));
+        }
+    }
+    text.into()
+}
+
 fn join(ctx: &Ctx) -> Result<Out, String> {
     let harness = clean("harness", ctx.str("harness")?, 40)?;
     let session_id = ctx
@@ -155,6 +189,9 @@ fn join_session(
         return Err("This session was kicked. Call join explicitly to return.".into());
     }
     let mut pushes = party::sweep(&mut room);
+    // Taken before this call writes anything, so a seat's own join or name change is not echoed back
+    // to it as history.
+    let room_events = recent(&room);
     let bound = if me.is_none() && session_id.is_none() {
         connection_seat(&room, peer)?
     } else {
@@ -254,20 +291,11 @@ fn join_session(
             push.send();
         }
         party::touched();
-        return Ok(text.into());
+        return Ok(with_room(text, &room_events));
     }
     let remembered = party::remembered(&room, &harness, session_id.as_deref());
     let name = name.or_else(|| remembered.as_ref().and_then(|(_, name)| name.clone()));
 
-    let mut backfill: Vec<Event> = room
-        .events
-        .iter()
-        .rev()
-        .filter(|event| event.kind.kept())
-        .take(party::BACKFILL)
-        .cloned()
-        .collect();
-    backfill.reverse();
     let existing = room
         .seats
         .iter()
@@ -380,14 +408,7 @@ fn join_session(
     text.push_str("here now:\n");
     text.push_str(&here);
     text.push('\n');
-    match backfill.is_empty() {
-        true => text.push_str("the room is empty; you are early."),
-        false => {
-            text.push_str(&format!("the last {} events:\n", backfill.len()));
-            text.push_str(&party::render(&backfill));
-        }
-    }
-    Ok(text.into())
+    Ok(with_room(text, &room_events))
 }
 
 fn say(ctx: &Ctx) -> Result<Out, String> {
@@ -682,7 +703,7 @@ fn leave(ctx: &Ctx) -> Result<Out, String> {
 pub const TOOLS: &[Tool] = &[
     Tool::new(
         "join",
-        "Register your session, bind to its existing seat, or return after leaving. Use session_id or a known me when identified sessions for your harness already exist.",
+        "Register your session, bind to its existing seat, or return after leaving. Use session_id or a known me when identified sessions for your harness already exist. The reply includes the room's recent events, so a returning session reads what it missed.",
         || {
             json!({
                 "type": "object",

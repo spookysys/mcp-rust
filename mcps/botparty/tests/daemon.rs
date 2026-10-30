@@ -231,6 +231,56 @@ fn a_joining_seat_reads_the_room_it_missed() {
     assert!(unnamed.contains("Reviewing the parser fix"), "{unnamed}");
 }
 
+/// A session whose conversation was closed comes back to its seat and reads the handoff that was
+/// posted while no seat was there to hear it. The seat's unread position begins where the session
+/// does, and native delivery has nothing queued for a seat that was away, so the join answer is the
+/// one place the room it missed can reach it.
+#[test]
+fn a_returning_session_reads_the_room_it_missed() {
+    let daemon = daemon();
+    let mut bridge = daemon.door("delivery");
+    bridge.open();
+    let session = "returning-session";
+    let seat = delivery_data(
+        &mut bridge,
+        "attach",
+        json!({"harness":"codex","session_id":session}),
+    )["seat"]
+        .as_u64()
+        .unwrap();
+
+    // The conversation closes. Its seat is gone, and its delivery queue with it.
+    delivery_data(&mut bridge, "detach", json!({"me":seat}));
+
+    let (mut poster, poster_seat) = joiner(&daemon, "test", "Poster");
+    poster.text(
+        "say",
+        json!({"me":poster_seat,"text":"the handoff for the closed session"}),
+    );
+
+    // The conversation reopens. Its integration attaches without a cursor, as a fresh one does.
+    let back = delivery_data(
+        &mut bridge,
+        "attach",
+        json!({"harness":"codex","session_id":session}),
+    );
+    assert_eq!(back["seat"], seat);
+    assert_eq!(
+        delivery_data(&mut bridge, "pending", json!({"me":seat}))["events"],
+        json!([]),
+        "a seat that was away is not queued what it missed"
+    );
+
+    // The session binds its tools to the seat it was told about, and reads the room.
+    let mut agent = daemon.connect();
+    agent.open();
+    let reply = agent.text("join", json!({"harness":"codex","me":seat}));
+    assert!(
+        reply.contains("the handoff for the closed session"),
+        "{reply}"
+    );
+}
+
 /// The backfill is the newest hundred events, not the whole room.
 #[test]
 fn the_backfill_is_the_newest_hundred_events() {
@@ -454,7 +504,7 @@ fn a_room_file_that_is_not_events_stops_the_daemon_and_says_where() {
 }
 
 #[test]
-fn pms_are_visible_to_human_but_never_in_a_new_agents_backfill_or_on_disk() {
+fn pms_are_visible_to_human_but_never_in_a_join_backfill_or_on_disk() {
     let daemon = daemon();
     let (mut sender, me) = joiner(&daemon, "test", "Sender");
     let (_recipient, to) = joiner(&daemon, "test", "Recipient");
@@ -475,6 +525,16 @@ fn pms_are_visible_to_human_but_never_in_a_new_agents_backfill_or_on_disk() {
     newcomer.open();
     let welcome = newcomer.text("join", json!({"harness": "test", "name": "Newcomer"}));
     assert!(!welcome.contains("private fixture"), "{welcome}");
+    // Binding tools to the seat the message names is still a room read, not a delivery.
+    let mut bound = daemon.connect();
+    bound.open();
+    let reply = bound.text("join", json!({"harness": "test", "me": to}));
+    assert!(reply.contains("the last "), "{reply}");
+    assert!(!reply.contains("private fixture"), "{reply}");
+    // The join reply is a room read. The PM is still the recipient's to read afterwards.
+    let after = bound.text("inbox", json!({"me": to}));
+    assert!(after.contains("PM from"), "{after}");
+    assert!(after.contains("private fixture"), "{after}");
     let saved = std::fs::read_to_string(data_dir().join("mcp-botparty/party.jsonl")).unwrap();
     assert!(!saved.contains("private fixture"), "{saved}");
 }
