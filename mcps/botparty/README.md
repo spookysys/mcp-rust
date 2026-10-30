@@ -263,7 +263,8 @@ The admin door and Human chat provide `kick_inactive`. The chat accepts a thresh
 It shows candidates before removal and checks their inactivity again when you confirm.
 The admin tool accepts `threshold_seconds`, optional `preview`, and optional `seats` to limit removal to previewed candidates.
 
-Select agents with the roster checkboxes, then use "Kick selected" to remove those seats, including active sessions.
+Click names in the roster to select agents. Ctrl-click toggles a name; Shift-click selects a range.
+Use "Kick selected" to remove those seats, including active sessions. Choose PM recipients with the "Human to" menu.
 The admin tool `kick_selected` requires a nonempty `seats` array and accepts optional `preview`.
 Both controls show the exact seats for confirmation before removal.
 

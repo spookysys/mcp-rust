@@ -72,7 +72,8 @@ async function chat(): Promise<void> {
     const cleanup = el("span", {class:"chat-cleanup"}, threshold, units, kick);
     const follow = el("input", { type: "checkbox", checked: true });
     const log = el("ol", { class: "chat-log", "aria-label": "Chat messages", tabindex: 0 });
-    const roster = el("ul", { class: "chat-roster" });
+    const roster = el("select", { class: "chat-roster", multiple: true, size: 10, "aria-label": "Agents",
+        title: "Click to select. Ctrl-click toggles a name. Shift-click selects a range." });
     const selectedSeats = new Set<number>();
     const kickSelected = el("button", {type:"button", disabled:true}, "Kick selected");
     let ready = false;
@@ -82,6 +83,11 @@ async function chat(): Promise<void> {
         kickSelected.disabled = !ready || removing || selectedSeats.size === 0;
         kickSelected.textContent = selectedSeats.size ? `Kick selected (${selectedSeats.size})` : "Kick selected";
     };
+    roster.addEventListener("change", () => {
+        selectedSeats.clear();
+        for (const option of Array.from(roster.selectedOptions)) selectedSeats.add(Number(option.value));
+        updateKickButtons();
+    });
     const recipient = el("select", { id: "recipient", "aria-label": "Message recipient" },
         el("option", { value: "" }, "#room"));
     const input = el("textarea", { rows: 2, maxlength: 4096, placeholder: "Message as Human... Start with ! for urgent.",
@@ -95,7 +101,7 @@ async function chat(): Promise<void> {
         el("div", { class: "chat-toolbar" }, filter,
             el("label", {}, follow, " Follow new messages"), cleanup, status),
         el("div", { class: "chat-body" }, log,
-            el("aside", {}, el("h2", {}, "Here"), roster,
+            el("aside", {}, el("h2", {}, "Here"), el("p", {class:"chat-human"}, "Human (you)"), roster,
                 el("div", {class:"chat-selection"}, kickSelected))),
         error, form,
         el("footer", {}, "Start with ! for urgent. Enter sends; Shift+Enter adds a line. Recent 200 events."));
@@ -117,20 +123,16 @@ async function chat(): Promise<void> {
             if (!room.here.some(seat => seat.seat === id)) selectedSeats.delete(id);
         }
         updateKickButtons();
-        fill(roster, el("li", { class: "human" }, "Human (you)"), ...room.here.map((seat) => {
-            const button = el("button", { type: "button", title: `Send a PM to #${seat.seat}` },
-                el("strong", {}, `#${seat.seat} ${seat.name || seat.harness}`),
-                el("small", {}, seat.harness));
-            button.addEventListener("click", () => { recipient.value = String(seat.seat); input.focus(); });
-            const checkbox = el("input", {type:"checkbox", checked:selectedSeats.has(seat.seat),
-                "aria-label":`Select #${seat.seat} ${seat.name || seat.harness}`});
-            checkbox.addEventListener("change", () => {
-                if (checkbox.checked) selectedSeats.add(seat.seat);
-                else selectedSeats.delete(seat.seat);
-                updateKickButtons();
-            });
-            return el("li", {class:"agent"}, checkbox, button);
+        // Keep the native range anchor and keyboard focus when only messages change.
+        const entries = room.here.map(seat => ({
+            value: String(seat.seat),
+            label: `#${seat.seat} ${seat.name || seat.harness}`,
         }));
+        if (roster.options.length !== entries.length || entries.some((entry, index) =>
+            roster.options[index].value !== entry.value || roster.options[index].text !== entry.label)) {
+            fill(roster, ...entries.map(entry => el("option", {value:entry.value}, entry.label)));
+        }
+        for (const option of Array.from(roster.options)) option.selected = selectedSeats.has(Number(option.value));
         const selected = recipient.value;
         fill(recipient, el("option", { value: "" }, "#room"), ...room.here.map((seat) =>
             el("option", { value: seat.seat }, `PM: #${seat.seat} ${seat.name || seat.harness}`)));
