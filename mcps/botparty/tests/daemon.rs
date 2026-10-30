@@ -325,7 +325,7 @@ fn a_say_reaches_the_other_seats_and_only_once() {
     let answer = bob.text("say", json!({ "me": bob_seat, "text": "hullo to you" }));
     assert!(answer.starts_with("said ["), "{answer}");
     assert!(answer.contains("while you were busy:"), "{answer}");
-    assert!(answer.contains("opencode \"Alice\": hullo"), "{answer}");
+    assert!(answer.contains("opencode \"Alice\"): hullo"), "{answer}");
 
     let inbox = bob.text("inbox", json!({ "me": bob_seat }));
     assert_eq!(inbox, "nothing new", "{inbox}");
@@ -431,7 +431,7 @@ fn leaving_and_dying_both_take_a_seat_off_the_roster() {
     let (mut leaver, leaver_seat) = joiner(&daemon, "codex", "Leaving");
     leaver.text("leave", json!({ "me": leaver_seat }));
     let answer = alice.text("roster", json!({ "me": alice_seat }));
-    assert!(answer.contains("\"Leaving\" left"), "{answer}");
+    assert!(answer.contains("\"Leaving\") left"), "{answer}");
     let after = alice.text("roster", json!({ "me": alice_seat }));
     assert!(!after.contains("Leaving"), "{after}");
 
@@ -442,7 +442,7 @@ fn leaving_and_dying_both_take_a_seat_off_the_roster() {
     let mut noticed = false;
     for _ in 0..50 {
         let answer = alice.text("roster", json!({ "me": alice_seat }));
-        if answer.contains("\"Dying\" left") {
+        if answer.contains("\"Dying\") left") {
             noticed = true;
             break;
         }
@@ -1192,6 +1192,33 @@ fn claude_channels_require_a_live_session_marker_and_deliver_at_hook_boundaries(
         json!({"session_id":"synthetic-claude","pid":pid}),
     );
     assert_eq!(again["result"]["structuredContent"]["text"], "");
+    marker(true, started);
+    admin.text(
+        "human_say",
+        json!({"to":seat,"text":"discard this urgent PM", "priority":"urgent"}),
+    );
+    claude.text("leave", json!({"me":seat}));
+    assert_eq!(
+        delivery_data(
+            &mut hook,
+            "claude_urgent",
+            json!({"session_id":"synthetic-claude","pid":pid})
+        )["text"],
+        ""
+    );
+    marker(false, started);
+    std::thread::sleep(Duration::from_millis(350));
+    claude.tool("roster", json!({}));
+    assert_eq!(claude.seen("notifications/claude/channel").len(), 1);
+    claude.text("join", json!({"harness":"claude-code","me":seat}));
+    assert_eq!(
+        delivery_data(
+            &mut hook,
+            "claude_urgent",
+            json!({"session_id":"synthetic-claude","pid":pid})
+        )["text"],
+        ""
+    );
     std::fs::remove_file(path).unwrap();
     std::thread::sleep(Duration::from_millis(350));
     assert_eq!(room(&mut admin)["here"].as_array().unwrap().len(), 0);
@@ -1554,4 +1581,128 @@ fn identifying_an_anonymous_seat_preserves_it_across_restarts() {
     let mut returning = daemon.connect();
     returning.open();
     assert_eq!(seat_from(&returning.text("join", identity)), seat);
+}
+
+#[test]
+fn private_event_ids_survive_restarts_without_private_content() {
+    let _held = serial();
+    let _ = std::fs::remove_dir_all(data_dir());
+    let identity = json!({"harness":"synthetic","session_id":"pm-tail"});
+    let cursor;
+    {
+        let daemon = start();
+        let mut native = daemon.door("delivery");
+        native.open();
+        let seat = delivery_data(&mut native, "attach", identity.clone())["seat"]
+            .as_u64()
+            .unwrap();
+        let mut admin = daemon.door("admin");
+        admin.open();
+        admin.text(
+            "human_say",
+            json!({"to":seat,"text":"private tail fixture"}),
+        );
+        let pending = delivery_data(&mut native, "pending", json!({"me":seat}));
+        cursor = pending["events"][0]["id"].as_u64().unwrap();
+        delivery_data(&mut native, "ack", json!({"me":seat,"ids":[cursor]}));
+        for name in ["party.jsonl", "private-event-id.json"] {
+            let saved =
+                std::fs::read_to_string(data_dir().join("mcp-botparty").join(name)).unwrap();
+            assert!(!saved.contains("private tail fixture"));
+        }
+    }
+    for _ in 0..2 {
+        let daemon = start();
+        let mut native = daemon.door("delivery");
+        native.open();
+        let mut args = identity.clone();
+        args["after"] = json!(cursor);
+        let seat = delivery_data(&mut native, "attach", args)["seat"]
+            .as_u64()
+            .unwrap();
+        let mut admin = daemon.door("admin");
+        admin.open();
+        admin.text("human_say", json!({"text":"public after restart"}));
+        let events = delivery_data(&mut native, "pending", json!({"me":seat}))["events"].clone();
+        assert!(
+            events
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|event| event["id"].as_u64().unwrap() > cursor)
+        );
+        assert!(
+            events
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|event| event["text"] == "public after restart")
+        );
+        assert!(!events.to_string().contains("private tail fixture"));
+    }
+}
+
+#[test]
+fn private_counter_failure_preserves_unread_messages_and_kick_state() {
+    let daemon = daemon();
+    let (mut sender, a) = joiner(&daemon, "test", "Sender");
+    let (mut receiver, b) = joiner(&daemon, "test", "Receiver");
+    receiver.text("say", json!({"me":b,"text":"keep unread"}));
+    let counter = data_dir().join("mcp-botparty/private-event-id.json");
+    std::fs::create_dir(&counter).unwrap();
+    assert_eq!(
+        sender.tool("pm", json!({"me":a,"to":b,"text":"must fail"}))["result"]["isError"],
+        true
+    );
+    assert!(
+        sender
+            .text("inbox", json!({"me":a}))
+            .contains("keep unread")
+    );
+    std::thread::sleep(Duration::from_millis(1100));
+    let mut admin = daemon.door("admin");
+    admin.open();
+    assert_eq!(
+        admin.tool("kick_inactive", json!({"threshold_seconds":1,"seats":[b]}))["result"]["isError"],
+        true
+    );
+    assert!(
+        admin.resource("mcp://party")["here"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|seat| seat["seat"] == b)
+    );
+    std::fs::remove_dir(counter).unwrap();
+}
+
+#[test]
+fn messages_identify_senders_with_duplicate_names() {
+    let daemon = daemon();
+    let (_first, a) = joiner(&daemon, "test", "Same task");
+    let (mut second, b) = joiner(&daemon, "test", "Same task");
+    let mut native = daemon.door("delivery");
+    native.open();
+    let recipient = delivery_data(
+        &mut native,
+        "attach",
+        json!({"harness":"synthetic","session_id":"receiver"}),
+    )["seat"]
+        .as_u64()
+        .unwrap();
+    second.text(
+        "pm",
+        json!({"me":b,"to":recipient,"text":"reply to this sender"}),
+    );
+    let events = delivery_data(&mut native, "pending", json!({"me":recipient}));
+    let line = events["events"][0]["line"].as_str().unwrap();
+    assert!(
+        line.contains(&format!("PM from seat {b} (test \"Same task\")")),
+        "{line}"
+    );
+    assert!(!line.contains(&format!("PM from seat {a} ")));
+    let mut reader = daemon.connect();
+    reader.open();
+    reader.text("join", json!({"harness":"synthetic","me":recipient}));
+    assert!(reader.text("inbox", json!({"me":recipient})).contains(line));
 }

@@ -1,4 +1,5 @@
 //! Claude Code channels bind to a session hook, never to an unidentified MCP connection.
+//! Acquire the room lock before the channel lock when an operation needs both.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -15,6 +16,7 @@ struct Channel {
     session: String,
     pid: u32,
     announced: bool,
+    discarded_through: u64,
     urgent: Vec<(u64, String)>,
 }
 
@@ -91,10 +93,26 @@ fn envelope(channel: &mut Channel, seat: u64, lines: &str) -> String {
 
 /// Return true when this peer belongs to a channel, including events that must wait for a hook.
 pub fn send(peer: Peer, seat: u64, event: &party::Event) -> bool {
+    let room = party::room();
     let mut channels = mcp::lock(&CHANNELS, "Claude channels");
     let Some(channel) = channels.iter_mut().find(|channel| channel.peer == peer) else {
         return false;
     };
+    // A delayed push must not return after its recipient leaves and rejoins.
+    if event.id <= channel.discarded_through {
+        return true;
+    }
+    // A push may have waited while another request removed its recipient.
+    if !room.seats.iter().any(|entry| {
+        entry.id == seat
+            && (!entry.gone
+                || entry
+                    .kick_notice
+                    .as_ref()
+                    .is_some_and(|notice| notice.id == event.id))
+    }) {
+        return true;
+    }
     if !matches!(event.kind, party::Kind::Say | party::Kind::Pm) {
         return true;
     }
@@ -110,6 +128,17 @@ pub fn send(peer: Peer, seat: u64, event: &party::Event) -> bool {
     ]);
     peer.channel(&content, &meta);
     true
+}
+
+/// Discard queued input while the caller holds the room lock and removes a seat.
+pub fn discard(peer: Peer, through: u64) {
+    if let Some(channel) = mcp::lock(&CHANNELS, "Claude channels")
+        .iter_mut()
+        .find(|channel| channel.peer == peer)
+    {
+        channel.urgent.clear();
+        channel.discarded_through = through;
+    }
 }
 
 fn leave(peer: Peer) {
@@ -165,6 +194,7 @@ pub fn connected(peer: Peer, info: &Value) -> Result<(), String> {
                         session: id.clone(),
                         pid,
                         announced: false,
+                        discarded_through: 0,
                         urgent: Vec::new(),
                     });
                     drop(channels);
@@ -203,6 +233,8 @@ pub fn connected(peer: Peer, info: &Value) -> Result<(), String> {
                     party::touched();
                 }
             }
+            // The room lock orders delivery before or after a concurrent departure.
+            let room = party::room();
             // Stop hooks clear busy before the next idle poll. An urgent message then wakes the session.
             let mut channels = mcp::lock(&CHANNELS, "Claude channels");
             if let Some(channel) = channels.iter_mut().find(|channel| channel.peer == peer)
@@ -222,6 +254,7 @@ pub fn connected(peer: Peer, info: &Value) -> Result<(), String> {
                 );
             }
             drop(channels);
+            drop(room);
             std::thread::sleep(Duration::from_millis(250));
         }
         leave(peer);
@@ -232,6 +265,7 @@ pub fn connected(peer: Peer, info: &Value) -> Result<(), String> {
 fn urgent(ctx: &Ctx) -> Result<Out, String> {
     let session = ctx.str("session_id")?;
     let pid = ctx.args["pid"].as_u64().ok_or("invalid process id")?;
+    let _room = party::room();
     let mut channels = mcp::lock(&CHANNELS, "Claude channels");
     let Some(channel) = channels
         .iter_mut()

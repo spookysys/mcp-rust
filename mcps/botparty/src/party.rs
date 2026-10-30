@@ -201,6 +201,11 @@ impl Event {
             Some(name) => format!("{} \"{name}\"", self.harness),
             None => self.harness.clone(),
         };
+        let who = if self.seat == 0 {
+            who
+        } else {
+            format!("seat {} ({who})", self.seat)
+        };
         let urgency = if self.priority == Priority::Urgent {
             "[URGENT] "
         } else {
@@ -348,6 +353,7 @@ pub fn removal(room: &Room, harness: &str, session: Option<&str>) -> Option<Remo
 pub struct Room {
     /// The id the next event gets. It carries on from the file after a restart.
     pub next_id: u64,
+    private_id: u64,
     /// The number the next seat gets.
     pub next_seat: u64,
     pub events: VecDeque<Event>,
@@ -364,6 +370,7 @@ impl Room {
     const fn empty() -> Room {
         Room {
             next_id: 1,
+            private_id: 0,
             next_seat: 1,
             events: VecDeque::new(),
             seats: Vec::new(),
@@ -531,14 +538,24 @@ pub fn load() -> Result<(), String> {
         events.pop_front();
     }
 
+    // Public IDs survive in the log. Private IDs need a counter without any message content.
+    let private_id = match mcp::store::load(&dir, "private-event-id.json")? {
+        None => 0,
+        Some(value) => value
+            .as_u64()
+            .filter(|id| *id > 0 && *id < u64::MAX)
+            .ok_or("invalid private event ID")?,
+    };
     let mut room = room();
     room.next_id = events
         .iter()
         .map(|event| event.id)
         .chain(identities.values().map(|identity| identity.event))
+        .chain(std::iter::once(private_id))
         .max()
         .unwrap_or(0)
         + 1;
+    room.private_id = private_id;
     room.next_seat = (highest_seat + 1).max(room.next_id);
     room.identities = identities;
     room.events = events;
@@ -641,6 +658,8 @@ pub fn push_message(
     if kind.kept() {
         append(room, &event)?;
         remember(&mut room.identities, &event);
+    } else {
+        reserve_private_id(room, event.id)?;
     }
     room.next_id += 1;
     room.events.push_back(event.clone());
@@ -649,6 +668,21 @@ pub fn push_message(
     }
     WAKE.notify_all();
     Ok(event)
+}
+
+/// Reserve an ID before publishing a private event. Only the number reaches disk.
+/// A kick reserves its notice before writing the departure, so a counter failure cannot split that operation.
+pub fn reserve_private_id(room: &mut Room, id: u64) -> Result<(), String> {
+    if id > room.private_id {
+        let directory = room
+            .file
+            .as_ref()
+            .and_then(|file| file.parent())
+            .ok_or("the room has no file, because `load` has not run")?;
+        mcp::store::save(directory, "private-event-id.json", &json!(id))?;
+        room.private_id = id;
+    }
+    Ok(())
 }
 
 /// One notification waiting to be sent, gathered under the room's lock and sent after it is dropped.

@@ -449,9 +449,9 @@ fn pm(ctx: &Ctx) -> Result<Out, String> {
     let mut pushes = party::sweep(&mut room);
     let at = present(&room, me)?;
     let to = target(&room, me, ctx.args.get("to"))?;
-    let unread = party::take_unread(&mut room, at);
     let actor = room.seats[at].actor();
     let event = party::push_message(&mut room, Kind::Pm, actor, Some(to), text, priority)?;
+    let unread = party::take_unread(&mut room, at);
     let who = if to == 0 {
         "Human".to_owned()
     } else {
@@ -699,6 +699,7 @@ fn leave(ctx: &Ctx) -> Result<Out, String> {
     let event = party::push(&mut room, Kind::Leave, actor, None, "left".into())?;
     room.seats[at].gone = true;
     room.seats[at].removal = Some(Removal::Left);
+    crate::claude::discard(room.seats[at].peer, event.id);
     pushes.extend(party::announce(&room, &event, me));
     drop(room);
 
@@ -924,6 +925,11 @@ fn kick_inactive(ctx: &Ctx) -> Result<Out, String> {
         {
             continue;
         }
+        let notice_id = room
+            .next_id
+            .checked_add(1)
+            .ok_or("room event IDs exhausted")?;
+        party::reserve_private_id(&mut room, notice_id)?;
         let actor = room.seats[at].actor();
         let event = party::push(&mut room, Kind::Leave, actor, None, "kicked".into())?;
         let notice = party::push_message(
@@ -946,6 +952,7 @@ fn kick_inactive(ctx: &Ctx) -> Result<Out, String> {
         room.seats[at].removal = Some(Removal::Kicked);
         kicked.push(room.seats[at].id);
         room.seats[at].gone = true;
+        crate::claude::discard(room.seats[at].peer, event.id);
         pushes.extend(party::announce(&room, &event, 0));
     }
     drop(room);

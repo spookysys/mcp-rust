@@ -78,6 +78,7 @@ export class Mcp {
     constructor(private wire: Wire) {
         wire.onMessage((msg) => this.receive(msg));
         wire.onClose((why) => {
+            this.closed = why;
             for (const { fail } of this.pending.values()) fail(new Error(`connection ${why}`));
             this.pending.clear();
         });
