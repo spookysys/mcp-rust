@@ -118,11 +118,23 @@ pub fn set_client(client_id: &str, client_secret: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// What to say when no OAuth client is set up.
+///
+/// One wording, used by every tool that needs the account, so an agent gets the same next step
+/// whichever call it made. Nothing here can make the client for the person: that is a page in
+/// Cockpit, and `authorise` cannot run before it.
+pub(crate) fn missing_client() -> String {
+    "no OAuth client is set up yet. The Drive page in Cockpit is where a person makes a client of \
+     type Desktop app in the Google Cloud console and pastes its id and secret; `authorise` cannot \
+     run until then."
+        .to_owned()
+}
+
 /// The client secret, for the flow that needs it.
 pub fn client_secret() -> Result<String, String> {
     let client_id = setup()?.client_id;
     if client_id.is_empty() {
-        return Err("no OAuth client is set up yet".to_owned());
+        return Err(missing_client());
     }
     secret::lookup(SERVICE, &client_id)?.ok_or_else(|| {
         "the OAuth client secret is not in the keyring. Set it again with `set_client` on the Drive \
@@ -173,17 +185,12 @@ pub fn forget() -> Result<(), String> {
 pub fn credentials() -> Result<Creds, String> {
     let setup = setup()?;
     if setup.client_id.is_empty() {
-        return Err(
-            "no OAuth client is set up yet. Open the Drive page in Cockpit: make a client of \
-                    type Desktop app in the Google Cloud console, paste its id and secret, then \
-                    press Authorise."
-                .to_owned(),
-        );
+        return Err(missing_client());
     }
     let client_secret = client_secret()?;
     let refresh_token = secret::lookup(SERVICE, &token_account(&setup.client_id))?.ok_or(
-        "nobody has authorised this daemon yet. Press Authorise on the Drive page in Cockpit and say \
-         yes to Google; it takes a few seconds.",
+        "nobody has authorised this daemon yet. Call `authorise` and open the address it answers \
+         with; the person must say yes to Google there. It takes a few seconds.",
     )?;
     Ok(Creds {
         client_id: setup.client_id,

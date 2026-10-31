@@ -74,10 +74,12 @@ fn failure(reply: &mcp::Value) -> String {
         .to_owned()
 }
 
-/// The drive door serves the file and spreadsheet tools, reads before writes.
+/// The drive door serves the file and spreadsheet tools, reads before writes, and `authorise` last.
 ///
 /// The order is the requirement, not decoration: a door is sorted by what each tool does to the world,
 /// so the reads come first, the two transfers next, and the write that changes a spreadsheet last.
+/// `authorise` ends the list because a token that has lapsed stops everything above it, and the agent
+/// holding that failure is the one who can open the address.
 #[test]
 fn the_drive_door_lists_its_tools_with_the_reads_before_the_writes() {
     let daemon = daemon();
@@ -92,12 +94,14 @@ fn the_drive_door_lists_its_tools_with_the_reads_before_the_writes() {
             "read_sheet",
             "download_file",
             "upload_file",
-            "update_cell"
+            "update_cell",
+            "authorise"
         ]
     );
 }
 
-/// The admin door serves the account, and nothing that reaches a file.
+/// The admin door serves the account, and nothing that reaches a file. `authorise` is the one tool the
+/// two doors share, because a lapsed token stops the drive door too.
 #[test]
 fn the_admin_door_serves_the_account_and_nothing_else() {
     let daemon = daemon();
@@ -175,6 +179,12 @@ fn the_tools_that_change_something_can_be_hidden_forced_or_offered_plainly() {
     );
     assert_eq!(marked(&mut drive, "update_cell"), None);
     assert_eq!(marked(&mut drive, "download_file"), None);
+    // The way out of a lapsed token is never one of the things that can be taken away.
+    assert_eq!(
+        marked(&mut drive, "authorise"),
+        Some(mcp::Value::Null),
+        "authorise must stay offered with everything else hidden"
+    );
     assert_eq!(
         drive.tool(
             "update_cell",
@@ -243,13 +253,15 @@ fn moving_and_binning_are_not_offered_until_they_are_switched_on() {
     ] {
         assert!(!start.contains(&hidden.to_owned()), "{hidden}: {start:?}");
     }
-    // The reads and the three tools a person sets this up for are there from the start.
+    // The reads, the three tools a person sets this up for, and the way back from a lapsed token are
+    // there from the start.
     for there in [
         "search_files",
         "read_file",
         "download_file",
         "upload_file",
         "update_cell",
+        "authorise",
     ] {
         assert!(start.contains(&there.to_owned()), "{there}: {start:?}");
     }
@@ -374,18 +386,28 @@ fn a_switch_position_that_does_not_exist_is_refused_and_changes_nothing() {
 }
 
 /// Authorising needs an OAuth client first, and says so rather than opening a port for nothing.
+///
+/// The tool is on both doors, so both are asked, and the answer names the page where a person makes
+/// the client: an agent on the bare door cannot set one itself.
 #[test]
 fn authorising_before_there_is_a_client_says_which_step_is_missing() {
     let daemon = daemon();
+    let mut drive = daemon.connect();
+    drive.open();
     let mut admin = daemon.door("admin");
     admin.open();
 
-    let said = failure(&admin.tool("authorise", json!({})));
-    assert!(said.contains("OAuth client"), "{said}");
-    assert!(
-        said.contains("Desktop"),
-        "it must name the kind to make: {said}"
-    );
+    for said in [
+        failure(&drive.tool("authorise", json!({}))),
+        failure(&admin.tool("authorise", json!({}))),
+    ] {
+        assert!(said.contains("OAuth client"), "{said}");
+        assert!(
+            said.contains("Desktop"),
+            "it must name the kind to make: {said}"
+        );
+        assert!(said.contains("Cockpit"), "it must say where to go: {said}");
+    }
 
     // Nothing was started, so the card does not claim somebody is part way through.
     let status = admin.resource(mcp::STATUS);
@@ -426,7 +448,7 @@ fn an_unconfigured_card_says_so_without_opening_the_keyring() {
 /// Every tool that needs Google says what a person has to do, and says it as a failed call.
 ///
 /// A failed call is the requirement: the model reads the message and can act on it, where a transport
-/// error or a hung connection tells it nothing. Each of the five is checked, because the credentials
+/// error or a hung connection tells it nothing. Each of the six is checked, because the credentials
 /// are gathered in one place and a tool that reached the network another way would not be caught by
 /// testing only the first one.
 #[test]
@@ -444,6 +466,7 @@ fn every_drive_tool_called_before_setup_says_what_is_missing() {
             "update_cell",
             json!({ "spreadsheet_id": "abc", "cell": "A1", "value": "1" }),
         ),
+        ("authorise", json!({})),
     ];
     for (name, args) in calls {
         let said = failure(&drive.tool(name, args));

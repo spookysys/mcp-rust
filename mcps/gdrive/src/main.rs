@@ -7,9 +7,13 @@
 //!
 //! Two doors. The bare `mcp-gdrive.sock` serves the drive: searching, reading, downloading, and the
 //! cells of a spreadsheet. `mcp-gdrive-admin.sock` serves the account: the OAuth client, the refresh
-//! token, and a connection test. That is the door the Cockpit page opens. An agent given the bare door
-//! cannot change which account this daemon acts as, and cannot read either secret back, because
-//! nothing anywhere returns one.
+//! token, and a connection test. That is the door the Cockpit page opens.
+//!
+//! `authorise` is on both doors. A token that has lapsed stops every tool on the bare door, and the
+//! agent holding the failed call is the one who can open the address for the person. Starting the flow
+//! grants the agent nothing: the person chooses the account and says yes in the browser, and no tool
+//! returns a secret. The rest of the account stays behind the admin door, so an agent cannot read the
+//! client secret, replace it, or forget the account.
 //!
 //! ```text
 //! agent  --> ncat -U          --> mcp-gdrive.sock       --> Drive and Sheets
@@ -71,7 +75,7 @@ fn switch_arg(order: u32, description: &str) -> Value {
 /// moves.
 fn drive_tools() -> Vec<Tool> {
     let offered = offered::offered();
-    DRIVE_TOOLS
+    let mut tools: Vec<Tool> = DRIVE_TOOLS
         .iter()
         .filter_map(|tool| {
             let switch = match tool.name {
@@ -89,7 +93,11 @@ fn drive_tools() -> Vec<Tool> {
             tool.confirm = switch == offered::Switch::Enforced;
             Some(tool)
         })
-        .collect()
+        .collect();
+    // Always offered, whatever the switches say: a lapsed token stops every tool above, and hiding the
+    // way out would leave the agent holding a failure it cannot answer.
+    tools.push(AUTHORISE);
+    tools
 }
 
 /// The `file_id` argument every tool that addresses one file takes.
@@ -108,6 +116,28 @@ fn spreadsheet_arg() -> Value {
                         the middle of the spreadsheet's own web address.",
     })
 }
+
+/// On both doors: a lapsed token stops every tool on the bare door, and the agent holding the failed
+/// call is the one who can open the address for the person.
+///
+/// Starting the flow grants an agent nothing. The person chooses the account and says yes in the
+/// browser, and no tool returns a secret. The rest of the account - `set_client` and `forget` - stays
+/// on the admin door, so the bare door cannot replace the OAuth client or drop the account.
+const AUTHORISE: Tool = Tool::new(
+    "authorise",
+    "Start authorising this daemon with Google. It answers with an address to open; go there, \
+     choose your account, and say yes. The daemon listens on a loopback port for Google's answer \
+     and stores the token itself, so nothing has to be copied anywhere.\n\n\
+     Call this when another tool says the token has expired, and open the address it answers \
+     with. The person must say yes there, so tell them before you open it.\n\n\
+     This has to be done again about every week. Google expires the token after seven days for a \
+     Drive scope unless the app has passed verification, and it will not renew one without being \
+     asked: a silent renewal was tried and Google refused it. So this is short rather than rare.",
+    || json!({ "type": "object", "additionalProperties": false }),
+    tools::authorise,
+)
+.titled("Authorise")
+.doing(Hints::WRITES.networked());
 
 // Sorted by what each does to the world: the three reads, then the two writes. A door with no tool
 // that can destroy anything makes that structural rather than something to remember.
@@ -400,19 +430,7 @@ const ADMIN_TOOLS: &[Tool] = &[
     .titled("Active consent")
     .doing(Hints::WRITES)
     .grouped("Active consent"),
-    Tool::new(
-        "authorise",
-        "Start authorising this daemon with Google. It answers with an address to open; go there, \
-         choose your account, and say yes. The daemon listens on a loopback port for Google's answer \
-         and stores the token itself, so nothing has to be copied anywhere.\n\n\
-         This has to be done again about every week. Google expires the token after seven days for a \
-         Drive scope unless the app has passed verification, and it will not renew one without being \
-         asked: a silent renewal was tried and Google refused it. So this is short rather than rare.",
-        || json!({ "type": "object", "additionalProperties": false }),
-        tools::authorise,
-    )
-    .titled("Authorise")
-    .doing(Hints::WRITES.networked()),
+    AUTHORISE,
     Tool::new(
         "set_client",
         "Set the OAuth client this daemon identifies itself to Google as. Both values come from one \
@@ -476,7 +494,8 @@ const DOORS: &[Door] = &[
              the tools that change something: each needs the person to say yes first, and \
              `upload_file` to that exact file and that exact folder. One yes is enough, because \
              nothing here can share a file, invite anybody, or send anything; an upload lands only in \
-             the person's own Drive.",
+             the person's own Drive. When a call says the token has expired, call `authorise` and open \
+             the address it answers with; the person says yes to Google there.",
         ),
     Door::new(Some("admin"), ADMIN_TOOLS)
         .described("gdrive MCP - the admin door, where a person sets the Google account")

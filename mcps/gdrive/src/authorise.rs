@@ -38,11 +38,7 @@ static WAITING: Mutex<bool> = Mutex::new(false);
 pub fn begin() -> Result<String, String> {
     let setup = config::setup()?;
     if setup.client_id.is_empty() {
-        return Err(
-            "set the OAuth client first: its id and secret come from one client of type \
-                    Desktop app in the Google Cloud console."
-                .to_owned(),
-        );
+        return Err(config::missing_client());
     }
     let secret = config::client_secret()?;
 

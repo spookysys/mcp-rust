@@ -59,7 +59,10 @@ every server we tried accepts that, and a strict one may not.
 The `gdrive` server gives your agent the files on your Google Drive and the cells in a Google
 spreadsheet. Your agent can search files, read or download one, read a sheet and update a cell, make a
 folder, and rename, move, trash and restore a file. Nothing is mirrored: every read is a request to
-Google. You authorise it once, and the token goes to the keyring.
+Google. You authorise it in a browser, and the token goes to the keyring. Google stops accepting that
+token after seven days. When it does, the agent calls `authorise` and opens the address it answers
+with, and you say yes there. The agent cannot read either secret, replace the OAuth client, or forget
+the account: those stay on the admin door, which the Drive page in Cockpit opens.
 
 ### browser
 

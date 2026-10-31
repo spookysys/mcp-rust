@@ -138,8 +138,8 @@ fn explain(said: &Value, status: u16) -> String {
     match code {
         "invalid_grant" => format!(
             "Google will not accept the saved token: {detail}. This is the seven-day expiry, and it \
-             is expected rather than broken. Press Authorise on the Drive page in Cockpit and say \
-             yes once; it takes a few seconds."
+             is expected rather than broken. Call `authorise` and open the address it answers with; \
+             the person must say yes to Google there. It takes a few seconds."
         ),
         "invalid_client" => format!(
             "Google will not accept the OAuth client: {detail}. Check the id and secret with \
