@@ -15,28 +15,35 @@
 .chat-event.pm strong { color: #714093; }
 .chat-event.join, .chat-event.leave, .chat-event.name { color: #718073; font-size: 12px; }
 .chat-empty { color: #788396; }
-.chat-body aside { border-left: 1px solid #bac2cd; background: #f2f4f7; overflow-y: auto; }
+.chat-body aside { display: flex; flex-direction: column; min-height: 0; border-left: 1px solid #bac2cd; background: #f2f4f7; }
 .chat-body h2 { margin: 0; padding: 10px 12px; font: bold 12px/1.5 ui-monospace, monospace; color: #5c6675; text-transform: uppercase; border-bottom: 1px solid #d5dbe3; }
 .chat-human { color: #276341; padding: 6px 14px; margin: 8px 0 0; font-weight: bold; }
-.chat-window select.chat-roster { display: block; width: calc(100% - 16px); margin: 8px; padding: 0; background: #f2f4f7; color: #283b58; border: 1px solid #bac2cd; }
+.chat-window select.chat-roster { display: block; flex: 1; min-height: 0; width: calc(100% - 16px); margin: 8px; padding: 0; background: #f2f4f7; color: #283b58; border: 1px solid #bac2cd; }
 .chat-roster option { padding: 7px 6px; }
 .chat-roster option:checked { background: #123e80 linear-gradient(#123e80, #123e80); color: white; }
-.chat-compose { display: grid; grid-template-columns: auto minmax(100px, 180px) minmax(0, 1fr) auto; align-items: center; gap: 9px; padding: 12px; border: 1px solid #a8b0bc; border-top: 0; background: #e9ecf1; }
-.chat-compose label { margin: 0; color: #276341; font-weight: bold; }
+.chat-compose { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 9px; padding: 12px; border: 1px solid #a8b0bc; border-top: 0; background: #e9ecf1; }
+.chat-compose.pm { background: #f4edff; border-color: #b794d4; }
+.chat-recipient { display: inline-flex; align-items: center; gap: 6px; max-width: 240px; padding: 7px 11px; border: 1px solid #b8c2d0; border-radius: 999px; background: #dfe5ee; color: #234f92; font: inherit; font-weight: bold; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: default; }
+.chat-recipient:not(:disabled) { cursor: pointer; }
+.chat-recipient.pm { background: #e8d7ff; border-color: #8956ad; color: #5b2c7d; }
+.chat-recipient.pm:hover:not(:disabled) { background: #dec6ff; }
+.chat-recipient.left { background: #fff0ed; border-color: #c97a7a; color: #8b2525; }
+.chat-recipient-clear { font-weight: bold; opacity: .75; }
 .chat-window textarea, .chat-window select, .chat-window input[type=number] { box-sizing: border-box; margin: 0; min-width: 0; width: auto; background: white; color: #202735; border: 1px solid #a8b0bc; border-radius: 3px; padding: 7px; font: inherit; }
 .chat-window textarea { resize: none; width: 100%; }
+.chat-compose.pm textarea { border-color: #a97ec8; }
 .chat-window input[type=checkbox] { width: auto; margin: 0; accent-color: #123e80; }
 .chat-window input:focus-visible, .chat-window select:focus-visible, .chat-window button:focus-visible { outline: 2px solid #123e80; outline-offset: 2px; }
-.chat-compose button { padding: 9px 18px; border: 1px solid #082854; border-radius: 3px; background: #123e80; color: white; font: inherit; }
-.chat-compose button:disabled { opacity: .5; }
+.chat-compose button[type=submit] { padding: 9px 18px; border: 1px solid #082854; border-radius: 3px; background: #123e80; color: white; font: inherit; cursor: pointer; }
+.chat-compose.pm button[type=submit] { background: #714093; border-color: #542c70; }
+.chat-compose button[type=submit]:disabled { opacity: .5; cursor: default; }
 .chat-error { color: #8b2525; background: #fff0ed; margin: 0; padding: 8px 12px; }
 .chat-error[hidden] { display: none; }
 .chat-app footer { padding: 7px 3px 0; color: #536074; font-size: 11px; }
 @media (max-width: 650px) {
     .chat-body { grid-template-columns: minmax(0, 1fr) 130px; }
-    .chat-compose { grid-template-columns: auto 1fr auto; }
-    .chat-compose textarea { grid-row: 2; grid-column: 1 / 3; }
-    .chat-compose button { grid-row: 2; grid-column: 3; }
+    .chat-compose { grid-template-columns: minmax(0, 1fr) auto; }
+    .chat-recipient { grid-column: 1 / -1; justify-self: start; max-width: 100%; }
     .chat-event { grid-template-columns: 59px minmax(0, 1fr); gap: 5px; }
     .chat-event time { font-size: 10px; }
 }
@@ -50,10 +57,11 @@
 .chat-event.urgent strong { color: #754500; }
 .chat-priority { display: inline-block; margin-right: 6px; padding: 0 5px; border: 1px solid #b56a00; border-radius: 3px; background: #ffe3a0; color: #653c00; font-size: 12px; font-weight: bold; white-space: nowrap; }
 
-.chat-cleanup { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
-.chat-window .chat-cleanup input[type=number] { width: 5em; padding: 6px; font: inherit; }
-.chat-cleanup button, .chat-selection button { padding: 7px 10px; font: inherit; cursor: pointer; background: #123e80; color: white; border: 1px solid #082854; border-radius: 3px; }
-.chat-cleanup button:hover:not(:disabled), .chat-selection button:hover:not(:disabled) { background: #0b2d60; }
-.chat-cleanup button:disabled, .chat-selection button:disabled { background: #d5dbe3; border-color: #a8b0bc; color: #536074; opacity: 1; cursor: default; }
-.chat-selection { padding: 0 8px 12px; }
-.chat-selection button { width: 100%; }
+.chat-cleanup { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; color: #536074; font-size: 12px; }
+.chat-window .chat-cleanup input[type=number], .chat-window .chat-cleanup select { padding: 4px 6px; font: inherit; color: #3a4659; border-color: #b8c0cc; }
+.chat-window .chat-cleanup input[type=number] { width: 4.2em; }
+.chat-cleanup button { padding: 4px 9px; font: inherit; cursor: pointer; background: #f5f7fa; color: #3a4659; border: 1px solid #b0b8c5; border-radius: 3px; }
+.chat-selection button { padding: 6px 10px; font: 12px/1.4 ui-monospace, monospace; cursor: pointer; background: #e6ebf2; color: #303d50; border: 1px solid #aeb7c4; border-radius: 3px; width: 100%; }
+.chat-cleanup button:hover:not(:disabled), .chat-selection button:hover:not(:disabled) { background: #dce2ec; color: #1d2736; border-color: #8f9aa9; }
+.chat-cleanup button:disabled, .chat-selection button:disabled { background: transparent; border-color: #cfd5df; color: #8a95a6; opacity: 1; cursor: default; }
+.chat-selection { padding: 0 8px 10px; }

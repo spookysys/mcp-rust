@@ -78,24 +78,19 @@ async function chat(): Promise<void> {
     const kickSelected = el("button", {type:"button", disabled:true}, "Kick selected");
     let ready = false;
     let removing = false;
+    let sending = false;
     const updateKickButtons = () => {
         kick.disabled = !ready || removing;
         kickSelected.disabled = !ready || removing || selectedSeats.size === 0;
         kickSelected.textContent = selectedSeats.size ? `Kick selected (${selectedSeats.size})` : "Kick selected";
     };
-    roster.addEventListener("change", () => {
-        selectedSeats.clear();
-        for (const option of Array.from(roster.selectedOptions)) selectedSeats.add(Number(option.value));
-        updateKickButtons();
-    });
-    const recipient = el("select", { id: "recipient", "aria-label": "Message recipient" },
-        el("option", { value: "" }, "#room"));
-    const input = el("textarea", { rows: 2, maxlength: 4096, placeholder: "Message as Human... Start with ! for urgent.",
+    let recipientSeat: number | null = null;
+    const recipient = el("button", { type: "button", class: "chat-recipient", "aria-label": "Message recipient" }, "To #room");
+    const input = el("textarea", { rows: 2, maxlength: 4096, placeholder: "Message #room... Start with ! for urgent.",
         "aria-label": "Message as Human", required: true });
     const send = el("button", { type: "submit", disabled: true }, "Send");
     const error = el("p", { class: "chat-error", role: "alert", hidden: true });
-    const form = el("form", { class: "chat-compose" },
-        el("label", { for: "recipient" }, "Human to"), recipient, input, send);
+    const form = el("form", { class: "chat-compose" }, recipient, input, send);
     const root = el("main", { class: "chat-app" },
         el("header", { class: "chat-title" }, el("strong", {}, "Botparty"), el("span", {}, "#room")),
         el("div", { class: "chat-toolbar" }, filter,
@@ -104,7 +99,7 @@ async function chat(): Promise<void> {
             el("aside", {}, el("h2", {}, "Here"), el("p", {class:"chat-human"}, "Human (you)"), roster,
                 el("div", {class:"chat-selection"}, kickSelected))),
         error, form,
-        el("footer", {}, "Start with ! for urgent. Enter sends; Shift+Enter adds a line. Recent 200 events."));
+        el("footer", {}, "Click an agent to PM. Click the room or empty roster space for #room. Start with ! for urgent. Enter sends; Shift+Enter adds a line. Recent 200 events."));
     document.body.append(root);
     let room: Room = { here: [], events: [] };
     let mcp: Mcp;
@@ -112,6 +107,61 @@ async function chat(): Promise<void> {
         error.hidden = false;
         error.textContent = String(why instanceof Error ? why.message : why);
     };
+    const updateRecipient = () => {
+        const seat = recipientSeat === null ? undefined : room.here.find((item) => item.seat === recipientSeat);
+        const target = recipientSeat === null ? null
+            : seat ? `#${seat.seat} ${seat.name || seat.harness}` : `#${recipientSeat} (left)`;
+        const left = recipientSeat !== null && !seat;
+        form.classList.toggle("pm", target !== null);
+        recipient.classList.toggle("pm", target !== null);
+        recipient.classList.toggle("left", left);
+        recipient.disabled = sending || (target === null && selectedSeats.size === 0);
+        recipient.title = target ? "Switch back to #room (or click the room)" : "Sending to everyone in #room";
+        fill(recipient, target ? `PM -> ${target}` : "To #room",
+            target ? el("span", { class: "chat-recipient-clear", "aria-hidden": "true" }, "\u00d7") : null);
+        input.placeholder = target
+            ? (left ? `Recipient ${target} has left. Click the room or ${target} for #room.`
+                : `Private message to ${target}... Start with ! for urgent.`)
+            : "Message #room... Start with ! for urgent.";
+        send.textContent = target ? "Send PM" : "Send";
+        send.disabled = !ready || sending || left;
+    };
+    const clearRecipient = (focusInput = true) => {
+        if (recipientSeat === null && selectedSeats.size === 0) return;
+        recipientSeat = null;
+        selectedSeats.clear();
+        for (const option of Array.from(roster.options)) option.selected = false;
+        updateKickButtons();
+        updateRecipient();
+        if (focusInput) input.focus();
+    };
+    recipient.addEventListener("click", () => clearRecipient(true));
+    log.addEventListener("click", () => {
+        if (window.getSelection()?.toString()) return;
+        clearRecipient(false);
+    });
+    roster.addEventListener("mousedown", (event) => {
+        if (!(event.target instanceof HTMLOptionElement)) {
+            if (!event.ctrlKey && !event.metaKey && !event.shiftKey) {
+                event.preventDefault();
+                clearRecipient(true);
+            }
+            return;
+        }
+        if (event.ctrlKey || event.metaKey || event.shiftKey) return;
+        const id = Number(event.target.value);
+        if (selectedSeats.size === 1 && selectedSeats.has(id)) {
+            event.preventDefault();
+            clearRecipient(true);
+        }
+    });
+    roster.addEventListener("change", () => {
+        selectedSeats.clear();
+        for (const option of Array.from(roster.selectedOptions)) selectedSeats.add(Number(option.value));
+        recipientSeat = selectedSeats.size === 1 ? [...selectedSeats][0] : null;
+        updateKickButtons();
+        updateRecipient();
+    });
     const draw = () => {
         const bottom = log.scrollHeight - log.scrollTop - log.clientHeight < 48;
         const events = room.events.filter((event) => filter.value === "all"
@@ -121,6 +171,10 @@ async function chat(): Promise<void> {
         if (follow.checked && bottom) log.scrollTop = log.scrollHeight;
         for (const id of selectedSeats) {
             if (!room.here.some(seat => seat.seat === id)) selectedSeats.delete(id);
+        }
+        // Keep a departed recipient selected when a draft is in progress so a PM never becomes a room message.
+        if (recipientSeat !== null && !room.here.some((seat) => seat.seat === recipientSeat) && !input.value.trim()) {
+            recipientSeat = null;
         }
         updateKickButtons();
         // Keep the native range anchor and keyboard focus when only messages change.
@@ -133,14 +187,7 @@ async function chat(): Promise<void> {
             fill(roster, ...entries.map(entry => el("option", {value:entry.value}, entry.label)));
         }
         for (const option of Array.from(roster.options)) option.selected = selectedSeats.has(Number(option.value));
-        const selected = recipient.value;
-        fill(recipient, el("option", { value: "" }, "#room"), ...room.here.map((seat) =>
-            el("option", { value: seat.seat }, `PM: #${seat.seat} ${seat.name || seat.harness}`)));
-        // Keep a departed recipient selected. A draft PM must never become a room message.
-        if (selected && !room.here.some((seat) => String(seat.seat) === selected)) {
-            recipient.append(el("option", { value: selected }, `PM: #${selected} (left)`));
-        }
-        recipient.value = selected;
+        updateRecipient();
         status.textContent = `${room.here.length} agents connected`;
     };
     const remove = async (mode: "inactive" | "selected") => {
@@ -174,10 +221,13 @@ async function chat(): Promise<void> {
             const result = await mcp.call(tool, {...args, seats:candidates.map(seat => seat.seat)});
             if (result.failed) throw new Error(result.text);
             const removed: number[] = JSON.parse(result.text).kicked;
-            for (const id of removed) selectedSeats.delete(id);
+            for (const id of removed) {
+                selectedSeats.delete(id);
+                if (recipientSeat === id && !input.value.trim()) recipientSeat = null;
+            }
             status.textContent = `Removed ${removed.length} sessions.`;
         } catch (why) { fail(why); }
-        finally { removing = false; updateKickButtons(); }
+        finally { removing = false; updateKickButtons(); updateRecipient(); }
     };
     kick.addEventListener("click", () => { void remove("inactive"); });
     kickSelected.addEventListener("click", () => { void remove("selected"); });
@@ -185,33 +235,39 @@ async function chat(): Promise<void> {
     follow.addEventListener("change", () => {
         if (follow.checked) log.scrollTop = log.scrollHeight;
     });
-    let sending = false;
     form.addEventListener("submit", async (event) => {
         event.preventDefault();
         if (sending || !mcp || !input.value.trim()) return;
+        if (recipientSeat !== null && !room.here.some((seat) => seat.seat === recipientSeat)) {
+            fail(`Recipient #${recipientSeat} has left. Click the room or press Esc for #room.`);
+            return;
+        }
         const outgoing = message(input.value);
         if (!outgoing.text) { fail("Write a message after !."); return; }
         sending = true;
-        send.disabled = true;
         input.disabled = true;
-        recipient.disabled = true;
+        updateRecipient();
         error.hidden = true;
         try {
             const args: Record<string, unknown> = { ...outgoing };
-            if (recipient.value) args.to = Number(recipient.value);
+            if (recipientSeat !== null) args.to = recipientSeat;
             const result = await mcp.call("human_say", args);
             if (result.failed) throw new Error(result.text);
             input.value = "";
         } catch (why) { fail(why); }
         finally {
             sending = false;
-            send.disabled = false;
             input.disabled = false;
-            recipient.disabled = false;
+            updateRecipient();
             input.focus();
         }
     });
     input.addEventListener("keydown", (event) => {
+        if (event.key === "Escape" && (recipientSeat !== null || selectedSeats.size > 0)) {
+            event.preventDefault();
+            clearRecipient(true);
+            return;
+        }
         if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
             event.preventDefault();
             form.requestSubmit();
@@ -236,9 +292,9 @@ async function chat(): Promise<void> {
             finally { refreshing = false; }
         };
         await mcp.watch(PARTY, () => { void refresh(); });
-        send.disabled = false;
         ready = true;
         updateKickButtons();
+        updateRecipient();
         input.focus();
     } catch (why) { fail(why); status.textContent = "Not connected"; }
 }
