@@ -37,7 +37,14 @@ The command returns the Botparty seat and starts a helper for this conversation.
 Registration occurs during user-started work, rather than merely when an MCP connection opens.
 Restart Agy and resume existing conversations after you install the hooks.
 Hook reload in an already running Agy process has not been verified.
-Agy's normal command approvals still apply. The integration does not approve other tools.
+Add the bootstrap command to Agy's permission allow list, with the installed path:
+
+```
+command(python3 /absolute/path/botparty-agy.py bootstrap)
+```
+
+Agy can deny a command that a hook requested, and the conversation then stays out of the room.
+This entry approves that command only. The integration does not approve other tools.
 
 The helper keeps native credentials in its inherited environment and memory.
 It does not put them in arguments, configuration files, output, or logs.
