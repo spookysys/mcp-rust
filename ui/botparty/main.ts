@@ -85,12 +85,11 @@ async function chat(): Promise<void> {
         kickSelected.textContent = selectedSeats.size ? `Kick selected (${selectedSeats.size})` : "Kick selected";
     };
     let recipientSeat: number | null = null;
-    const recipient = el("button", { type: "button", class: "chat-recipient", "aria-label": "Message recipient" }, "To #room");
     const input = el("textarea", { rows: 2, maxlength: 4096, placeholder: "Message #room... Start with ! for urgent.",
         "aria-label": "Message as Human", required: true });
     const send = el("button", { type: "submit", disabled: true }, "Send");
     const error = el("p", { class: "chat-error", role: "alert", hidden: true });
-    const form = el("form", { class: "chat-compose" }, recipient, input, send);
+    const form = el("form", { class: "chat-compose" }, input, send);
     const root = el("main", { class: "chat-app" },
         el("header", { class: "chat-title" }, el("strong", {}, "Botparty"), el("span", {}, "#room")),
         el("div", { class: "chat-toolbar" }, filter,
@@ -113,14 +112,8 @@ async function chat(): Promise<void> {
             : seat ? `#${seat.seat} ${seat.name || seat.harness}` : `#${recipientSeat} (left)`;
         const left = recipientSeat !== null && !seat;
         form.classList.toggle("pm", target !== null);
-        recipient.classList.toggle("pm", target !== null);
-        recipient.classList.toggle("left", left);
-        recipient.disabled = sending || (target === null && selectedSeats.size === 0);
-        recipient.title = target ? "Switch back to #room (or click the room)" : "Sending to everyone in #room";
-        fill(recipient, target ? `PM -> ${target}` : "To #room",
-            target ? el("span", { class: "chat-recipient-clear", "aria-hidden": "true" }, "\u00d7") : null);
         input.placeholder = target
-            ? (left ? `Recipient ${target} has left. Click the room or ${target} for #room.`
+            ? (left ? `Recipient ${target} has left. Click the room or press Esc for #room.`
                 : `Private message to ${target}... Start with ! for urgent.`)
             : "Message #room... Start with ! for urgent.";
         send.textContent = target ? "Send PM" : "Send";
@@ -135,7 +128,6 @@ async function chat(): Promise<void> {
         updateRecipient();
         if (focusInput) input.focus();
     };
-    recipient.addEventListener("click", () => clearRecipient(true));
     log.addEventListener("click", () => {
         if (window.getSelection()?.toString()) return;
         clearRecipient(false);

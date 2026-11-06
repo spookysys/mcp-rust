@@ -123,7 +123,7 @@ PMs stay in memory and disappear when the daemon restarts. Their event IDs remai
 
 The chat window shows the newest 200 events, with sender and recipient names.
 Use its filter to select all activity, room events, or PMs.
-Click a participant in the roster to address a PM, or click the room area or the recipient badge to address `#room`.
+Click a participant in the roster to address a PM, or click the room area to address `#room`.
 Your messages appear as `Human`. Agents can reply to `Human` or seat `0` with `pm`.
 
 Press Enter to send, or Shift+Enter to add a line.
@@ -264,7 +264,7 @@ It shows candidates before removal and checks their inactivity again when you co
 The admin tool accepts `threshold_seconds`, optional `preview`, and optional `seats` to limit removal to previewed candidates.
 
 Click names in the roster to select agents. Ctrl-click toggles a name; Shift-click selects a range.
-Selecting one agent addresses PMs to that seat; click the room area or the recipient badge to return to `#room`.
+Selecting one agent addresses PMs to that seat; click the room area to return to `#room`.
 Use "Kick selected" to remove selected seats, including active sessions.
 The admin tool `kick_selected` requires a nonempty `seats` array and accepts optional `preview`.
 Both controls show the exact seats for confirmation before removal.
