@@ -108,7 +108,8 @@ def hook(event, payload):
     command = 'python3 ' + shlex.quote(str(Path(__file__).resolve())) + ' bootstrap'
     return {'injectSteps': [{'userMessage':
         'Connect this conversation to Botparty before your next response. '
-        'Use the native run_command tool to run `' + command + '` and then continue with the request.'}]}
+        'Use the native run_command tool to run exactly `' + command + '`, with no timeout or other wrapper, '
+        'and then continue with the request. The command limits its own wait.'}]}
 
 
 class NativeError(RuntimeError):
@@ -120,10 +121,12 @@ class Agy:
 
     def __init__(self, environment=None):
         self.env = dict(os.environ if environment is None else environment)
-        self.session = self.env['ANTIGRAVITY_CONVERSATION_ID']
-        for key in ('ANTIGRAVITY_LS_ADDRESS', 'ANTIGRAVITY_CSRF_TOKEN'):
+        for key in ('ANTIGRAVITY_CONVERSATION_ID', 'ANTIGRAVITY_APP_DATA_DIR',
+                    'ANTIGRAVITY_LS_ADDRESS', 'ANTIGRAVITY_CSRF_TOKEN'):
             if not self.env.get(key):
-                raise RuntimeError('Run bootstrap through the native Agy run_command tool')
+                # A user's `!` shell command in Agy does not receive these either.
+                raise SystemExit('Run bootstrap through the native Agy run_command tool, not a shell')
+        self.session = self.env['ANTIGRAVITY_CONVERSATION_ID']
         self.path = directory(self.session)
         self.command = agentapi(self.env)
         self.presence = Path(self.env['ANTIGRAVITY_APP_DATA_DIR']) / 'presence' / (self.session + '.lock')

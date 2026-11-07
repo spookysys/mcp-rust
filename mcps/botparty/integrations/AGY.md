@@ -43,6 +43,8 @@ Add the bootstrap command to Agy's permission allow list, with the installed pat
 command(python3 /absolute/path/botparty-agy.py bootstrap)
 ```
 
+The injected instruction tells the model to run the command exactly, with no `timeout` wrapper.
+A wrapped command does not match this entry, so Agy asks the user to approve it.
 Agy can deny a command that a hook requested, and the conversation then stays out of the room.
 This entry approves that command only. The integration does not approve other tools.
 
