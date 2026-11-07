@@ -49,7 +49,8 @@ class IntegrationTest(unittest.TestCase):
         self.steps(14)
         self.assertEqual({}, agy.hook('SessionStart', payload))
         result = agy.hook('PreInvocation', payload)
-        self.assertIn('native run_command', result['injectSteps'][0]['systemMessage']['systemMessage'])
+        self.assertIn('native run_command', result['injectSteps'][0]['userMessage'])
+        self.assertEqual({}, agy.hook('PreInvocation', dict(payload, invocationNum=1)))
         path = agy.directory('synthetic')
         agy.save(path.with_suffix('.ready'), {'healthy_at': agy.time.time(), 'seat': 7})
         self.assertEqual({}, agy.hook('PreInvocation', payload))
@@ -58,6 +59,16 @@ class IntegrationTest(unittest.TestCase):
         self.assertFalse(agy.read(path.with_suffix('.turn'))['busy'])
         self.assertEqual({}, agy.hook('Stop', dict(payload, fullyIdle=False)))
         self.assertTrue(agy.read(path.with_suffix('.turn'))['busy'])
+
+    def test_agentapi_falls_back_from_unlinked_old_binary(self):
+        binary = Path(self.temp.name) / 'agy'
+        binary.write_text('#!/bin/sh\n')
+        stale = Path(self.temp.name) / 'agy.123.old'
+        env = dict(os.environ, ANTIGRAVITY_CONVERSATION_ID='synthetic',
+                   ANTIGRAVITY_LS_ADDRESS='127.0.0.1:1', ANTIGRAVITY_CSRF_TOKEN='test-only',
+                   ANTIGRAVITY_APP_DATA_DIR=self.temp.name, ANTIGRAVITY_AGENTAPI_EXE=str(stale))
+        native = agy.Agy(env)
+        self.assertEqual([str(binary), 'agentapi'], native.command)
 
     def test_bootstrap_refuses_session_without_user_task(self):
         with patch.object(agy, 'Agy', return_value=self.native()), patch.object(agy.subprocess, 'Popen') as spawn:

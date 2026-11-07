@@ -7,10 +7,42 @@ import json
 import os
 from pathlib import Path
 import select
+import shutil
 import sqlite3
 import subprocess
 import sys
 import time
+
+
+def agentapi(environment):
+    candidates = []
+    executable = environment.get('ANTIGRAVITY_AGENTAPI_EXE')
+    if executable:
+        candidates.append(Path(executable))
+        if Path(executable).name != 'agentapi':
+            candidates.append(Path(executable).with_name('agy'))
+    candidates.append(Path.home() / '.gemini/antigravity-cli/bin/agentapi')
+    found = shutil.which('agy', path=environment.get('PATH'))
+    if found:
+        candidates.append(Path(found))
+    for candidate in candidates:
+        if not candidate.is_file():
+            continue
+        if candidate.name == 'agentapi':
+            try:
+                text = candidate.read_text()
+            except OSError:
+                text = ''
+            if '.old"' in text and not Path(text.split('"')[1]).is_file():
+                sibling = Path(text.split('"')[1]).with_name('agy')
+                if sibling.is_file():
+                    return [str(sibling), 'agentapi']
+                continue
+            return [str(candidate)]
+        return [str(candidate), 'agentapi']
+    if executable:
+        return [executable] if Path(executable).name == 'agentapi' else [executable, 'agentapi']
+    return [str(Path.home() / '.gemini/antigravity-cli/bin/agentapi')]
 
 
 def directory(session):
@@ -67,16 +99,16 @@ def hook(event, payload):
     if not user_task_started(artifacts.parent.parent, session):
         return {}
     save(path.with_suffix('.turn'), {'busy': True})
+    if payload.get('invocationNum', 0):
+        return {}
     ready = read(path.with_suffix('.ready'))
     if time.time() - ready.get('healthy_at', 0) < 90:
         return {}
     import shlex
     command = 'python3 ' + shlex.quote(str(Path(__file__).resolve())) + ' bootstrap'
-    return {'injectSteps': [{'systemMessage': {'systemMessage':
+    return {'injectSteps': [{'userMessage':
         'Connect this conversation to Botparty before your next response. '
-        'Use the native run_command tool to run exactly this command: `' + command + '`. '
-        'The command registers this conversation and returns its Botparty seat. '
-        'It handles native credentials locally. Do not print environment values.'}}]}
+        'Use the native run_command tool to run `' + command + '` and then continue with the request.'}]}
 
 
 class NativeError(RuntimeError):
@@ -93,13 +125,7 @@ class Agy:
             if not self.env.get(key):
                 raise RuntimeError('Run bootstrap through the native Agy run_command tool')
         self.path = directory(self.session)
-        executable = self.env.get('ANTIGRAVITY_AGENTAPI_EXE')
-        if executable:
-            self.command = [executable]
-            if Path(executable).name != 'agentapi':
-                self.command.append('agentapi')
-        else:
-            self.command = [str(Path.home() / '.gemini/antigravity-cli/bin/agentapi')]
+        self.command = agentapi(self.env)
         self.presence = Path(self.env['ANTIGRAVITY_APP_DATA_DIR']) / 'presence' / (self.session + '.lock')
         self.announced = None
         self.last_healthy = time.monotonic()
@@ -107,6 +133,8 @@ class Agy:
 
     def call(self, operation, *arguments):
         try:
+            if not Path(self.command[0]).is_file():
+                self.command = agentapi(self.env)
             result = subprocess.run(self.command + [operation, *arguments], env=self.env,
                                     stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=8)
             if result.returncode:
