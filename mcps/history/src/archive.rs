@@ -508,6 +508,9 @@ struct Last {
 
 static LAST: LazyLock<Mutex<Last>> = LazyLock::new(|| Mutex::new(Last::default()));
 
+/// The destination whose files the index last read back completely, or empty.
+static READ_BACK: Mutex<String> = Mutex::new(String::new());
+
 /// Move what is due, and read back what the index lacks. The walk calls this after the index is
 /// current, on its own thread.
 pub fn run(report: &mut dyn FnMut(&str), cancelled: &dyn Fn() -> bool) -> Tally {
@@ -525,7 +528,16 @@ pub fn run(report: &mut dyn FnMut(&str), cancelled: &dyn Fn() -> bool) -> Tally 
         return tally;
     }
 
-    recover(&settings, report, cancelled, &mut tally);
+    // Reading the archive back lists the whole destination, which is a network call. The index keeps
+    // what it read back, so this runs once per destination: on the first walk, and after the
+    // destination changed. A read back that met a fault runs again on the next walk.
+    if *mcp::lock(&READ_BACK, "the destination read back") != settings.destination {
+        let faults = tally.trouble.len();
+        recover(&settings, report, cancelled, &mut tally);
+        if tally.trouble.len() == faults && !cancelled() {
+            *mcp::lock(&READ_BACK, "the destination read back") = settings.destination.clone();
+        }
+    }
     if !settings.on {
         remember(&tally, "The archive is off.");
         return tally;

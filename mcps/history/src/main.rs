@@ -216,7 +216,7 @@ const MAIN_TOOLS: &[Tool] = &[
         "refresh",
         "Read what has changed in the four histories since the last time, and wait up to `wait` \
          seconds for it. Searching does not need this: every search reads the changed conversations \
-         itself, and the daemon also reads them itself at most once an hour. Use it to force the index \
+         itself, and the daemon also reads them itself every five minutes. Use it to force the index \
          up to date now, or when the index is empty. A first read can take a minute, so this may answer \
          `still reading`; call it again to follow it. It writes this daemon's own search index, \
          which keeps every conversation it has read. When the person has turned the archive on, \
@@ -395,7 +395,7 @@ const DOORS: &[Door] = &[
              Search independent clues in parallel instead of combining them into a long query. \
              Use evidence turn numbers with `read_chat`. `search` requires all words in one turn. \
              Every search also reads what the index has not caught up with, and the daemon appends \
-             changed conversations into the index in the background at most once an hour. \
+             changed conversations into the index in the background every five minutes. \
              Explain the coverage limit when broad searches fail. `continue_command` returns the \
              command to resume a conversation. Source histories remain unchanged, except that the \
              person can turn on an archive that moves old conversations elsewhere; those stay \

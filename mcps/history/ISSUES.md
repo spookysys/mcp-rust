@@ -10,34 +10,6 @@ So Codex itself very likely compresses the files and can list them.
 
 To resolve this issue, run the command from `continue_command` for a compressed conversation, and check that Codex opens it.
 
-## The index is not refreshed at regular intervals
-
-There is no timer. A refresh runs at daemon start, when a caller calls `refresh`, and after a search when the last refresh finished an hour or more ago (`work.rs`, `index_again_if_due`).
-If nobody searches, the index does not change. The part of the sources that is newer than the index (the tail) grows.
-
-Impact: the next search must read a large tail from the sources, and the limits in the next issue then leave parts of it out.
-Evidence: on 2026-11-11 one search read 1,236 tail turns from 8 conversations.
-
-A refresh that finds nothing changed only lists the stores and compares stamps, so a short interval is cheap.
-A search lists every store too, to find its tail.
-
-Measured 2026-11-11, release build:
-
-- Codex alone (688 conversations): a refresh with no changes took 0.1 s, and a search took 0.07 s.
-  The Codex reader keeps each file's head by the file's stamp, so a listing reads only changed files.
-  Without that, a listing read the head of every file, which took about 3 s with the compressed files.
-- The installed daemon with all four stores: a search took about 1 s. The other readers do not keep heads.
-  Measure each reader's listing, and give it the same treatment where it is slow.
-
-To resolve this issue:
-
-- Refresh on a timer, with an interval of minutes, not an hour.
-- Keep one refresh at a time, as `begin` does now.
-- Measure the duration of a refresh with no changes on all four real stores, and choose the interval from that.
-
-Related: `README.md`, "Storage and refreshes", says that a search starts a refresh only when it found a source newer than the index.
-The code starts one after any search when the last refresh is an hour old. Correct the README with the fix.
-
 ## A search does not always search the whole tail
 
 `reading_now` (`work.rs`) reads the tail with limits, so that a search answers fast:
@@ -51,7 +23,7 @@ The answer names what was left out, in its `fresh` note. But those turns are not
 
 To resolve this issue:
 
-- Fix the previous issue first. With regular refreshes, the tail is small, and the limits are rarely reached.
+- The refresh timer (every five minutes) keeps the tail small, so the limits are rarely reached.
 - Then decide whether the limits are still necessary, and measure the cost of a full tail read.
 - If a limit stays, keep the note in the answer.
 

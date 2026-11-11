@@ -49,9 +49,6 @@ struct Progress {
     trouble: Vec<String>,
     /// When this walk started or finished.
     at: i64,
-    /// When the last walk finished, for the rule that lets a search ask for another one at most
-    /// hourly. A monotonic instant, because that asks "how long ago" rather than "when".
-    finished: Option<std::time::Instant>,
     /// What a finished walk has to say, so that a caller who waited for somebody else's walk can be
     /// told how it went rather than being told to look for itself.
     summary: String,
@@ -63,56 +60,51 @@ fn progress() -> std::sync::MutexGuard<'static, Progress> {
     mcp::lock(&PROGRESS, "the index progress")
 }
 
-/// Read what has changed since the last time, on a thread of its own.
+/// How often the daemon reads what changed. A read with nothing changed lists the stores and compares
+/// stamps: 0.17 s over 1,678 conversations on 2026-11-12. So a short interval costs little, and it
+/// keeps the part of the sources that a search must read itself small.
+const EVERY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// Read what has changed when the daemon starts, and then every [`EVERY`], on a thread of its own.
 ///
-/// This is what makes the first search after a fresh install useful rather than empty: the daemon
-/// starts, the walk begins, and by the time anybody asks a question there is something to answer
-/// from. It is not a timer and it does not repeat: a walk happens because the daemon started or
-/// because somebody called `refresh`, and then it is done.
+/// The first read is what makes the first search after a fresh install useful rather than empty.
+/// It says every conversation it reads in the journal. A later read says something only when it
+/// read, marked or moved a conversation, so a quiet machine leaves a quiet journal. A read that is
+/// due while `refresh` runs one is skipped, because that one reads the same changes.
 ///
-/// The claim on the walk is taken here rather than in the thread, so a `refresh` that arrives in the
-/// first moments sees a walk in progress and waits for it. A walk that had been claimed only once its
-/// thread got going would let a caller be told "nothing had changed" about an index that was about to
-/// be filled.
+/// The claim on the first walk is taken here rather than in the thread, so a `refresh` that arrives
+/// in the first moments sees a walk in progress and waits for it. A walk that had been claimed only
+/// once its thread got going would let a caller be told "nothing had changed" about an index that
+/// was about to be filled.
 pub fn start_background() {
-    if begin().is_err() {
-        return;
-    }
-    std::thread::spawn(|| {
-        let mut said = |line: &str| eprintln!("history: {line}");
-        match walk(&mut said, &|| false) {
-            Ok(tally) => eprintln!("history: {tally}"),
-            Err(why) => eprintln!("history: the index could not be read: {why}"),
+    let first = begin().is_ok();
+    std::thread::spawn(move || {
+        if first {
+            let mut said = |line: &str| eprintln!("history: {line}");
+            match walk(&mut said, &|| false) {
+                Ok((summary, _)) => eprintln!("history: {summary}"),
+                Err(why) => eprintln!("history: the index could not be read: {why}"),
+            }
+        }
+        loop {
+            std::thread::sleep(EVERY);
+            if begin().is_err() {
+                continue;
+            }
+            let mut lines = Vec::new();
+            let mut keep = |line: &str| lines.push(line.to_owned());
+            match walk(&mut keep, &|| false) {
+                Ok((_, false)) => {}
+                Ok((summary, true)) => {
+                    for line in &lines {
+                        eprintln!("history: {line}");
+                    }
+                    eprintln!("history: {summary}");
+                }
+                Err(why) => eprintln!("history: the index could not be read: {why}"),
+            }
         }
     });
-}
-
-/// Ask for one read of the index, if the last one finished at least `after` ago.
-///
-/// The reading tools call this after answering: they have just read what they needed out of the
-/// sources, so nothing waits on this walk. It is what keeps the index from falling hours behind,
-/// which would make every later answer read more of the sources to be current.
-///
-/// The check and the claim are two holds of the lock rather than one, which is harmless: two callers
-/// that both find the index stale both ask, and [`begin`] lets one of them through.
-fn start_if_idle_for(after: std::time::Duration) -> bool {
-    let due = {
-        let now = progress();
-        !now.running && due(now.finished, after)
-    };
-    if !due || begin().is_err() {
-        return false;
-    }
-    std::thread::spawn(|| {
-        let mut nothing = |_line: &str| {};
-        let _ = walk(&mut nothing, &|| false);
-    });
-    true
-}
-
-/// Whether a walk is due, given when the last one finished. A daemon that has never walked is due.
-fn due(finished: Option<std::time::Instant>, after: std::time::Duration) -> bool {
-    finished.map_or(true, |finished| finished.elapsed() >= after)
 }
 
 /// Claim the one walk. A second caller is told so rather than starting another, because two walks
@@ -131,8 +123,12 @@ fn begin() -> Result<(), String> {
     Ok(())
 }
 
-/// Read what has changed, and say how it went. The walk has already been claimed by [`begin`].
-fn walk(report: &mut dyn FnMut(&str), cancelled: &dyn Fn() -> bool) -> Result<String, String> {
+/// Read what has changed, and say how it went, and whether it read, marked or moved anything or
+/// met a fault. The walk has already been claimed by [`begin`].
+fn walk(
+    report: &mut dyn FnMut(&str),
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(String, bool), String> {
     let mut count = 0usize;
     let outcome = index::refresh(
         &mut |line| {
@@ -158,7 +154,6 @@ fn walk(report: &mut dyn FnMut(&str), cancelled: &dyn Fn() -> bool) -> Result<St
         Err(why) => {
             now.running = false;
             now.at = index::now();
-            now.finished = Some(std::time::Instant::now());
             now.saying = why.clone();
             now.trouble = vec![why.clone()];
             now.summary = why.clone();
@@ -204,13 +199,17 @@ fn walk(report: &mut dyn FnMut(&str), cancelled: &dyn Fn() -> bool) -> Result<St
     for why in &now.trouble {
         said.push_str(&format!("\n  {why}"));
     }
+    let something = tally.read > 0
+        || tally.gone > 0
+        || moved.moved > 0
+        || moved.recovered > 0
+        || !now.trouble.is_empty();
     now.summary = said.clone();
     now.running = false;
     now.at = index::now();
-    now.finished = Some(std::time::Instant::now());
     drop(now);
     mcp::changed(mcp::STATUS);
-    Ok(said)
+    Ok((said, something))
 }
 
 /// The index, as a status card shows it.
@@ -410,18 +409,6 @@ fn bytes_of(session: &Found) -> u64 {
         .sum()
 }
 
-/// Ask the index to read itself again, at most hourly.
-///
-/// A search has just answered without it, so nothing waits on this one: it keeps the index from
-/// falling a day behind, which would make every later answer read more of the sources. An hour is
-/// long because the index is a convenience and the sources are the truth.
-fn index_again_if_due() {
-    const EVERY: std::time::Duration = std::time::Duration::from_secs(60 * 60);
-    if !start_if_idle_for(EVERY) {
-        return;
-    }
-}
-
 /// Search every indexed turn, and what the sources have said since the index read them.
 pub fn search(ctx: &Ctx) -> Result<Out, String> {
     let wanted = wanted(ctx)?;
@@ -443,7 +430,6 @@ pub fn search(ctx: &Ctx) -> Result<Out, String> {
     if hits.is_empty() {
         out["note"] = json!(empty_note()?);
     }
-    index_again_if_due();
     Ok(Out::Data(out))
 }
 
@@ -513,7 +499,6 @@ pub fn find_chats(ctx: &Ctx) -> Result<Out, String> {
             "No indexed conversation matched every clue. Try one distinctive word, remove guessed filters, or try another spelling. Check coverage before concluding the conversation is absent."
         );
     }
-    index_again_if_due();
     Ok(Out::Data(out))
 }
 
@@ -618,7 +603,6 @@ pub fn list_chats(ctx: &Ctx) -> Result<Out, String> {
     if chats.is_empty() {
         out["note"] = json!(empty_note()?);
     }
-    index_again_if_due();
     Ok(out.into())
 }
 
@@ -926,27 +910,5 @@ fn shell_word(text: &str) -> String {
         text.to_owned()
     } else {
         format!("'{}'", text.replace('\'', "'\"'\"'"))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The rule that keeps the index from falling behind is about how long ago the last walk
-    /// finished, not about when a search ran: a search asks for one at most hourly.
-    #[test]
-    fn a_walk_is_asked_for_at_most_hourly() {
-        let hour = std::time::Duration::from_secs(60 * 60);
-        let ago = |seconds: u64| {
-            std::time::Instant::now().checked_sub(std::time::Duration::from_secs(seconds))
-        };
-        assert!(due(None, hour), "a daemon that has never walked is due");
-        assert!(
-            !due(ago(0), hour),
-            "a walk that just finished is not due again"
-        );
-        assert!(!due(ago(60 * 30), hour), "half an hour is not an hour");
-        assert!(due(ago(60 * 61), hour), "an hour and a minute is due");
     }
 }

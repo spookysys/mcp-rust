@@ -123,11 +123,16 @@ index read them: the part of a source that is newer than the index is read from 
 searched with the rest. That read writes nothing, waits for nothing, and is bounded: the newest
 conversations, and a size limit, with what it left named in the answer.
 
-A refresh starts when the daemon starts. Further refreshes happen when you call `refresh`, select
-**Read what is new**, or after a search that found a source newer than the index, at most once an hour.
-The hourly read is what keeps the index from falling behind, so a search usually has little to read.
-A large initial index can take several minutes; searches answer from the sources and the finished
-entries while it runs.
+A refresh starts when the daemon starts, and then every five minutes. You can also call `refresh` or
+select **Read what is new**. A refresh with nothing changed only lists the stores and compares change
+markers, which took 0.17 s for 1,678 conversations. So the index stays close to the sources, and a
+search has little to read itself. A refresh writes to the journal only when it read, marked or moved
+a conversation. A large initial index can take several minutes; searches answer from the sources and
+the finished entries while it runs.
+
+While the archive has a destination, the first refresh lists the destination and reads back what
+the index lacks. It does that again only when the destination changes, because the listing is a
+network call.
 
 Searches use separate read-only SQLite connections with WAL enabled.
 They read committed data while a refresh writes.
@@ -196,9 +201,10 @@ answer from the index without the network. `read_chat` says that the conversatio
 `continue_command` says that it must be restored first. The index holds at most 64 KiB of text per
 turn, so that is also the limit for an archived conversation.
 
-Each refresh with a destination set lists the destination, also while the archive is off. Files that
-no archived conversation in the index names are downloaded into the cache directory, read, and
-deleted again. That is how a lost index, or one on another machine, gets the archived conversations
+The first refresh with a destination set lists the destination, also while the archive is off. It
+does that again when the destination changes, or when the last listing failed. Files that no
+archived conversation in the index names are downloaded into the cache directory, read, and deleted
+again. That is how a lost index, or one on another machine, gets the archived conversations
 back. When the destination
 cannot be reached, the index keeps what it has and the refresh reports the error.
 

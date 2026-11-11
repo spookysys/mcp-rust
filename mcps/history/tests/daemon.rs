@@ -894,8 +894,8 @@ fn a_search_reads_what_the_index_has_not_caught_up_with_and_writes_nothing() {
         "the already indexed turn is still found: {older:#?}"
     );
 
-    // Nothing was written: the index is the same file it was a moment ago, because the walk that
-    // would take this turn is the one the hour rule holds back.
+    // Nothing was written: the index is the same file it was a moment ago. A search starts no walk,
+    // and the timer's next walk is minutes away.
     let after = std::fs::metadata(&index)
         .expect("the index")
         .modified()
