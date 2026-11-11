@@ -313,13 +313,13 @@ const FRESH_TURNS: usize = 2_000;
 /// A conversation that its source rewrote is read whole, and its turns stand in for the index's rows
 /// in this answer, because the old turn numbers no longer line up with the source. Turns that the
 /// rewrite removed are out of this answer; the next walk keeps them, see `index::keep_earlier`.
-fn reading_now() -> Result<index::Fresh, String> {
+fn reading_now(snapshot: &index::Snapshot) -> Result<index::Fresh, String> {
     // A settings file this daemon cannot read is a problem for the status card to report, not a reason
     // for a search to fail: the index still answers, and it says nothing was read fresh.
     let Ok(settings) = settings::all() else {
         return Ok(index::Fresh::none());
     };
-    let known = index::known()?;
+    let known = snapshot.known()?;
     let mut changed: Vec<(Client, PathBuf, Found, Option<index::Known>)> = Vec::new();
     let mut left: Vec<String> = Vec::new();
 
@@ -430,8 +430,9 @@ fn bytes_of(session: &Found) -> u64 {
 pub fn search(ctx: &Ctx) -> Result<Out, String> {
     let wanted = wanted(ctx)?;
     let query = ctx.str("query")?;
-    let fresh = reading_now()?;
-    let hits = index::search(query, &wanted, &fresh)?;
+    let snapshot = index::Snapshot::open()?;
+    let fresh = reading_now(&snapshot)?;
+    let hits = index::search(&snapshot, query, &wanted, &fresh)?;
     let shown = hits.iter().map(hit_json).collect::<Vec<Value>>();
 
     let mut out = json!({
@@ -457,8 +458,9 @@ pub fn find_chats(ctx: &Ctx) -> Result<Out, String> {
     // Every match is needed to count them, and the grouping below cuts the answer down anyway. What
     // is capped is the answer, not the reading.
     wanted.limit = 0;
-    let fresh = reading_now()?;
-    let hits = index::find_chats(query, &wanted, &fresh)?;
+    let snapshot = index::Snapshot::open()?;
+    let fresh = reading_now(&snapshot)?;
+    let hits = index::find_chats(&snapshot, query, &wanted, &fresh)?;
 
     let mut order: Vec<(String, String)> = Vec::new();
     let mut grouped: std::collections::HashMap<(String, String), Vec<&index::Hit>> =
@@ -611,8 +613,9 @@ pub fn list_chats(ctx: &Ctx) -> Result<Out, String> {
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let asked = limit(ctx, 20, MOST_HITS);
-    let fresh = reading_now()?;
-    let chats = index::sessions(client.as_deref(), sub, asked, &fresh)?;
+    let snapshot = index::Snapshot::open()?;
+    let fresh = reading_now(&snapshot)?;
+    let chats = index::sessions(&snapshot, client.as_deref(), sub, asked, &fresh)?;
     let mut out = json!({ "chats": chats });
     if !fresh.note().is_empty() {
         out["fresh"] = json!(fresh.note());

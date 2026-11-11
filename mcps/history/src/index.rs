@@ -18,7 +18,9 @@
 //! # Reading it while it is being written
 //!
 //! Searches use independent read-only connections. WAL lets them read committed data during refresh writes.
-//! Each conversation update remains atomic.
+//! Each conversation update remains atomic. One answer reads one [`Snapshot`]: the cursors, the turns
+//! read from the sources after them, and every query come from the same committed state, also when a
+//! refresh commits in the middle of the answer.
 //!
 //! # Reading current conversations
 //!
@@ -444,9 +446,52 @@ pub struct Known {
 
 /// Every conversation the index already has, with what says whether it needs another read.
 pub fn known() -> Result<HashMap<(String, String), Known>, String> {
-    read(|index| {
-        let mut query = index
-            .conn
+    read(|index| known_on(&index.conn))
+}
+
+/// One consistent view of the index for the length of one answer.
+///
+/// A read transaction in WAL mode sees the index as it was at its first read, whatever a refresh
+/// commits afterwards, and it does not block that refresh. So the cursors that say where the
+/// sources' new turns begin, and the rows that the queries find, describe the same moment, and the
+/// turn numbers of the two halves of an answer agree.
+pub struct Snapshot {
+    conn: Connection,
+    // Dropped after the connection, because fields drop in order.
+    _ready: RwLockReadGuard<'static, bool>,
+}
+
+impl Snapshot {
+    pub fn open() -> Result<Snapshot, String> {
+        let ready = ready()?;
+        Ok(Snapshot {
+            conn: snapshot_on(&path()?)?,
+            _ready: ready,
+        })
+    }
+
+    /// Every conversation the index has in this view.
+    pub fn known(&self) -> Result<HashMap<(String, String), Known>, String> {
+        known_on(&self.conn)
+    }
+}
+
+/// Open `at` read-only and start the read transaction that fixes what it sees.
+fn snapshot_on(at: &Path) -> Result<Connection, String> {
+    let conn = Connection::open_with_flags(at, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| e.to_string())?;
+    conn.busy_timeout(std::time::Duration::from_secs(10))
+        .map_err(|e| e.to_string())?;
+    conn.execute_batch("begin").map_err(|e| e.to_string())?;
+    // The view is fixed at the first read, not at `begin`.
+    conn.query_row("select count(*) from session", [], |_| Ok(()))
+        .map_err(|e| e.to_string())?;
+    Ok(conn)
+}
+
+fn known_on(conn: &Connection) -> Result<HashMap<(String, String), Known>, String> {
+    {
+        let mut query = conn
             .prepare("select client, id, stamp, cursor, turns, title, updated, sub, restored, gone \
              from session")
             .map_err(|e| e.to_string())?;
@@ -473,7 +518,7 @@ pub fn known() -> Result<HashMap<(String, String), Known>, String> {
             out.insert(key, known);
         }
         Ok(out)
-    })
+    }
 }
 
 /// The stamp as the index keeps it.
@@ -1064,19 +1109,29 @@ pub fn fresh(
 }
 
 /// Search every indexed turn, and the turns read from the sources for this call.
-pub fn search(query: &str, wanted: &Wanted, fresh: &Fresh) -> Result<Vec<Hit>, String> {
+pub fn search(
+    snapshot: &Snapshot,
+    query: &str,
+    wanted: &Wanted,
+    fresh: &Fresh,
+) -> Result<Vec<Hit>, String> {
     let match_expression = expression(query)?;
-    search_expression(match_expression, wanted, fresh)
+    search_expression(&snapshot.conn, match_expression, wanted, fresh)
 }
 
 /// Match each clue within a conversation, while applying filters to every contributing turn.
-pub fn find_chats(query: &str, wanted: &Wanted, fresh: &Fresh) -> Result<Vec<Hit>, String> {
+pub fn find_chats(
+    snapshot: &Snapshot,
+    query: &str,
+    wanted: &Wanted,
+    fresh: &Fresh,
+) -> Result<Vec<Hit>, String> {
     let terms = expressions(query)?;
     let mut wanted = wanted.clone();
     wanted.limit = 0;
-    let mut hits = search_expression(terms[0].clone(), &wanted, fresh)?;
+    let mut hits = search_expression(&snapshot.conn, terms[0].clone(), &wanted, fresh)?;
     for term in &terms[1..] {
-        let next = search_expression(term.clone(), &wanted, fresh)?;
+        let next = search_expression(&snapshot.conn, term.clone(), &wanted, fresh)?;
         let matching: std::collections::HashSet<_> = next
             .iter()
             .map(|hit| (hit.client.clone(), hit.session.clone()))
@@ -1100,6 +1155,7 @@ pub fn find_chats(query: &str, wanted: &Wanted, fresh: &Fresh) -> Result<Vec<Hit
 }
 
 fn search_expression(
+    conn: &Connection,
     match_expression: String,
     wanted: &Wanted,
     fresh: &Fresh,
@@ -1110,7 +1166,7 @@ fn search_expression(
         Some(conn) => query_on(conn, &match_expression, wanted)?,
         None => Vec::new(),
     };
-    let from_index = read(|index| query_on(&index.conn, &match_expression, wanted))?;
+    let from_index = query_on(conn, &match_expression, wanted)?;
     hits.extend(from_index.into_iter().filter(|hit| {
         !fresh
             .replaced
@@ -1194,18 +1250,17 @@ fn query_on(
 /// one whose every turn was the harness talking, is not something anybody is looking for, and it
 /// would sit at the top of this list for as long as it was the newest thing there.
 pub fn sessions(
+    snapshot: &Snapshot,
     client: Option<&str>,
     sub: bool,
     limit: usize,
     fresh: &Fresh,
 ) -> Result<Vec<Value>, String> {
-    let client = client.map(str::to_owned);
-    let named = client.clone();
-    let mut out = read(move |index| sessions_on(&index.conn, named.as_deref(), sub, limit))?;
+    let mut out = sessions_on(&snapshot.conn, client, sub, limit)?;
     if let Some(conn) = &fresh.conn {
         // A conversation whose source changed is listed as the source has it now: its name, its
         // directory and its newest turn are the ones on disk, not the ones the index read.
-        for row in sessions_on(conn, client.as_deref(), sub, limit)? {
+        for row in sessions_on(conn, client, sub, limit)? {
             out.retain(|other| {
                 !(other["client"] == row["client"] && other["session"] == row["session"])
             });
@@ -1412,5 +1467,68 @@ mod tests {
         for empty in ["", "   ", "-", "***"] {
             assert!(expression(empty).is_err(), "{empty:?} was accepted");
         }
+    }
+
+    /// A refresh that rewrites a conversation and commits while an answer is being put together
+    /// changes nothing that the answer sees: its cursors and its rows stay those of one moment.
+    /// The file is made here, without `connect`, which would move a real index from the cache
+    /// directory.
+    #[test]
+    fn a_snapshot_keeps_its_view_while_a_refresh_commits() {
+        let dir = std::env::temp_dir().join(format!("history-snapshot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = dir.join(FILE);
+        let writer = Connection::open(&at).unwrap();
+        writer.execute_batch("pragma journal_mode=WAL;").unwrap();
+        writer.execute_batch(SCHEMA).unwrap();
+        writer
+            .execute_batch(
+                "insert into session (client, id, title, dir, sub, started, updated, turns, stamp,
+                                      key, cursor)
+                     values ('claude', 'one', '', '', 0, 1, 1, 2, 'before', '', 'offset:100');
+                 insert into turn (text, client, session, ordinal, role, at, sub) values
+                     ('the first old turn', 'claude', 'one', 0, 'user', 1, 0),
+                     ('the second old turn', 'claude', 'one', 1, 'assistant', 1, 0);",
+            )
+            .unwrap();
+
+        let snapshot = snapshot_on(&at).unwrap();
+        writer
+            .execute_batch(
+                "begin;
+                 delete from turn where client = 'claude' and session = 'one';
+                 insert into turn (text, client, session, ordinal, role, at, sub)
+                     values ('the only new turn', 'claude', 'one', 0, 'user', 2, 0);
+                 update session set turns = 1, stamp = 'after', cursor = 'offset:20'
+                     where client = 'claude' and id = 'one';
+                 commit;",
+            )
+            .unwrap();
+
+        let wanted = Wanted::default();
+        let known = known_on(&snapshot).unwrap();
+        let row = &known[&("claude".to_owned(), "one".to_owned())];
+        assert_eq!((row.cursor.as_str(), row.turns), ("offset:100", 2));
+        let old = query_on(&snapshot, &expression("old").unwrap(), &wanted).unwrap();
+        assert_eq!(
+            old.iter().map(|hit| hit.ordinal).collect::<Vec<_>>(),
+            [0, 1]
+        );
+        assert!(
+            query_on(&snapshot, &expression("new").unwrap(), &wanted)
+                .unwrap()
+                .is_empty()
+        );
+
+        let later = snapshot_on(&at).unwrap();
+        assert_eq!(
+            query_on(&later, &expression("new").unwrap(), &wanted)
+                .unwrap()
+                .len(),
+            1
+        );
+        drop((snapshot, later, writer));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

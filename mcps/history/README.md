@@ -138,7 +138,9 @@ the index lacks. It does that again only when the destination changes, because t
 network call.
 
 Searches use separate read-only SQLite connections with WAL enabled.
-They read committed data while a refresh writes.
+They read committed data while a refresh writes. One answer reads one snapshot of the index: the
+change markers, the turns read from the sources after them, and every query see the same moment,
+also when a refresh commits during the answer.
 Each changed conversation updates its entries in one transaction.
 Change markers include source paths, transcript files, and timestamps. Agy markers also track its SQLite write-ahead log.
 A conversation split across continuation files has one index entry with the turns from those files.
