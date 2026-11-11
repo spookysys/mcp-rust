@@ -146,7 +146,19 @@ fn serve(
             .expect("the request log")
             .push(format!("{head}\n{}", String::from_utf8_lossy(&body)));
         let signed_in = head.contains(&format!("authorization: Bearer {TOKEN}"));
+        // A real Streamable HTTP server answers 406 unless one Accept line names both types, so the
+        // fake does too. A second Accept line from a default does not count.
+        let accept: Vec<&str> = head
+            .lines()
+            .filter_map(|line| line.strip_prefix("accept: "))
+            .collect();
+        let streamable = accept.len() == 1
+            && accept[0].contains("application/json")
+            && accept[0].contains("text/event-stream");
         match mode {
+            Mode::Http | Mode::OAuth if method == "POST" && path == "/mcp" && !streamable => {
+                answer(&mut stream, 406, "text/plain", b"accept both types", &[]);
+            }
             Mode::OAuth if method == "POST" && path == "/mcp" && !signed_in => {
                 let challenge = format!(
                     "Bearer resource_metadata=\"http://127.0.0.1:{port}/.well-known/oauth-protected-resource/mcp\""
@@ -349,6 +361,7 @@ fn reason(status: u16) -> &'static str {
         401 => "Unauthorized",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        406 => "Not Acceptable",
         _ => "Answer",
     }
 }

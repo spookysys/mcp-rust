@@ -437,7 +437,14 @@ impl Client {
             request.push_str(&format!("Authorization: {}\r\n", self.auth));
         }
         request.push_str("User-Agent: mcp-rust\r\n");
-        request.push_str("Accept: */*\r\n");
+        // A caller's own Accept replaces the default. A second Accept line is not merged by every
+        // server: a Streamable HTTP server reads the first one, and answers `*/*` with 406.
+        if !headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("accept"))
+        {
+            request.push_str("Accept: */*\r\n");
+        }
         for (name, value) in headers {
             request.push_str(&format!("{name}: {value}\r\n"));
         }
@@ -1157,6 +1164,8 @@ mod tests {
             "{}",
             requests[0]
         );
+        // The caller's Accept replaces the default, so the server sees one line.
+        assert_eq!(requests[0].matches("Accept:").count(), 1, "{}", requests[0]);
     }
 
     #[test]
