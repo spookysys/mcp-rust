@@ -7,7 +7,7 @@
 //! |---|---|---|
 //! | OpenCode | `~/.local/share/opencode/opencode.db` | SQLite: `session_v2` and `session_message` rows |
 //! | Claude Code | `~/.claude/projects/<dir>/<id>.jsonl` | one JSON object per line, one file per session |
-//! | Codex | `~/.codex/sessions/<year>/<month>/<day>/rollout-*.jsonl` | the same, with a `session_meta` line first |
+//! | Codex | `~/.codex/sessions/<year>/<month>/<day>/rollout-*.jsonl` | the same, with a `session_meta` line first; older files compressed as `.jsonl.zst` |
 //! | Agy | `~/.gemini/antigravity-cli/conversations/<id>.db` | SQLite, with each turn a protobuf message |
 //!
 //! Everything above those four lives on the two types below. A [`Found`] is a conversation as the
@@ -497,7 +497,7 @@ pub(crate) struct Lines {
 /// than read as a record. A file that shrank, or whose head changed, was rewritten: it is read from
 /// the start, which the caller can tell from `restarted`.
 pub(crate) fn lines_after(path: &Path, from: Option<(u64, u64)>) -> Result<Lines, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let bytes = text_of(path)?;
     let head = digest(&bytes[..bytes.len().min(64)]);
     let (start, restarted) = match from {
         Some((at, known)) if known == head && at <= bytes.len() as u64 => (at as usize, false),
@@ -539,6 +539,123 @@ fn digest(bytes: &[u8]) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     bytes.hash(&mut hasher);
     hasher.finish()
+}
+
+/// The ending of a file that a client compressed with zstd. Codex compresses its older conversations.
+const ZSTD: &str = ".zst";
+
+/// The name a file has without compression: the name a cursor knows it by. A file that a client
+/// compresses later holds the same text, so its cursor still applies.
+pub(crate) fn plain(path: &str) -> &str {
+    path.strip_suffix(ZSTD).unwrap_or(path)
+}
+
+/// A file's text, read from its start. A compressed file is decompressed while it is read, so every
+/// byte offset here counts the text, not the compressed bytes.
+pub(crate) fn open_text(path: &Path) -> Result<Box<dyn std::io::Read>, String> {
+    let file =
+        std::fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = std::io::BufReader::new(file);
+    Ok(match path.to_string_lossy().ends_with(ZSTD) {
+        true => Box::new(Zstd::new(file)),
+        false => Box::new(file),
+    })
+}
+
+/// A whole file's text.
+fn text_of(path: &Path) -> Result<Vec<u8>, String> {
+    if !path.to_string_lossy().ends_with(ZSTD) {
+        return std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()));
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut open_text(path)?, &mut bytes)
+        .map_err(|e| format!("cannot decompress {}: {e}", path.display()))?;
+    Ok(bytes)
+}
+
+/// About how many bytes of text a file holds, without reading it. For a compressed file this is the
+/// size that its first frame header gives. That is all of it for a file that `zstd` wrote in one frame.
+pub(crate) fn text_len(path: &Path) -> Option<u64> {
+    let len = std::fs::metadata(path).ok()?.len();
+    if !path.to_string_lossy().ends_with(ZSTD) {
+        return Some(len);
+    }
+    let mut decoder = ruzstd::decoding::FrameDecoder::new();
+    let file = std::fs::File::open(path).ok()?;
+    match decoder.init(std::io::BufReader::new(file)) {
+        Ok(()) if decoder.content_size() > 0 => Some(decoder.content_size()),
+        _ => Some(len),
+    }
+}
+
+/// The largest zstd window this daemon accepts. `zstd` writes a small file as one segment whose
+/// window is the whole text, so the decoder's default limit of 128 MiB would refuse a large one.
+const ZSTD_WINDOW: u64 = 1 << 30;
+
+/// The text of a zstd stream, frame after frame. A stream can hold several frames, and skippable
+/// frames that hold no text.
+struct Zstd<R> {
+    source: R,
+    decoder: ruzstd::decoding::FrameDecoder,
+    /// Whether a frame is being read.
+    open: bool,
+}
+
+impl<R: std::io::Read> Zstd<R> {
+    fn new(source: R) -> Zstd<R> {
+        let mut decoder = ruzstd::decoding::FrameDecoder::new();
+        decoder.set_max_window_size(ZSTD_WINDOW);
+        Zstd {
+            source,
+            decoder,
+            open: false,
+        }
+    }
+}
+
+impl<R: std::io::Read> std::io::Read for Zstd<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use ruzstd::decoding::BlockDecodingStrategy;
+        use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if !self.open {
+                match self.decoder.init(&mut self.source) {
+                    Ok(()) => self.open = true,
+                    // No next frame: the stream ended where a frame could begin.
+                    Err(FrameDecoderError::ReadFrameHeaderError(
+                        ReadFrameHeaderError::MagicNumberReadError(e),
+                    )) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(0),
+                    Err(FrameDecoderError::ReadFrameHeaderError(
+                        ReadFrameHeaderError::SkipFrame { length, .. },
+                    )) => {
+                        let skipped = std::io::copy(
+                            &mut (&mut self.source).take(u64::from(length)),
+                            &mut std::io::sink(),
+                        )?;
+                        if skipped < u64::from(length) {
+                            return Err(std::io::ErrorKind::UnexpectedEof.into());
+                        }
+                        continue;
+                    }
+                    Err(e) => return Err(std::io::Error::other(e)),
+                }
+            }
+            while self.decoder.can_collect() == 0 && !self.decoder.is_finished() {
+                self.decoder
+                    .decode_blocks(&mut self.source, BlockDecodingStrategy::UptoBlocks(1))
+                    .map_err(std::io::Error::other)?;
+            }
+            let read = self.decoder.read(buf)?;
+            if read > 0 {
+                return Ok(read);
+            }
+            // This frame is finished and drained. The next one, if there is one, follows it.
+            self.open = false;
+        }
+    }
 }
 
 /// Where a reader that walks rows stopped, for the two sources that keep a database: the row number

@@ -395,8 +395,7 @@ fn reading_now() -> Result<index::Fresh, String> {
 /// How much text a conversation's files hold, for the sources that keep files.
 fn bytes_of(session: &Found) -> u64 {
     crate::source::files_of(session)
-        .filter_map(|file| std::fs::metadata(file).ok())
-        .map(|meta| meta.len())
+        .filter_map(|file| crate::source::text_len(Path::new(file)))
         .sum()
 }
 

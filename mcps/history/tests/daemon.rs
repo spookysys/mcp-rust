@@ -1356,6 +1356,75 @@ fn a_new_continuation_is_read_before_refresh() {
     assert!(text.contains("fresh continuation"), "{text}");
 }
 
+/// Compress a file as Codex does: `x.jsonl` becomes `x.jsonl.zst`, and the plain file goes.
+fn compress(plain: &std::path::Path) {
+    let text = std::fs::read(plain).expect("the plain file");
+    let packed =
+        ruzstd::encoding::compress_to_vec(&text[..], ruzstd::encoding::CompressionLevel::Fastest);
+    let mut name = plain.as_os_str().to_owned();
+    name.push(".zst");
+    std::fs::write(PathBuf::from(name), packed).expect("the compressed file");
+    std::fs::remove_file(plain).expect("the plain file removed");
+}
+
+/// Codex compresses its older conversations. A compressed conversation is searched and read like a
+/// plain one, before and after a refresh.
+#[test]
+fn a_compressed_conversation_is_found_and_read() {
+    let alone = daemon();
+    let mut conn = alone.connect();
+    conn.open();
+    indexed(&mut conn);
+    let plain = alone
+        .stores
+        .codex_dir()
+        .join("2026/10/03/rollout-2026-10-03T07-00-00-01a00009-packed.jsonl");
+    std::fs::write(&plain, format!("{}\n{}\n",
+        json!({"type":"session_meta","payload":{"id":"01a00009-packed","cwd":"/tmp/packed","timestamp":"2026-10-03T07:00:00Z"}}),
+        json!({"type":"response_item","timestamp":"2026-10-03T07:00:01Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"where did the squeezed notes go"}]}}))).unwrap();
+    compress(&plain);
+
+    let fresh = hits(&mut conn, "squeezed notes", json!({ "client": "codex" }));
+    assert_eq!(fresh.len(), 1, "before a refresh: {fresh:?}");
+    indexed(&mut conn);
+    let found = hits(&mut conn, "squeezed notes", json!({ "client": "codex" }));
+    assert_eq!(found.len(), 1, "after a refresh: {found:?}");
+    assert_eq!(found[0]["session"], "01a00009-packed");
+
+    let read = conn.text(
+        "read_chat",
+        json!({ "client": "codex", "session": "01a00009-packed" }),
+    );
+    assert!(read.contains("where did the squeezed notes go"), "{read}");
+}
+
+/// A file that Codex compresses after the index read it holds the same text. The conversation stays
+/// in the index, and its turns are not read a second time.
+#[test]
+fn a_conversation_compressed_after_it_was_indexed_stays_once() {
+    let alone = daemon();
+    let mut conn = alone.connect();
+    conn.open();
+    indexed(&mut conn);
+    let before = hits(&mut conn, CODEX_CONTINUED, json!({ "client": "codex" }));
+    assert_eq!(before.len(), 1, "{before:?}");
+
+    let day = alone.stores.codex_dir().join("2026/10/03");
+    compress(&day.join("rollout-2026-10-03T08-00-00-01a00000-fixture.jsonl"));
+    compress(&day.join("rollout-2026-10-03T09-00-00-01a00000-fixture_01a00003-fixture.jsonl"));
+
+    for when in ["before a refresh", "after a refresh"] {
+        for said in [CODEX_SAID, CODEX_CONTINUED] {
+            let found = hits(&mut conn, said, json!({ "client": "codex" }));
+            assert_eq!(found.len(), 1, "{when}, `{said}`: {found:?}");
+            assert_eq!(found[0]["session"], "01a00000-fixture", "{when}: {found:?}");
+        }
+        let after = hits(&mut conn, CODEX_CONTINUED, json!({ "client": "codex" }));
+        assert_eq!(after[0]["turn"], before[0]["turn"], "{when}: {after:?}");
+        indexed(&mut conn);
+    }
+}
+
 #[test]
 fn invalid_settings_preserve_the_index_and_report_the_problem() {
     let alone = daemon();

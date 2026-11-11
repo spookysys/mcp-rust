@@ -13,14 +13,19 @@
 //! A tool's output is read from the `text` of its parts. Its parts can also hold an image as base64,
 //! which is not text, is enormous, and is not what anybody means by searching a conversation.
 //!
+//! Codex compresses older files to `rollout-<when>-<id>.jsonl.zst`. A compressed file is read as the
+//! text it holds, and a cursor knows it by its name without `.zst`. So a file that Codex compresses
+//! after the index read it is not read again.
+//!
 //! Codex is the one of the four that forks: an agent started inside a conversation gets a file of its
 //! own, with `parent_thread_id` pointing at the conversation that started it. Those are marked, and
 //! they stay out of a search unless somebody asks for them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 
 use serde_json::Value;
 
@@ -55,7 +60,7 @@ pub(super) fn sessions(root: &Path) -> Result<Vec<Found>, String> {
                     fs::read_dir(&day).map_err(|e| format!("cannot read {}: {e}", day.display()))?
                 {
                     let path = entry.map_err(|e| e.to_string())?.path();
-                    if path.extension().is_some_and(|e| e == "jsonl") {
+                    if super::plain(&path.to_string_lossy()).ends_with(".jsonl") {
                         files.push(path);
                     }
                 }
@@ -65,16 +70,39 @@ pub(super) fn sessions(root: &Path) -> Result<Vec<Found>, String> {
     // A file's name begins with the time it was started, so sorting by name puts a conversation's
     // files in the order their turns happened.
     files.sort();
+    // While a file is being compressed, both forms exist. The plain one is complete, and the
+    // compressed one may not be yet.
+    let plain: std::collections::HashSet<PathBuf> = files
+        .iter()
+        .filter(|path| path.extension().is_some_and(|e| e == "jsonl"))
+        .cloned()
+        .collect();
+    files.retain(|path| {
+        let name = path.to_string_lossy();
+        super::plain(&name) == name || !plain.contains(Path::new(super::plain(&name)))
+    });
 
+    // Reading a file's head costs far more than a `stat`, and most files have not changed since the
+    // last listing. So the heads are kept, by file and its stamp. The lock is held only to copy the
+    // map and to put it back, so listings that run at the same time do not wait for each other.
+    let known = mcp::lock(&HEADS, "the Codex file heads").clone();
+    let mut heads = HashMap::new();
     let mut held: BTreeMap<String, Vec<Part>> = BTreeMap::new();
     for path in files {
-        let Some(part) = Part::of(&path) else {
+        let stamp = super::file_stamp(&path);
+        let part = match known.get(&path) {
+            Some((before, part)) if *before == stamp => part.clone(),
+            _ => Part::of(&path, &stamp),
+        };
+        heads.insert(path, (stamp, part.clone()));
+        let Some(part) = part else {
             // A file with no `session_meta` is not a conversation: it failed before it began. Its
             // name would say nothing about what it was, so it is left out rather than guessed at.
             continue;
         };
         held.entry(part.id.clone()).or_default().push(part);
     }
+    *mcp::lock(&HEADS, "the Codex file heads") = heads;
 
     let mut found = Vec::new();
     for (id, parts) in held {
@@ -91,7 +119,11 @@ pub(super) fn sessions(root: &Path) -> Result<Vec<Found>, String> {
             sub: parts.iter().any(|part| part.sub),
             started: when,
             updated: parts.iter().map(|part| part.modified).max().unwrap_or(when),
-            stamp: parts.iter().map(Part::stamp).collect::<Vec<_>>().join(","),
+            stamp: parts
+                .iter()
+                .map(|part| part.stamp.as_str())
+                .collect::<Vec<_>>()
+                .join(","),
             key: join_files(
                 parts
                     .iter()
@@ -102,9 +134,20 @@ pub(super) fn sessions(root: &Path) -> Result<Vec<Found>, String> {
     Ok(found)
 }
 
+/// Each file's head as the last listing read it, with the file's stamp then. `None` is a file that
+/// is not a conversation.
+type Heads = HashMap<PathBuf, (String, Option<Part>)>;
+
+static HEADS: LazyLock<Mutex<Heads>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
 /// One file of a conversation, and what stands in the index for it.
+#[derive(Clone)]
 struct Part {
     path: PathBuf,
+    /// What this file looked like when its head was read, for the change marker of the conversation
+    /// it belongs to. Every file of the conversation contributes, so a change to any of them is a
+    /// change to all of it.
+    stamp: String,
     id: String,
     /// The directory the file says the session ran in.
     cwd: String,
@@ -126,8 +169,8 @@ impl Part {
     /// own instructions into the first line of every session, so this line alone can be half a
     /// megabyte, and reading the file twice to learn two things about it doubled the cost of asking
     /// whether anything had changed.
-    fn of(path: &Path) -> Option<Part> {
-        let file = fs::File::open(path).ok()?;
+    fn of(path: &Path, stamp: &str) -> Option<Part> {
+        let file = super::open_text(path).ok()?;
         let mut meta: Option<Value> = None;
         let mut asked = String::new();
         for line in BufReader::new(file.take(HEAD))
@@ -180,6 +223,7 @@ impl Part {
             .unwrap_or(when);
         Some(Part {
             path: path.to_path_buf(),
+            stamp: stamp.to_owned(),
             id,
             cwd: payload["cwd"].as_str().unwrap_or_default().to_owned(),
             when,
@@ -187,12 +231,6 @@ impl Part {
             sub: payload["parent_thread_id"].as_str().is_some(),
             asked,
         })
-    }
-
-    /// What this file looks like now, for the change marker of the conversation it belongs to. Every
-    /// file of the conversation contributes, so a change to any of them is a change to all of it.
-    fn stamp(&self) -> String {
-        super::file_stamp(&self.path)
     }
 }
 
@@ -208,7 +246,8 @@ fn dirs(at: &Path) -> Result<Vec<PathBuf>, String> {
 
 /// The id out of `rollout-2026-09-07T23-55-50-<id>.jsonl`, for a file whose own first line is gone.
 fn id_from_name(path: &Path) -> Option<String> {
-    let name = path.file_stem()?.to_str()?;
+    let name = path.file_name()?.to_str()?;
+    let name = super::plain(name).strip_suffix(".jsonl")?;
     // Everything after the time, which is five dash-separated fields.
     let rest = name.splitn(7, '-').nth(6)?;
     (!rest.is_empty()).then(|| rest.to_owned())
@@ -244,7 +283,7 @@ pub(super) fn messages(
     let mut entries = Vec::new();
     let mut restart = false;
     for file in files_of(session) {
-        let before = known.get(file).copied();
+        let before = known.get(super::plain(file)).copied();
         let lines = super::lines_after(Path::new(file), before)?;
         // A file the cursor named that had to be read from its start was rewritten in place: what is
         // in the index for this conversation no longer lines up with what is on disk.
@@ -268,7 +307,7 @@ pub(super) fn messages(
                 at += tail.len() as u64;
             }
         }
-        entries.push((file.to_owned(), at, lines.head));
+        entries.push((super::plain(file).to_owned(), at, lines.head));
     }
     Ok(Reading {
         messages,

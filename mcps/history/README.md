@@ -24,7 +24,7 @@ Later starts use the saved settings. They do not run detection again.
 |---|---|---|
 | OpenCode | `~/.local/share/opencode/opencode.db` | SQLite tables `session_v2` and `session_message` |
 | Claude Code | `~/.claude/projects/` | JSONL transcripts under project directories |
-| Codex | `~/.codex/sessions/` | JSONL transcripts under year, month, and day directories |
+| Codex | `~/.codex/sessions/` | JSONL transcripts under year, month, and day directories; older ones compressed as `.jsonl.zst` |
 | Agy (Antigravity) | `~/.gemini/antigravity-cli/conversations/` | SQLite files with protobuf turns; metadata in the adjacent `conversation_summaries.db` |
 
 Detection also checks `XDG_DATA_HOME` for OpenCode, `CLAUDE_CONFIG_DIR` for Claude Code,

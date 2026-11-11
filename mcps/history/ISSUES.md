@@ -11,8 +11,9 @@ A refresh deletes every conversation that the source no longer lists (`index.rs`
 The comment there assumes that a person deleted the conversation, or that the store moved.
 The archive work exempts archived conversations. All other vanished conversations are still deleted.
 
-Evidence, 2026-11-11: 514 Codex conversations were compressed to `.jsonl.zst` (see the next issue).
-The reader stopped listing them, and the index deleted them. Search and listing no longer found them.
+Evidence, 2026-11-11: Codex had compressed 514 conversation files to `.jsonl.zst`.
+The Codex reader read only `.jsonl` files then, so it stopped listing them, and the index deleted them.
+Search and listing no longer found them. The reader now reads compressed files, but the next change of this kind deletes history again.
 
 Impact: any change that hides a file from a reader deletes history from the index without a warning.
 Examples are a new file format, a renamed file, a changed store path, or a reader bug.
@@ -37,47 +38,15 @@ To resolve this issue:
 - Update the README sections "Storage and refreshes" and the module comment in `index.rs`, which describe the index as a cache.
 - Add daemon tests: a conversation whose file is removed or renamed stays searchable, and its answer says that it is gone.
 
-## Codex conversations in compressed files are not indexed
+## Resuming a compressed Codex conversation is not verified
 
-Codex keeps some conversations as `rollout-*.jsonl.zst` instead of `rollout-*.jsonl`.
-The Codex reader does not see these files. Search, listing, `read_chat` and `continue_command` cannot find those conversations.
+The Codex reader reads `rollout-*.jsonl.zst` files, so `continue_command` returns a `codex resume` command for them.
+Nobody has run that command on a compressed conversation yet.
 
-Evidence, 2026-11-11 (codex-cli 0.167.0):
+Evidence that it works: the Codex 0.167.0 binary contains `rollout-maintenance.lock` and `.jsonl.zst` beside its rollout listing code.
+So Codex itself very likely compresses the files and can list them.
 
-- `~/.codex/sessions` held 203 `.jsonl` files and 514 `.jsonl.zst` files.
-- All files up to 2026-10-31 01:26 were compressed. All files from 2026-10-31 08:21 on were plain.
-- The compressed files kept their original modification times.
-- `coverage` reported 178 Codex conversations, which matches the plain files only.
-- `find_chats` did not find a known Codex conversation from 2026-10-28.
-  `zstd -dc` on its file showed the expected `session_meta` line and turns.
-
-Cause: `source/codex.rs`, `sessions`, accepts only files whose extension is `jsonl`.
-The extension of `rollout-*.jsonl.zst` is `zst`, so the walk skips the file.
-
-Impact: when a conversation file changes from `.jsonl` to `.jsonl.zst`, the next refresh does not find it.
-Because of the previous issue, the index then deletes the conversation.
-The `coverage` count looks normal, so a person cannot see the loss.
-
-The archive is also affected. It gets each conversation's files from the reader (`files_of`).
-So it cannot move a compressed conversation to the archive now. After the reader fix, it moves the `.zst` files too.
-
-Unknown:
-
-- Which program compressed the files, and when. Codex itself is the likely cause, but this is not verified.
-- Whether `codex resume` can open a compressed conversation. `continue_command` depends on it.
-
-To resolve this issue:
-
-- Read `rollout-*.jsonl.zst` in the Codex reader, with streaming decompression.
-  A compressed conversation is then an ordinary local conversation. It needs no special state in the index.
-- Treat a `.jsonl` file and a `.jsonl.zst` file with the same name as one file. Use the plain file if both exist.
-- Make sure that the change stamp and the cursor stay valid for compressed files.
-  A compressed file is not appended to, so a full read when the stamp changes is sufficient.
-- Make sure that `read_chat` reads the compressed file and that the archive copies it.
-- Add a daemon test with a compressed Codex conversation.
-  Include a test for a file that changes from plain to compressed: the conversation must stay in the index.
-- Check whether the other clients' readers can meet compressed files.
-- After the fix, run `refresh`. Confirm that `coverage` counts about 700 Codex conversations, and that a search finds the 2026-10-28 conversation.
+To resolve this issue, run the command from `continue_command` for a compressed conversation, and check that Codex opens it.
 
 ## The index is not refreshed at regular intervals
 
@@ -88,12 +57,21 @@ Impact: the next search must read a large tail from the sources, and the limits 
 Evidence: on 2026-11-11 one search read 1,236 tail turns from 8 conversations.
 
 A refresh that finds nothing changed only lists the stores and compares stamps, so a short interval is cheap.
+A search lists every store too, to find its tail.
+
+Measured 2026-11-11, release build:
+
+- Codex alone (688 conversations): a refresh with no changes took 0.1 s, and a search took 0.07 s.
+  The Codex reader keeps each file's head by the file's stamp, so a listing reads only changed files.
+  Without that, a listing read the head of every file, which took about 3 s with the compressed files.
+- The installed daemon with all four stores: a search took about 1 s. The other readers do not keep heads.
+  Measure each reader's listing, and give it the same treatment where it is slow.
 
 To resolve this issue:
 
 - Refresh on a timer, with an interval of minutes, not an hour.
 - Keep one refresh at a time, as `begin` does now.
-- Measure the duration of a refresh with no changes on the real stores, and choose the interval from that.
+- Measure the duration of a refresh with no changes on all four real stores, and choose the interval from that.
 
 Related: `README.md`, "Storage and refreshes", says that a search starts a refresh only when it found a source newer than the index.
 The code starts one after any search when the last refresh is an hour old. Correct the README with the fix.

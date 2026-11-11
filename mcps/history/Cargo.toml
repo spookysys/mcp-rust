@@ -28,3 +28,6 @@ serde_json = { workspace = true }
 # `bundled` compiles SQLite in, and libsqlite3-sys builds that copy with FTS5, which is the whole
 # reason for the dependency: bm25 ranking and snippets come with it. No `syn` comes with it.
 rusqlite = { version = "0.32", features = ["bundled"] }
+# Codex compresses its older conversations to `.jsonl.zst`. This is a zstd decoder in Rust, with no
+# dependencies. Its default `hash` feature only verifies frame checksums, so it is off.
+ruzstd = { version = "0.9", default-features = false, features = ["std"] }
