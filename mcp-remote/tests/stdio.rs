@@ -432,6 +432,8 @@ struct Proc {
     /// Where the fake `xdg-open` writes each URL this process asks it to open.
     opened: PathBuf,
     next_id: i64,
+    /// The test's own directory, removed after the child is stopped.
+    _scratch: Scratch,
 }
 
 impl Proc {
@@ -440,8 +442,8 @@ impl Proc {
         let far = Far::start(mode);
         let mut command = Command::new(env!("CARGO_BIN_EXE_mcp-remote"));
         command.arg(far.url()).args(args);
-        let (child, opened) = spawn(command);
-        let mut child = child;
+        let (mut child, scratch) = spawn(command);
+        let opened = scratch.0.join("opened");
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().expect("stdout was piped");
         let (tx, lines) = mpsc::channel();
@@ -463,6 +465,7 @@ impl Proc {
             lines,
             opened,
             next_id: 0,
+            _scratch: scratch,
         }
     }
 
@@ -529,27 +532,44 @@ impl Drop for Proc {
     }
 }
 
+/// A directory of one test's own, under the temporary directory Cargo keeps in `target/`. It is
+/// removed when the test ends, also when the test fails, so a test run leaves nothing behind.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Scratch {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("mcp-remote-test-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("a test directory");
+        Scratch(dir)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Start `command` the way an agent would, with the fake tools first on `PATH`, a runtime directory
-/// of its own, and `KEY` set for the tests that fill in a header. Returns the child and the file the
-/// fake `xdg-open` writes to.
-fn spawn(mut command: Command) -> (Child, PathBuf) {
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("mcp-remote-test-{}-{n}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("a runtime directory");
-    let opened = dir.join("opened");
+/// of its own, and `KEY` set for the tests that fill in a header. The fake `xdg-open` writes to
+/// `opened` in the returned directory.
+fn spawn(mut command: Command) -> (Child, Scratch) {
+    let scratch = Scratch::new();
     let child = command
         .env("PATH", bin_dir())
-        .env("XDG_RUNTIME_DIR", &dir)
-        .env("OPENED", &opened)
+        .env("XDG_RUNTIME_DIR", &scratch.0)
+        .env("OPENED", scratch.0.join("opened"))
         .env("KEY", "the-key")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("mcp-remote starts");
-    (child, opened)
+    (child, scratch)
 }
 
 /// Wait for a child to exit, and stop it if it does not within 10 seconds.
@@ -572,13 +592,17 @@ fn wait(child: &mut Child) -> ExitStatus {
 ///
 /// `secret-tool` stores nothing and finds nothing, which is exactly the state of a server nobody has
 /// signed in to. `xdg-open` writes the URL it was given to the file `$OPENED` names, which each test
-/// sets for its own process. The directory is written once per test run: rewriting a script while
-/// another test runs it fails with "text file busy".
+/// sets for its own process.
+///
+/// The directory has one fixed place in `target/`, so test runs do not pile up copies. Each script is
+/// written under a temporary name and renamed into place. A run that is executing the old script
+/// keeps it, because the rename replaces the name and not the file, and so no run meets "text file
+/// busy".
 fn bin_dir() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("mcp-remote-bin-{}", std::process::id()));
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("mcp-remote-bin");
         fs::create_dir_all(&dir).expect("a bin directory");
         for (name, script) in [
             (
@@ -590,9 +614,10 @@ fn bin_dir() -> &'static Path {
                 "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"$OPENED\"\n",
             ),
         ] {
-            let tool = dir.join(name);
-            fs::write(&tool, script).expect("a fake tool");
-            fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).expect("an executable");
+            let fresh = dir.join(format!("{name}.{}", std::process::id()));
+            fs::write(&fresh, script).expect("a fake tool");
+            fs::set_permissions(&fresh, fs::Permissions::from_mode(0o755)).expect("an executable");
+            fs::rename(&fresh, dir.join(name)).expect("the fake tool in place");
         }
         dir
     })
@@ -716,7 +741,7 @@ fn a_command_line_that_cannot_work_stops_at_once() {
         "--header",
         "Authorization: Bearer ${MISSING}",
     ]);
-    let (mut child, _) = spawn(command);
+    let (mut child, _scratch) = spawn(command);
     let status = wait(&mut child);
     assert_eq!(status.code(), Some(2));
     let mut said = String::new();
