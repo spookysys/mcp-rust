@@ -46,6 +46,14 @@ mcp = { path = "mcps/libs" }
 # ask for `features = ["tls"]` and get rustls with it.
 net = { path = "net", default-features = false }
 
+# Full debug info multiplies a target directory by about eight. Line tables keep backtraces readable.
+# Dependencies carry no debug data; the crates worth debugging are the ones in this repository.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
