@@ -37,7 +37,7 @@ impl std::ops::Deref for Alone {
 }
 
 fn scratch() -> PathBuf {
-    std::env::temp_dir().join(format!("mcp-mediacaption-tests-{}", std::process::id()))
+    mcp::testing::run_dir(env!("CARGO_TARGET_TMPDIR"), "mediacaption-tests")
 }
 
 /// Where the daemon's settings land.

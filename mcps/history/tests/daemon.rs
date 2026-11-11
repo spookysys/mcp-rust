@@ -37,7 +37,7 @@ impl std::ops::Deref for Alone {
 
 /// The scratch tree: a home directory, and the two XDG directories under it.
 fn scratch() -> PathBuf {
-    std::env::temp_dir().join(format!("mcp-history-tests-{}", std::process::id()))
+    mcp::testing::run_dir(env!("CARGO_TARGET_TMPDIR"), "history-tests")
 }
 
 fn daemon() -> Alone {

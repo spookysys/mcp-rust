@@ -32,7 +32,7 @@ impl std::ops::Deref for Alone {
 
 /// Where this binary's daemons keep their room.
 fn data_dir() -> PathBuf {
-    std::env::temp_dir().join(format!("mcp-botparty-tests-{}", std::process::id()))
+    mcp::testing::run_dir(env!("CARGO_TARGET_TMPDIR"), "botparty-tests")
 }
 
 /// Serialize tests that share the temporary data directory.

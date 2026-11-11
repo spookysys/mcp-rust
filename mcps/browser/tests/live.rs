@@ -33,8 +33,8 @@ document.querySelector(\"input\").value;return false'>Send</button>\
 /// time cannot share one. That refusal is the same one a person meets when their own Chrome already
 /// has the profile open, and `chrome.rs` explains it in those words.
 fn profile(which: &str) -> String {
-    std::env::temp_dir()
-        .join(format!("mcp-browser-live-{}-{which}", std::process::id()))
+    mcp::testing::run_dir(env!("CARGO_TARGET_TMPDIR"), "browser-live")
+        .join(which)
         .display()
         .to_string()
 }

@@ -16,13 +16,37 @@
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
 use serde_json::{Value, json};
+
+/// A directory for what one test binary keeps for its whole run, such as the settings that every
+/// daemon in that run reads. Give the test's `env!("CARGO_TARGET_TMPDIR")` as `base`.
+///
+/// The name holds this process's id, so two runs at the same time do not share a directory. Nothing
+/// removes it when the run ends, because a process runs no destructor for a static. So each call
+/// removes the directories of `name` that earlier runs left, after their process has ended. At most
+/// one directory per test binary stays in `target/` after a run.
+pub fn run_dir(base: &str, name: &str) -> PathBuf {
+    let base = Path::new(base);
+    for entry in fs::read_dir(base).into_iter().flatten().flatten() {
+        let file = entry.file_name();
+        let pid = file
+            .to_str()
+            .and_then(|file| file.strip_prefix(name)?.strip_prefix('-'))
+            .and_then(|pid| pid.parse::<u32>().ok());
+        if let Some(pid) = pid
+            && !Path::new("/proc").join(pid.to_string()).exists()
+        {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+    base.join(format!("{name}-{}", std::process::id()))
+}
 
 /// A spawned backend with its own sockets and its own runtime directory. Killed and cleaned up on drop.
 pub struct Daemon {

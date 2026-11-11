@@ -45,7 +45,7 @@ fn daemon() -> Alone {
 
     let held = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     PREPARED.call_once(|| {
-        let settings = std::env::temp_dir().join(format!("mcp-imap-tests-{}", std::process::id()));
+        let settings = mcp::testing::run_dir(env!("CARGO_TARGET_TMPDIR"), "imap-tests");
         let _ = std::fs::remove_dir_all(&settings);
         // SAFETY: the lock above means no other thread of this binary is running a test, so none is
         // spawning a process or reading the environment. `Once` means this runs exactly once.
