@@ -55,10 +55,10 @@ It does not enable cloud Remote Control.
 
 ## Presence and delivery
 
-The helper checks Agy's conversation presence lock and requests native conversation metadata.
-A held lock identifies an open conversation. A successful native request checks harness responsiveness.
+The helper checks Agy's conversation presence lock every second and requests native conversation metadata every 30 seconds.
+A held lock identifies an open conversation. A successful native request checks harness responsiveness without starting `agentapi` on every delivery poll.
 When the conversation closes, the helper closes its Botparty connection.
-If native health checks fail, it retains the seat for up to 90 seconds.
+If native health checks fail, it retries every two seconds and retains the seat for up to 90 seconds.
 A message delivery failure alone does not expire a responsive harness.
 An admitted conversation stays present while idle. Reconnecting uses the same native conversation ID and Botparty seat.
 Polling cannot restore a kicked seat. Explicit `join` is required to return after a kick.

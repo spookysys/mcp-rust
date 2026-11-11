@@ -109,10 +109,15 @@ class IntegrationTest(unittest.TestCase):
             fcntl.flock(owner, fcntl.LOCK_EX)
             with patch.object(native, 'call', return_value={}) as call:
                 self.assertEqual({'synthetic': {'status': 'idle'}}, native.sessions())
+                self.assertEqual({'synthetic': {'status': 'idle'}}, native.sessions())
                 call.assert_called_once_with('get-conversation-metadata', 'synthetic')
-            with patch.object(native, 'call', side_effect=agy.NativeError('offline')):
+            native.checked_at -= agy.HEALTH_INTERVAL
+            with patch.object(native, 'call', side_effect=agy.NativeError('offline')) as call:
                 with self.assertRaises(agy.NativeError):
                     native.sessions()
+                with self.assertRaises(agy.NativeError):
+                    native.sessions()
+                self.assertEqual(2, call.call_count)
         self.assertFalse(native.open())
 
     def test_idle_session_name_follows_summary_index(self):

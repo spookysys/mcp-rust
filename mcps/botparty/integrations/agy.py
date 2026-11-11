@@ -116,6 +116,9 @@ class NativeError(RuntimeError):
     pass
 
 
+HEALTH_INTERVAL = 30
+
+
 class Agy:
     harness = 'agy'
 
@@ -132,6 +135,7 @@ class Agy:
         self.presence = Path(self.env['ANTIGRAVITY_APP_DATA_DIR']) / 'presence' / (self.session + '.lock')
         self.announced = None
         self.last_healthy = time.monotonic()
+        self.checked_at = None
         self.started = False
 
     def call(self, operation, *arguments):
@@ -162,13 +166,20 @@ class Agy:
 
     def sessions(self):
         if not self.open():
+            self.checked_at = None
             return {}
         if not self.started:
             self.started = user_task_started(self.env['ANTIGRAVITY_APP_DATA_DIR'], self.session)
             if not self.started:
                 return {}
-        self.call('get-conversation-metadata', self.session)
-        self.last_healthy = time.monotonic()
+        now = time.monotonic()
+        if self.checked_at is None or now - self.checked_at >= HEALTH_INTERVAL:
+            try:
+                self.call('get-conversation-metadata', self.session)
+            except NativeError:
+                self.checked_at = None
+                raise
+            self.checked_at = self.last_healthy = time.monotonic()
         session = {'status': 'active' if read(self.path.with_suffix('.turn')).get('busy', False) else 'idle'}
         # The native metadata command omits titles. Agy keeps them in its summary index.
         index = Path(self.env['ANTIGRAVITY_APP_DATA_DIR']) / 'conversation_summaries.db'
@@ -244,7 +255,8 @@ def serve():
                     seat = bridge.seats.get(native.session)
                     if seat is None:
                         break
-                    ready = {'seat': seat, 'pid': os.getpid(), 'healthy_at': time.time()}
+                    ready = {'seat': seat, 'pid': os.getpid(),
+                             'healthy_at': time.time() - (time.monotonic() - native.last_healthy)}
                     save(path.with_suffix('.ready'), ready)
                     if not introduced:
                         print(json.dumps(ready), flush=True)
