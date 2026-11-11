@@ -199,12 +199,7 @@ OpenCode's database file does not shrink when rows are deleted. SQLite reuses th
 file stops growing. History counts an OpenCode conversation by the bytes of its rows, and it never
 vacuums OpenCode's database.
 
-These points are not verified yet:
-
-- A move to Google Drive, and the time one `rclone` call takes there. One call may take 30 minutes.
-- Whether `codex resume <id>` finds a restored rollout.
-- Whether Agy still lists a conversation whose database left, from its own `conversation_summaries.db`.
-  History does not archive that file.
+[ISSUES.md](ISSUES.md) lists what is not verified yet.
 
 ## Reader limits
 

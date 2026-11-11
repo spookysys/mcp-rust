@@ -2,7 +2,7 @@
 
 The intended design: the index keeps every conversation that it has read, for ever.
 It grows with each refresh. When a conversation's files move, the index keeps its turns and records where the files are now.
-The archive work (`archive.rs`, on the `history-archive` worktree) follows this design for conversations that it moves to the archive.
+The archive (`archive.rs`) follows this design for conversations that it moves to the archive.
 Several issues below are places where the code does not follow it yet.
 
 ## The index forgets conversations whose files disappear
@@ -116,3 +116,22 @@ To resolve this issue:
   Read the tail while that transaction is open, so the tail starts exactly where that snapshot ends.
 - A WAL read transaction does not block the writer, so the refresh keeps its short write transactions.
 - Add a test that rewrites a conversation during a search and checks that the turn numbers are correct.
+
+## The archive is not verified against a real destination
+
+The daemon tests move conversations to a local folder. Nothing has moved to Google Drive yet.
+
+Unknown:
+
+- How long one `rclone` call takes on Google Drive. One call may take 30 minutes (`RCLONE_LIMIT` in `archive.rs`).
+- Whether `codex resume <id>` finds a restored rollout.
+- Whether Agy still lists a conversation whose database left. Agy keeps a row for it in its own
+  `conversation_summaries.db`, which History does not archive.
+
+To resolve this issue:
+
+- With the person's yes, move one or two old conversations of each client to the real destination.
+  Measure the time, and check the files there.
+- Restore one Codex and one Agy conversation, then resume each in its client.
+- Look at Agy's conversation list while a conversation is in the archive.
+- Set `RCLONE_LIMIT` from the measured time, and record the results here.
