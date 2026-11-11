@@ -70,6 +70,10 @@ const FILE: &str = "index.sqlite";
 /// `cursor` is where the read of this conversation stopped, in the source's own terms. A search hands
 /// it back to the reader to ask for only what is new since, which is how an answer includes turns the
 /// index has not caught up with.
+///
+/// `archived` names the conversation's files in the archive, one per line, or is empty for a
+/// conversation that was never archived. `restored` is when `restore_chat` last brought it back, in
+/// seconds since the epoch, or 0. See `crate::archive`.
 const SCHEMA: &str = "
 create table if not exists session (
     client   text not null,
@@ -83,6 +87,8 @@ create table if not exists session (
     stamp    text not null,
     key      text not null,
     cursor   text not null default '',
+    archived text not null default '',
+    restored integer not null default 0,
     primary key (client, id)
 );
 
@@ -101,7 +107,7 @@ create virtual table if not exists turn using fts5(
 /// The schema's version, in the index file's own `user_version`. A file with another number is from
 /// another shape of this index, and the index is a cache: it is dropped and built again rather than
 /// migrated, because the next walk refills it either way and no reader has to know both shapes.
-const VERSION: i64 = 2;
+const VERSION: i64 = 3;
 
 /// Where the index lives.
 pub fn path() -> Result<PathBuf, String> {
@@ -347,8 +353,12 @@ pub fn refresh(
     }
 
     // A conversation the source no longer has is one a person deleted, or a store that was pointed
-    // somewhere else. Either way its turns are not to be found by a search any more.
-    for (client, id) in known.into_keys() {
+    // somewhere else. Either way its turns are not to be found by a search any more. An archived
+    // conversation is the exception: it left the store because the archive holds it.
+    for ((client, id), before) in known {
+        if !before.archived.is_empty() {
+            continue;
+        }
         forget_one(&client, &id)?;
         tally.dropped += 1;
     }
@@ -372,6 +382,10 @@ pub struct Known {
     pub updated: i64,
     /// Whether every turn the index holds for it is a subagent's.
     pub sub: bool,
+    /// Its files in the archive, one per line, or empty when it was never archived.
+    pub archived: String,
+    /// When `restore_chat` last brought it back, or 0.
+    pub restored: i64,
 }
 
 /// Every conversation the index already has, with what says whether it needs another read.
@@ -379,7 +393,8 @@ pub fn known() -> Result<HashMap<(String, String), Known>, String> {
     read(|index| {
         let mut query = index
             .conn
-            .prepare("select client, id, stamp, cursor, turns, title, updated, sub from session")
+            .prepare("select client, id, stamp, cursor, turns, title, updated, sub, archived, restored \
+             from session")
             .map_err(|e| e.to_string())?;
         let rows = query
             .query_map([], |row| {
@@ -392,6 +407,8 @@ pub fn known() -> Result<HashMap<(String, String), Known>, String> {
                         title: row.get(5)?,
                         updated: row.get(6)?,
                         sub: row.get::<_, i64>(7)? != 0,
+                        archived: row.get(8)?,
+                        restored: row.get(9)?,
                     },
                 ))
             })
@@ -600,6 +617,146 @@ fn forget_one(client: &str, id: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok(())
+    })
+}
+
+/// Write one conversation that was read from somewhere other than a refresh: the archive, when the
+/// index did not have it.
+pub fn put(client: Client, found: &Found, read: &crate::source::Reading) -> Result<(), String> {
+    write(client, found, read)
+}
+
+/// Mark conversations as archived, with the files the archive holds for them.
+pub fn mark_archived(client: &str, ids: &[String], files: &str) -> Result<(), String> {
+    set_archived(client, ids, files)
+}
+
+/// Take the mark off again, for a move that did not finish.
+pub fn unmark_archived(client: &str, ids: &[String]) -> Result<(), String> {
+    set_archived(client, ids, "")
+}
+
+fn set_archived(client: &str, ids: &[String], files: &str) -> Result<(), String> {
+    let (client, ids, files) = (client.to_owned(), ids.to_vec(), files.to_owned());
+    with(move |index| {
+        let tx = index.conn.transaction().map_err(|e| e.to_string())?;
+        for id in &ids {
+            tx.execute(
+                "update session set archived = ?3 where client = ?1 and id = ?2",
+                params![client, id, files],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())
+    })
+}
+
+/// Write down that a conversation was restored now.
+pub fn mark_restored(client: &str, id: &str) -> Result<(), String> {
+    let (client, id, at) = (client.to_owned(), id.to_owned(), now());
+    with(move |index| {
+        index
+            .conn
+            .execute(
+                "update session set restored = ?3 where client = ?1 and id = ?2",
+                params![client, id, at],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// Every file that the index says one client's archive holds.
+pub fn archived_files(client: &str) -> Result<HashSet<String>, String> {
+    let client = client.to_owned();
+    read(move |index| {
+        let mut query = index
+            .conn
+            .prepare("select archived from session where client = ?1 and archived != ''")
+            .map_err(|e| e.to_string())?;
+        let rows = query
+            .query_map([client], |row| row.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let mut out = HashSet::new();
+        for row in rows {
+            for file in row.map_err(|e| e.to_string())?.lines() {
+                out.insert(file.to_owned());
+            }
+        }
+        Ok(out)
+    })
+}
+
+/// The archive files of one conversation, or `None` when it is not archived.
+pub fn archived_of(client: &str, id: &str) -> Result<Option<Vec<String>>, String> {
+    Ok(row(client, id)?
+        .filter(|row| !row.archived.is_empty())
+        .map(|row| row.archived.lines().map(str::to_owned).collect()))
+}
+
+/// What the index holds about one conversation.
+#[derive(Debug, Clone)]
+pub struct Row {
+    pub title: String,
+    pub dir: String,
+    pub archived: String,
+}
+
+pub fn row(client: &str, id: &str) -> Result<Option<Row>, String> {
+    let (client, id) = (client.to_owned(), id.to_owned());
+    read(move |index| {
+        let found = index.conn.query_row(
+            "select title, dir, archived from session where client = ?1 and id = ?2",
+            params![client, id],
+            |row| {
+                Ok(Row {
+                    title: row.get(0)?,
+                    dir: row.get(1)?,
+                    archived: row.get(2)?,
+                })
+            },
+        );
+        match found {
+            Ok(row) => Ok(Some(row)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    })
+}
+
+/// Every turn the index holds for one conversation, in order. This is how an archived conversation
+/// is read: the index has its text, and the network is never asked.
+pub fn turns(client: &str, id: &str) -> Result<Vec<crate::source::Message>, String> {
+    let (client, id) = (client.to_owned(), id.to_owned());
+    read(move |index| {
+        let mut query = index
+            .conn
+            .prepare(
+                "select role, at, sub, text from turn where client = ?1 and session = ?2
+                 order by cast(ordinal as integer)",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = query
+            .query_map(params![client, id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (role, at, sub, text) = row.map_err(|e| e.to_string())?;
+            out.push(crate::source::Message {
+                role: crate::source::Role::named(&role).unwrap_or(crate::source::Role::Tool),
+                at,
+                sub: sub != 0,
+                text,
+            });
+        }
+        Ok(out)
     })
 }
 
@@ -966,7 +1123,8 @@ pub fn counts() -> Result<Value, String> {
         let mut query = index
             .conn
             .prepare(
-                "select client, count(*), coalesce(sum(turns), 0), coalesce(max(updated), 0)
+                "select client, count(*), coalesce(sum(turns), 0), coalesce(max(updated), 0),
+                        coalesce(sum(archived != ''), 0)
                  from session where turns > 0 group by client",
             )
             .map_err(|e| e.to_string())?;
@@ -977,17 +1135,19 @@ pub fn counts() -> Result<Value, String> {
                     row.get::<_, i64>(1)?,
                     row.get::<_, i64>(2)?,
                     row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
                 ))
             })
             .map_err(|e| e.to_string())?;
         let mut by_client = serde_json::Map::new();
         let mut total = 0i64;
         for row in rows {
-            let (client, sessions, turns, newest) = row.map_err(|e| e.to_string())?;
+            let (client, sessions, turns, newest, archived) = row.map_err(|e| e.to_string())?;
             total += turns;
             by_client.insert(
                 client,
-                json!({ "sessions": sessions, "turns": turns, "newest": newest }),
+                json!({ "sessions": sessions, "turns": turns, "newest": newest,
+                        "archived": archived }),
             );
         }
         Ok(json!({ "turns": total, "by_client": Value::Object(by_client) }))

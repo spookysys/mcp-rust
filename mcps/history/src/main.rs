@@ -15,10 +15,12 @@
 //! rebuilt from the source stores. The admin door is what a person sets: where each client keeps its history,
 //! and what to do when the index has gone wrong.
 //!
-//! Nothing here changes what the agents themselves have. These are other programs' files, read
-//! read-only. This daemon writes its source settings and search index.
+//! The agents' own files are read read-only, with one exception that the person turns on: the
+//! archive in `archive.rs` moves old conversations to another place and then removes the local
+//! copies. Apart from that, this daemon writes its settings and its search index.
 
 mod admin;
+mod archive;
 mod index;
 mod pb;
 mod settings;
@@ -134,8 +136,10 @@ const MAIN_TOOLS: &[Tool] = &[
         "read_chat",
         reads_only!(
             "Read one conversation back, a window at a time, from the client's own store rather than \
-             from the index, so what comes back is what is on disk now. The answer opens with the \
-             conversation's name, the directory it ran in, and the two lines that carry on with it.\n\n\
+             from the index, so what comes back is what is on disk now. A conversation that was moved \
+             to the archive is read from the index instead, which holds its text. The answer opens \
+             with the conversation's name, the directory it ran in, and the two lines that carry on \
+             with it.\n\n\
              This is how a hit from `search` is turned into what was actually said. Start with \
              `around` the turn the hit named, and walk forward with `first` when the window ends \
              before the interesting part does."
@@ -214,8 +218,9 @@ const MAIN_TOOLS: &[Tool] = &[
          seconds for it. Searching does not need this: every search reads the changed conversations \
          itself, and the daemon also reads them itself at most once an hour. Use it to force the index \
          up to date now, or when the index is empty. A first read can take a minute, so this may answer \
-         `still reading`; call it again to follow it. It writes only this daemon's own search index, \
-         which is a cache that can be deleted at any moment, and never a client's history.",
+         `still reading`; call it again to follow it. It writes this daemon's own search index, \
+         which is a cache that can be deleted at any moment. When the person has turned the archive \
+         on, the same read also moves the conversations that are due to the archive.",
         || {
             json!({
                 "type": "object",
@@ -301,6 +306,68 @@ const ADMIN_TOOLS: &[Tool] = &[
     .titled("Throw the index away")
     .doing(Hints::DESTROYS)
     .confirming(),
+    Tool::new(
+        "set_archive",
+        "Save the archive settings: where old conversations go, which ones go, and whether the \
+         archive is on. While it is on, each read of the histories copies the conversations that are \
+         due to the destination with rclone, checks the copy, and then removes the local copy. A \
+         conversation is due when its last turn is older than `older_than_days`, or when its client \
+         holds more than `most_per_client` bytes and it is among that client's oldest. Archived \
+         conversations stay searchable. Fields you leave out keep their saved values. Turning the \
+         archive on removes conversations from the agents' own stores, so ask the person first, \
+         show them what `plan_archive` says, and wait for a yes to that exact change.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "on": { "type": "boolean", "order": 1,
+                            "description": "Whether the archive moves anything." },
+                    "destination": { "type": "string", "order": 2,
+                                     "description": "Where archived conversations go, as rclone \
+                                                     names it: gdrive:Backups/agent-transcripts, or \
+                                                     a local path." },
+                    "older_than_days": { "type": "integer", "minimum": 1, "order": 3,
+                                         "description": "Move conversations whose last turn is \
+                                                         older than this. 30 by default." },
+                    "most_per_client": { "type": "integer", "minimum": 0, "order": 4,
+                                         "description": "The bytes one client may hold before its \
+                                                         oldest conversations move too. 2.5 GB by \
+                                                         default." },
+                },
+                "additionalProperties": false,
+            })
+        },
+        admin::set_archive,
+    )
+    .titled("Set up the archive")
+    .doing(Hints::WRITES)
+    .confirming(),
+    Tool::new(
+        "plan_archive",
+        "Say which conversations the archive would move now, per client, and how much space that \
+         frees. It writes nothing, and it answers the same whether the archive is on or off.",
+        || json!({ "type": "object", "additionalProperties": false }),
+        admin::plan_archive,
+    )
+    .titled("What would move")
+    .doing(Hints::READS),
+    Tool::new(
+        "restore_chat",
+        "Copy one archived conversation back into its client's own store, so that the client can \
+         resume it. The archive keeps its copy. OpenCode conversations cannot be restored, because \
+         OpenCode has no import command. This writes into the agent's own files, so ask the person \
+         first.",
+        || {
+            json!({
+                "type": "object",
+                "properties": { "client": client_arg(1, true), "session": session_arg() },
+                "required": ["client", "session"],
+            })
+        },
+        admin::restore_chat,
+    )
+    .titled("Bring a conversation back")
+    .doing(Hints::WRITES),
 ];
 
 /// The `client` argument, shared by every tool that takes one.
@@ -342,7 +409,9 @@ const DOORS: &[Door] = &[
              Every search also reads what the index has not caught up with, and the daemon appends \
              changed conversations into the index in the background at most once an hour. \
              Explain the coverage limit when broad searches fail. `continue_command` returns the \
-             command to resume a conversation. Source histories remain unchanged.",
+             command to resume a conversation. Source histories remain unchanged, except that the \
+             person can turn on an archive that moves old conversations elsewhere; those stay \
+             searchable and readable here.",
         ),
     Door::new(Some("admin"), ADMIN_TOOLS)
         .described("history MCP - the admin door, where a person says where each history is")
@@ -350,8 +419,12 @@ const DOORS: &[Door] = &[
             "Where each of the four clients keeps its history, and what to do when the index has gone \
              wrong. `who` says what is set up and how much of it is indexed; `detect` looks where \
              each client usually keeps its history and writes nothing; `set_client` saves a path; \
-             `forget_index` throws the cache away so the next read builds it again. Nothing here \
-             touches a client's own files.",
+             `forget_index` throws the cache away so the next read builds it again. The archive \
+             moves old conversations to an rclone destination and removes the local copies: \
+             `plan_archive` says what would move, `set_archive` sets it up and turns it on, and \
+             `restore_chat` brings one conversation back. Ask the person before you turn the \
+             archive on or restore anything. If the person says no, do not ask again in other words; \
+             ask what they want instead.",
         ),
 ];
 
@@ -370,7 +443,7 @@ impl Mcp for History {
     fn status() -> Value {
         let index = work::card();
         let clients = clients_card_with(&index);
-        let mut out = json!({ "clients": clients, "index": index });
+        let mut out = json!({ "clients": clients, "index": index, "archive": archive::card() });
         let mut trouble: Vec<String> = Vec::new();
         if let Err(why) = settings::all() {
             trouble.push(why);
@@ -416,6 +489,7 @@ fn clients_card_with(counts: &Value) -> Vec<Value> {
                 "there": there,
                 "sessions": held["sessions"].as_i64().unwrap_or(0),
                 "turns": held["turns"].as_i64().unwrap_or(0),
+                "archived": held["archived"].as_i64().unwrap_or(0),
                 "resume": client.resume(),
             });
             if let Some(newest) = held["newest"].as_i64().filter(|n| *n > 0) {

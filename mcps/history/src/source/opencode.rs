@@ -249,3 +249,134 @@ fn describe_call(part: &Value) -> Option<String> {
     }
     Some(call)
 }
+
+// ---- what the archive needs ------------------------------------------------------------------------
+//
+// OpenCode keeps every conversation in one database, so one conversation has no file that History
+// can copy. The archive gets one small database per root conversation instead: the rows of the root
+// and of every conversation started inside it, from the two tables this reader reads, in the same
+// shapes. `sessions` and `messages` above then read that file as they read the whole database.
+//
+// A root and its children move together, because `opencode session delete` deletes them together.
+
+/// How many bytes of turns each conversation holds, and the conversation it was started inside.
+///
+/// The database file does not shrink when rows go, and SQLite reuses the free pages for new rows. So
+/// the bytes of a conversation's rows are what removing it frees, and that is the size the archive
+/// counts.
+pub(crate) fn sizes(db: &Path) -> Result<std::collections::HashMap<String, (String, u64)>, String> {
+    let conn = open(db)?;
+    schema(&conn, db)?;
+    let mut query = conn
+        .prepare(
+            "select s.id, coalesce(s.parent_id, ''),
+                    coalesce((select sum(length(m.data)) from session_message m
+                              where m.session_id = s.id), 0)
+             from session_v2 s",
+        )
+        .map_err(|e| format!("cannot read {}: {e}", db.display()))?;
+    let rows = query
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })
+        .map_err(|e| format!("cannot read {}: {e}", db.display()))?;
+    let mut out = std::collections::HashMap::new();
+    for row in rows {
+        let (id, parent, bytes) = row.map_err(|e| format!("cannot read {}: {e}", db.display()))?;
+        out.insert(id, (parent, bytes.max(0) as u64));
+    }
+    Ok(out)
+}
+
+/// One root conversation and every conversation started inside it, at any depth. The root is first.
+pub(crate) fn tree(db: &Path, root: &str) -> Result<Vec<String>, String> {
+    let conn = open(db)?;
+    schema(&conn, db)?;
+    let mut query = conn
+        .prepare(
+            "with recursive tree(id) as (
+                 select ?1
+                 union
+                 select s.id from session_v2 s join tree on s.parent_id = tree.id
+             )
+             select id from tree",
+        )
+        .map_err(|e| format!("cannot read {}: {e}", db.display()))?;
+    let rows = query
+        .query_map([root], |row| row.get::<_, String>(0))
+        .map_err(|e| format!("cannot read {}: {e}", db.display()))?;
+    let mut ids = Vec::new();
+    for row in rows {
+        ids.push(row.map_err(|e| format!("cannot read {}: {e}", db.display()))?);
+    }
+    Ok(ids)
+}
+
+/// When any of these conversations last changed, as OpenCode records it. The archive reads this
+/// before it copies and again before it removes, so a conversation that came back to life in
+/// between is left alone.
+pub(crate) fn changed(db: &Path, ids: &[String]) -> Result<String, String> {
+    let conn = open(db)?;
+    schema(&conn, db)?;
+    let mut stamps = Vec::new();
+    for id in ids {
+        let stamp: Option<i64> = conn
+            .query_row(
+                "select max(coalesce((select max(time_updated) from session_message
+                                      where session_id = ?1), 0),
+                            coalesce((select time_updated from session_v2 where id = ?1), 0))",
+                [id],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("cannot read {}: {e}", db.display()))?;
+        stamps.push(format!("{id}:{}", stamp.unwrap_or(0)));
+    }
+    Ok(stamps.join(","))
+}
+
+/// Write the rows of `ids` into a new database at `out`, in the same two tables.
+///
+/// The source is attached read-only, so this never writes OpenCode's database. A file left at `out`
+/// by an earlier run is replaced.
+pub(crate) fn export(db: &Path, ids: &[String], out: &Path) -> Result<(), String> {
+    match std::fs::remove_file(out) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("cannot replace {}: {e}", out.display())),
+    }
+    let conn = Connection::open(out).map_err(|e| format!("cannot make {}: {e}", out.display()))?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+    conn.execute(
+        "attach database ?1 as source",
+        [format!("file:{}?mode=ro", uri_path(db))],
+    )
+    .map_err(|e| format!("cannot read {}: {e}", db.display()))?;
+    conn.execute_batch("create temp table wanted (id text primary key)")
+        .map_err(|e| e.to_string())?;
+    for id in ids {
+        conn.execute("insert or ignore into wanted (id) values (?1)", [id])
+            .map_err(|e| e.to_string())?;
+    }
+    conn.execute_batch(
+        "create table session_v2 as
+             select * from source.session_v2 where id in (select id from temp.wanted);
+         create table session_message as
+             select * from source.session_message where session_id in (select id from temp.wanted);
+         detach database source;",
+    )
+    .map_err(|e| format!("cannot copy out of {}: {e}", db.display()))?;
+    Ok(())
+}
+
+/// A path as SQLite reads it inside a `file:` URI: the three characters that mean something there
+/// are written as escapes, and everything else stays as it is.
+fn uri_path(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('%', "%25")
+        .replace('?', "%3f")
+        .replace('#', "%23")
+}

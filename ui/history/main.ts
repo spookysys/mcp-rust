@@ -1,4 +1,4 @@
-// The History page: the free page replaced by two panels, which are in `panel.ts`.
+// The History page: the free page replaced by three panels, which are in `panel.ts`.
 //
 // Every backend's page is one `page()` call, and this one is that call plus the one thing it needs
 // from the other door. The panels are elsewhere because a page boots as soon as the browser loads it,
@@ -14,15 +14,21 @@ import { Mcp } from "../libs/mcp.ts";
 import { type Page, page } from "../libs/page.ts";
 import { openDoor } from "../libs/transport.ts";
 
-import { clientsPanel, indexPanel } from "./panel.ts";
+import { ARCHIVE, archivePanel, clientsPanel, indexPanel } from "./panel.ts";
 
 /** The tools this page draws itself, so the library does not draw them again. */
-const OWN = ["detect", "set_client", "forget_index", "who"];
+const OWN = ["detect", "set_client", "forget_index", "who", ...ARCHIVE];
 
 page("history", "Chat history", {
     own: OWN,
-    view: async ({ mcp, status }: Page) =>
-        el("div", {}, clientsPanel(mcp, status), indexPanel(mcp, await readingDoor(), status)),
+    view: async ({ mcp, status, tools }: Page) =>
+        el(
+            "div",
+            {},
+            clientsPanel(mcp, status),
+            indexPanel(mcp, await readingDoor(), status),
+            archivePanel(mcp, tools, status),
+        ),
 });
 
 /** The other door, where `refresh` is: one daemon serves both, so a connection to each. */

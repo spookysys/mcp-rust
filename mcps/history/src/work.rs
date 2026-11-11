@@ -150,15 +150,15 @@ fn walk(report: &mut dyn FnMut(&str), cancelled: &dyn Fn() -> bool) -> Result<St
     );
 
     let mut now = progress();
-    now.running = false;
-    now.at = index::now();
-    now.finished = Some(std::time::Instant::now());
     let tally = match outcome {
         Ok(tally) => {
             now.trouble = tally.trouble.clone();
             tally
         }
         Err(why) => {
+            now.running = false;
+            now.at = index::now();
+            now.finished = Some(std::time::Instant::now());
             now.saying = why.clone();
             now.trouble = vec![why.clone()];
             now.summary = why.clone();
@@ -168,14 +168,45 @@ fn walk(report: &mut dyn FnMut(&str), cancelled: &dyn Fn() -> bool) -> Result<St
         }
     };
 
+    drop(now);
+
+    // The index is current now, which is what the archive needs before anything leaves a store. The
+    // walk stays running until the archive is done, so a `refresh` that waits sees the moves too.
+    let moved = crate::archive::run(
+        &mut |line| {
+            progress().saying = line.to_owned();
+            report(line);
+            mcp::changed(mcp::STATUS);
+        },
+        cancelled,
+    );
+
     let mut said = format!(
         "{} conversations read again, {} already current, {} carried away; {} turns in the index.",
         tally.read, tally.current, tally.dropped, tally.turns
     );
-    for why in &tally.trouble {
+    if moved.moved > 0 {
+        said.push_str(&format!(
+            " {} moved to the archive, freeing {}.",
+            moved.moved,
+            index::readable(moved.freed)
+        ));
+    }
+    if moved.recovered > 0 {
+        said.push_str(&format!(
+            " {} archived conversations read back into the index.",
+            moved.recovered
+        ));
+    }
+    let mut now = progress();
+    now.trouble.extend(moved.trouble.iter().cloned());
+    for why in &now.trouble {
         said.push_str(&format!("\n  {why}"));
     }
     now.summary = said.clone();
+    now.running = false;
+    now.at = index::now();
+    now.finished = Some(std::time::Instant::now());
     drop(now);
     mcp::changed(mcp::STATUS);
     Ok(said)
@@ -510,7 +541,7 @@ pub fn find_chats(ctx: &Ctx) -> Result<Out, String> {
 pub fn read_chat(ctx: &Ctx) -> Result<Out, String> {
     let client = client(ctx)?;
     let id = ctx.str("session")?;
-    let (found, messages) = open(client, id)?;
+    let (found, messages, archived) = open(client, id)?;
 
     let count = match ctx.args.get("count").and_then(Value::as_i64) {
         Some(n) if n > 0 => n as usize,
@@ -539,7 +570,14 @@ pub fn read_chat(ctx: &Ctx) -> Result<Out, String> {
     if !found.dir.is_empty() {
         said.push_str(&format!("{}\n", found.dir));
     }
-    said.push_str(&format!("{}\n", resume_line(client, &found, id)));
+    if archived {
+        said.push_str(
+            "This conversation is in the archive. These turns come from the search index; restore \
+             it on the history page to resume it.\n",
+        );
+    } else {
+        said.push_str(&format!("{}\n", resume_line(client, &found, id)));
+    }
     said.push('\n');
 
     let total = messages.len();
@@ -604,8 +642,17 @@ pub fn list_chats(ctx: &Ctx) -> Result<Out, String> {
 pub fn continue_command(ctx: &Ctx) -> Result<Out, String> {
     let client = client(ctx)?;
     let id = ctx.str("session")?;
-    let (found, _) = locate(client, id)?;
-    Ok(resume_line(client, &found, id).into())
+    match locate(client, id) {
+        Ok((found, _)) => Ok(resume_line(client, &found, id).into()),
+        Err(why) => match index::archived_of(client.name(), id)? {
+            Some(_) => Err(format!(
+                "{id} is in the archive, not on this machine, so {} cannot resume it yet. The \
+                 person can restore it on the history page, and this command works after that.",
+                client.label()
+            )),
+            None => Err(why),
+        },
+    }
 }
 
 /// Read what has changed since the last time, now, and wait up to `wait` seconds for it.
@@ -735,10 +782,32 @@ fn client_named(name: &str) -> Result<Client, String> {
 /// One conversation, as its own client's store has it right now.
 ///
 /// Read current source metadata so new continuation files and changed paths take effect immediately.
-fn open(client: Client, id: &str) -> Result<(Found, Vec<crate::source::Message>), String> {
-    let (found, at) = locate(client, id)?;
+///
+/// A conversation that the archive holds is read from the index, which has its text. That read
+/// needs no network.
+fn open(client: Client, id: &str) -> Result<(Found, Vec<crate::source::Message>, bool), String> {
+    let (found, at) = match locate(client, id) {
+        Ok(local) => local,
+        Err(why) => {
+            let Some(row) = index::row(client.name(), id)?.filter(|row| !row.archived.is_empty())
+            else {
+                return Err(why);
+            };
+            let found = Found {
+                id: id.to_owned(),
+                title: row.title,
+                dir: row.dir,
+                sub: false,
+                started: 0,
+                updated: 0,
+                stamp: String::new(),
+                key: String::new(),
+            };
+            return Ok((found, index::turns(client.name(), id)?, true));
+        }
+    };
     let read = client.messages(&at, &found)?;
-    Ok((found, read.messages))
+    Ok((found, read.messages, false))
 }
 
 /// One conversation's place in the world: what it is called, where it ran, and where its turns are.

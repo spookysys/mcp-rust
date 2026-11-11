@@ -1,13 +1,18 @@
-//! What the admin door serves: where each client's history is, and how to throw the index away.
+//! What the admin door serves: where each client's history is, how to throw the index away, and the
+//! archive.
 //!
-//! Four tools, and every one of them is about this daemon's own two files. Nothing here reads a
-//! client's history beyond the count that says whether a path is the right one.
+//! The first four tools are about this daemon's own files. They read a client's history only to
+//! count what is at a path. The archive tools are the only ones that change a client's store; see
+//! `crate::archive`.
 //!
 //! ```text
-//! who       -> the four clients, where each is pointed, and what the index has from each
-//! detect    -> look where each client usually keeps its history, and say what is there. Writes nothing
-//! set_client-> point one client at its store, however it was found
+//! who          -> the four clients, where each is pointed, and what the index has from each
+//! detect       -> look where each client usually keeps its history, and say what is there. Writes nothing
+//! set_client   -> point one client at its store, however it was found
 //! forget_index -> throw the search index away
+//! set_archive  -> save where old conversations go and which ones go, and turn the archive on or off
+//! plan_archive -> say what the archive would move now. Writes nothing
+//! restore_chat -> copy one archived conversation back into its client's store
 //! ```
 //!
 //! The Autodetect button on the page is [`detect`] and nothing else: it fills the four path boxes, a
@@ -132,4 +137,26 @@ fn names_of_all() -> String {
         .map(|c| c.name())
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// Save the archive settings.
+pub fn set_archive(ctx: &Ctx) -> Result<Out, String> {
+    let said = crate::archive::set(ctx.args)?;
+    mcp::changed(mcp::STATUS);
+    Ok(said.into())
+}
+
+/// What the archive would move now.
+pub fn plan_archive(_: &Ctx) -> Result<Out, String> {
+    Ok(crate::archive::plan_card()?.into())
+}
+
+/// Bring one archived conversation back into its client's store.
+pub fn restore_chat(ctx: &Ctx) -> Result<Out, String> {
+    let name = ctx.str("client")?;
+    let client = Client::named(name)
+        .ok_or_else(|| format!("`{name}` is not a client. The four are {}", names_of_all()))?;
+    let said = crate::archive::restore(client, ctx.str("session")?)?;
+    mcp::changed(mcp::STATUS);
+    Ok(said.into())
 }

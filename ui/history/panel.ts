@@ -1,4 +1,4 @@
-// The two panels of the History page: the four clients, and the index over them.
+// The three panels of the History page: the four clients, the index over them, and the archive.
 //
 // They are here rather than in `main.ts` for one reason: the file the browser runs boots the page as
 // soon as it is loaded, so nothing that needed no DOM could be imported by a test from it. What is
@@ -12,13 +12,17 @@
 // The index panel is the cache: how many conversations and turns are in it, what a read is on right
 // now, and the two buttons that matter when something is wrong.
 //
+// The archive panel is the library's own forms for the three archive tools. The settings form starts
+// at the status card's `archive` record, which is where the daemon reports the settings.
+//
 // Three decisions - which rows changed, which paths Autodetect may fill, and the line under a box -
 // are pure functions of what the daemon reported and what the boxes hold. They are exported, and
 // `panel.test.ts` is what proves them.
 
 import { STATUS } from "../libs/card.ts";
 import { el, fill } from "../libs/dom.ts";
-import type { Mcp } from "../libs/mcp.ts";
+import { toolForm } from "../libs/form.ts";
+import type { Mcp, Tool } from "../libs/mcp.ts";
 
 /** One client as the status resource describes it. */
 export interface Client {
@@ -362,8 +366,8 @@ export function indexPanel(mcp: Mcp, reading: Mcp, status: Record<string, unknow
         el(
             "p",
             { class: "note" },
-            "A cache, built from the four histories and rebuildable from them at any time: throwing " +
-                "it away loses nothing of anybody's conversations.",
+            "A cache, built from the four histories and the archive, and rebuildable from them at " +
+                "any time: throwing it away loses nothing of anybody's conversations.",
         ),
         held,
         reading_line,
@@ -375,6 +379,30 @@ export function indexPanel(mcp: Mcp, reading: Mcp, status: Record<string, unknow
             forget,
         ),
         answer,
+    );
+}
+
+/** The tools the archive panel draws, in the order it draws them. */
+export const ARCHIVE = ["set_archive", "plan_archive", "restore_chat"];
+
+export function archivePanel(mcp: Mcp, tools: Tool[], status: Record<string, unknown>): HTMLElement {
+    const settings = (status.archive as Record<string, unknown> | undefined) ?? {};
+    const tool = (name: string) => tools.find((one) => one.name === name);
+    const [set, plan, restore] = ARCHIVE.map(tool);
+    return el(
+        "section",
+        { class: "card" },
+        el("h2", {}, "Archive"),
+        el(
+            "p",
+            { class: "note" },
+            "Moves old conversations off this machine to an rclone destination, such as a folder on " +
+                "Google Drive, and keeps them searchable here. Each read of the histories moves what " +
+                "is due while the archive is on. Look at what is due before you turn it on.",
+        ),
+        set ? toolForm(mcp, set, settings, "open") : null,
+        plan ? toolForm(mcp, plan, {}, "open") : null,
+        restore ? toolForm(mcp, restore) : null,
     );
 }
 

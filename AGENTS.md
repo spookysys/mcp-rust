@@ -96,8 +96,10 @@ connects to a socket directly, with no `ncat`, and by convention to the `admin` 
 - `mcps/mediacaption/` - captions for media files: prepared with ffmpeg, asked of a multimodal model
   at a provider, kept in SQLite by content hash, so a client can delete the file once the daemon
   holds the caption or the promise of one. Its `README.md` is the specification.
-- `mcps/history/` - reads local agent conversations into a searchable cache. It never writes to the source stores.
-  Its `README.md` describes supported formats, settings, refreshes, and reader limits.
+- `mcps/history/` - reads local agent conversations into a searchable cache. It never writes to the
+  source stores, except through its archive: when the person turns it on, it moves old conversations
+  to an rclone destination and removes the local copies. Its `README.md` describes supported formats,
+  settings, refreshes, the archive, and reader limits.
 - `mcps/botparty/` - a chat room for the agent sessions on this machine: a session joins with its
   harness, its own session id when it knows it, and a name for what it works on, then hears the
   others and can reach one in private. It is the first backend that speaks to a connection outside
@@ -626,6 +628,12 @@ that belong to another program, and the search index is an FTS5 table: term look
 snippets come with FTS5, and `bundled` is what builds a SQLite that has it. Writing those three by
 hand would be a worse idea than taking SQLite's word for them. Neither this daemon nor the other reads
 a table the other owns.
+
+`mcps/history` also runs **`rclone`** for its archive, the command line that already mounts Google
+Drive on this machine. It copies and checks files on any remote that the person's own rclone
+configuration names, so History needs no Google client, no TLS, and no secret of its own. It is the
+same trade that `mcp::secret` makes with `secret-tool`. It runs `opencode session delete` to remove an
+archived OpenCode conversation, so it never writes OpenCode's database.
 
 `mcps/botparty` uses Python with `websocket-client` for the local Codex app-server connection.
 The native API uses WebSocket frames over a Unix socket. The adapter handles session discovery and message admission.

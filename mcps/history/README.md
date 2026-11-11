@@ -4,6 +4,8 @@ Search conversations from OpenCode, Claude Code, Codex, and Agy in one local ind
 Find a conversation, read its turns, and get the command that resumes it in its working directory.
 
 History opens the client stores read-only. It keeps searchable copies in its own cache and never changes the original conversations.
+The one exception is the archive, which is off until you turn it on. It moves old conversations to
+another place, such as a folder on Google Drive, and keeps them searchable here. See [Archive](#archive).
 
 ## Install and configure
 
@@ -42,7 +44,7 @@ The Autodetect checkbox controls the button, not whether History reads that clie
 |---|---|
 | `find_chats` | Find matching conversations, with match counts and an opening excerpt |
 | `search` | Find individual matching turns |
-| `read_chat` | Read a window of turns from the current source files |
+| `read_chat` | Read a window of turns from the current source files, or from the index for an archived conversation |
 | `list_chats` | List conversations by their most recent turn |
 | `continue_command` | Return a shell command to resume a conversation; it does not run the command |
 | `refresh` | Update the search index and optionally wait for completion |
@@ -90,6 +92,9 @@ The admin door provides these tools:
 - `detect`: propose source paths without saving them.
 - `set_client`: save a path, an Autodetect setting, or both.
 - `forget_index`: delete the cache after confirmation. It refuses while a refresh runs.
+- `set_archive`: save the archive settings, and turn the archive on or off.
+- `plan_archive`: list what the archive would move now. It writes nothing.
+- `restore_chat`: copy one archived conversation back into its client's store.
 
 The page shows refresh progress and errors. Status updates preserve unsaved edits.
 If a connection fails after a daemon restart, reload the page.
@@ -99,6 +104,7 @@ If a connection fails after a daemon restart, reload the page.
 | Data | Default path |
 |---|---|
 | Source settings | `~/.config/mcp-history/clients.json` |
+| Archive settings | `~/.config/mcp-history/archive.json` |
 | Search index | `~/.cache/mcp-history/index.sqlite` |
 | Optional service environment | `~/.config/mcp-history/env` |
 
@@ -131,8 +137,74 @@ A successful scan removes conversations that no longer exist. An empty source pa
 Malformed settings report an error instead of clearing the index.
 
 Use **Throw the index away** if the cache needs rebuilding. Searches still answer from the sources
-while the index is empty, and the next read builds it again.
+while the index is empty, and the next read builds it again, from the archive too.
 Deleting the index does not delete source conversations.
+
+## Archive
+
+The archive keeps the local stores small. While it is on, each refresh moves the conversations that
+are due to an rclone destination, removes the local copies, and keeps them searchable. It is off by
+default, because turning it on is your standing yes to removing conversations from the agents' own
+stores. Look at **What would move** before you turn it on.
+
+A conversation is due when its last change is older than `older_than_days`, 30 by default. When a
+client still holds more than `most_per_client` bytes, 2.5 GB by default, its oldest conversations are
+due too, until it holds less. A conversation that changed in the last 7 days is never due, and
+neither is one restored in the last 7 days. An Agy conversation whose database a process holds open
+waits for the next refresh.
+
+The destination is any rclone remote and path, such as `gdrive:Backups/agent-transcripts`, or a
+local path. History runs `rclone` with your own rclone configuration. It does not write through an
+rclone mount: a mount with a write cache uploads later, so a delete after the write could run before
+the upload ends.
+
+The archive keeps each client's own files, in the client's own layout, under one folder per client:
+
+```text
+<destination>/claude/<project>/<id>.jsonl        and the <id>/ folder beside it
+<destination>/codex/<year>/<month>/<day>/rollout-*.jsonl
+<destination>/agy/conversations/<id>.db          and brain/<id>/
+<destination>/opencode/<id>.db                   one root conversation and its children
+```
+
+OpenCode keeps every conversation in one database, so History writes one small SQLite file per root
+conversation, with the rows of that conversation and its children. The OpenCode reader reads that
+file as it reads the full database.
+
+One move has four steps. A crash between two steps loses nothing.
+
+1. Copy the files with `rclone copy`, and compare the hashes on both sides with `rclone check`.
+2. Mark the conversation as archived in the index.
+3. Read the change marker again. If the conversation changed during the copy, take the mark off and
+   stop.
+4. Remove the local copy. History deletes the files for Claude Code, Codex, and Agy. For OpenCode it
+   runs `opencode session delete <id>`, which also deletes the children, so History never writes
+   OpenCode's database.
+
+An archived conversation stays in the index. `search`, `find_chats`, `list_chats`, and `read_chat`
+answer from the index without the network. `read_chat` says that the conversation is archived, and
+`continue_command` says that it must be restored first. The index holds at most 64 KiB of text per
+turn, so that is also the limit for an archived conversation.
+
+Each refresh with a destination set lists the destination, also while the archive is off. Files that
+no archived conversation in the index names are downloaded into the cache directory, read, and
+deleted again. That is how a new index gets the archived conversations back. When the destination
+cannot be reached, the index keeps what it has and the refresh reports the error.
+
+**Bring a conversation back** copies the files back into the client's store and checks them. The
+archive keeps its copy. OpenCode has no import command, so an archived OpenCode conversation can be
+searched and read, but not restored.
+
+OpenCode's database file does not shrink when rows are deleted. SQLite reuses the free pages, so the
+file stops growing. History counts an OpenCode conversation by the bytes of its rows, and it never
+vacuums OpenCode's database.
+
+These points are not verified yet:
+
+- A move to Google Drive, and the time one `rclone` call takes there. One call may take 30 minutes.
+- Whether `codex resume <id>` finds a restored rollout.
+- Whether Agy still lists a conversation whose database left, from its own `conversation_summaries.db`.
+  History does not archive that file.
 
 ## Reader limits
 

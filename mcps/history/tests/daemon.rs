@@ -63,6 +63,22 @@ fn spawn(wipe: bool, before: impl FnOnce()) -> Alone {
     before();
 
     let stores = Stores::build(&root.join("home"));
+    // A stand-in for `opencode`, first on the daemon's PATH. The archive runs `opencode session
+    // delete`, and the real command talks to the OpenCode service of whoever runs the tests. The
+    // stand-in only writes down how it was called.
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).expect("a bin directory");
+    let stand_in = bin.join("opencode");
+    std::fs::write(&stand_in, "#!/bin/sh\necho \"$@\" >> \"$HOME/opencode-calls\"\n")
+        .expect("the stand-in");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755))
+        .expect("the stand-in");
+    let path = PathBuf::from(format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    ));
     let daemon = Daemon::with_env(
         env!("CARGO_BIN_EXE_historyd"),
         "history",
@@ -71,6 +87,7 @@ fn spawn(wipe: bool, before: impl FnOnce()) -> Alone {
             ("XDG_DATA_HOME", &root.join("home/.local/share")),
             ("XDG_CACHE_HOME", &root.join("cache")),
             ("XDG_CONFIG_HOME", &root.join("config")),
+            ("PATH", &path),
             ("CLAUDE_CONFIG_DIR", &root.join("home/.claude")),
             ("CODEX_HOME", &root.join("home/.codex")),
             (
@@ -123,6 +140,10 @@ fn hits(conn: &mut Conn, query: &str, extra: Value) -> Vec<Value> {
 /// The reading door is the one an agent gets, so its tools are the ones an agent needs and no tool
 /// on it writes anything outside this daemon's own cache. A door that cannot write anywhere is a
 /// rule held by the door, not by a sentence in a description.
+///
+/// One exception is the person's own: while the archive is on, every walk of the histories moves
+/// what is due, and `refresh` starts a walk. The tool changes when the archive runs, never what it
+/// moves, which the person set on the admin door.
 #[test]
 fn the_reading_door_offers_reading_and_nothing_that_reaches_out() {
     let alone = daemon();
@@ -1588,4 +1609,251 @@ fn searches_read_latest_source_while_a_refresh_write_is_blocked() {
     assert_eq!(found["hits"].as_array().unwrap().len(), 1, "{found}");
     assert_ne!(found["hits"][0]["title"], "uncommitted sentinel");
     indexed(&mut conn);
+}
+
+// ---- the archive -----------------------------------------------------------------------------------
+
+/// Make every file in the fixture stores look as if nobody touched it for 60 days. The archive never
+/// moves a conversation that changed in the last week, and the fixtures were written a moment ago.
+fn age(home: &std::path::Path) {
+    let then = std::time::SystemTime::now() - std::time::Duration::from_secs(60 * 24 * 60 * 60);
+    let mut dirs = vec![home.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).expect("a directory").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                std::fs::File::options()
+                    .write(true)
+                    .open(&path)
+                    .and_then(|file| file.set_modified(then))
+                    .expect("an old file");
+            }
+        }
+    }
+}
+
+/// The archive folder the tests use: a local path, which rclone treats as any other remote.
+fn archive_dir(alone: &Alone) -> PathBuf {
+    alone.stores.root.join("archive")
+}
+
+fn archive_settings(admin: &mut Conn, alone: &Alone, extra: Value) -> String {
+    let mut args = json!({ "destination": archive_dir(alone).to_string_lossy() });
+    for (key, value) in extra.as_object().cloned().unwrap_or_default() {
+        args[key] = value;
+    }
+    admin.text("set_archive", args)
+}
+
+/// The archive is off until the person turns it on, and the plan says what would move without
+/// moving it.
+#[test]
+fn the_archive_moves_nothing_until_it_is_on() {
+    let alone = daemon();
+    age(&alone.stores.root);
+    let mut conn = alone.connect();
+    conn.open();
+    let mut admin = alone.door("admin");
+    admin.open();
+    archive_settings(&mut admin, &alone, json!({}));
+    indexed(&mut conn);
+
+    let plan = data(&admin.tool("plan_archive", json!({})));
+    let claude = plan["clients"]
+        .as_array()
+        .expect("clients")
+        .iter()
+        .find(|client| client["client"] == "claude")
+        .expect("claude")
+        .clone();
+    assert!(claude["due"].as_u64().expect("due") >= 1, "{plan:#}");
+
+    assert!(
+        alone
+            .stores
+            .claude_dir()
+            .join("-home-you-work-app/claude-fixture.jsonl")
+            .is_file()
+    );
+    assert!(!archive_dir(&alone).exists());
+}
+
+/// A moved conversation leaves its store, the archive holds it, and it is still found and read.
+#[test]
+fn an_archived_conversation_is_found_and_read_without_its_local_copy() {
+    let alone = daemon();
+    age(&alone.stores.root);
+    let mut conn = alone.connect();
+    conn.open();
+    let mut admin = alone.door("admin");
+    admin.open();
+    indexed(&mut conn);
+    archive_settings(&mut admin, &alone, json!({ "on": true }));
+    indexed(&mut conn);
+
+    let local = alone
+        .stores
+        .claude_dir()
+        .join("-home-you-work-app/claude-fixture.jsonl");
+    assert!(!local.exists(), "the local copy is still there");
+    assert!(
+        archive_dir(&alone)
+            .join("claude/-home-you-work-app/claude-fixture.jsonl")
+            .is_file()
+    );
+    assert!(
+        archive_dir(&alone)
+            .join("agy/conversations/agy-fixture.db")
+            .is_file()
+    );
+
+    let found = hits(&mut conn, CLAUDE_SAID, json!({}));
+    assert_eq!(found.len(), 1, "{found:#?}");
+    let said = conn.text(
+        "read_chat",
+        json!({ "client": "claude", "session": "claude-fixture" }),
+    );
+    assert!(said.contains(CLAUDE_ANSWERED), "{said}");
+    assert!(said.contains("in the archive"), "{said}");
+
+    let resume = conn.tool(
+        "continue_command",
+        json!({ "client": "claude", "session": "claude-fixture" }),
+    );
+    assert_eq!(resume["result"]["isError"], true, "{resume}");
+
+    // A second walk keeps the archived conversation, although its store no longer has it.
+    indexed(&mut conn);
+    assert_eq!(hits(&mut conn, CLAUDE_SAID, json!({})).len(), 1);
+}
+
+/// A restored conversation is back in its store and can be resumed.
+#[test]
+fn a_restored_conversation_can_be_resumed() {
+    let alone = daemon();
+    age(&alone.stores.root);
+    let mut conn = alone.connect();
+    conn.open();
+    let mut admin = alone.door("admin");
+    admin.open();
+    indexed(&mut conn);
+    archive_settings(&mut admin, &alone, json!({ "on": true }));
+    indexed(&mut conn);
+
+    let said = admin.text(
+        "restore_chat",
+        json!({ "client": "codex", "session": "01a00000-fixture" }),
+    );
+    assert!(said.contains("Restored"), "{said}");
+    // The archive is still on, and the restored files carry their old times. The next walk must
+    // leave them where they are, so the person can resume the conversation.
+    indexed(&mut conn);
+    assert!(
+        alone
+            .stores
+            .codex_dir()
+            .join("2026/10/03/rollout-2026-10-03T08-00-00-01a00000-fixture.jsonl")
+            .is_file()
+    );
+    let resume = conn.text(
+        "continue_command",
+        json!({ "client": "codex", "session": "01a00000-fixture" }),
+    );
+    assert!(resume.contains("01a00000-fixture"), "{resume}");
+    assert_eq!(hits(&mut conn, CODEX_SAID, json!({})).len(), 1);
+}
+
+/// The index stays a cache: thrown away, it reads the archived conversations back from the archive.
+#[test]
+fn a_new_index_reads_the_archive_back() {
+    let alone = daemon();
+    age(&alone.stores.root);
+    let mut conn = alone.connect();
+    conn.open();
+    let mut admin = alone.door("admin");
+    admin.open();
+    indexed(&mut conn);
+    archive_settings(&mut admin, &alone, json!({ "on": true }));
+    indexed(&mut conn);
+
+    admin.text("forget_index", json!({}));
+    indexed(&mut conn);
+    for said in [CLAUDE_SAID, AGY_SAID, CODEX_SAID] {
+        assert_eq!(hits(&mut conn, said, json!({})).len(), 1, "{said}");
+    }
+}
+
+/// OpenCode rows leave through OpenCode's own delete command, and the archive holds them as a small
+/// database that the OpenCode reader reads.
+#[test]
+fn opencode_conversations_leave_through_opencode_itself() {
+    let alone = daemon();
+    age(&alone.stores.root);
+    let mut conn = alone.connect();
+    conn.open();
+    let mut admin = alone.door("admin");
+    admin.open();
+    indexed(&mut conn);
+    archive_settings(&mut admin, &alone, json!({ "on": true }));
+    indexed(&mut conn);
+
+    let calls = std::fs::read_to_string(alone.stores.root.join("opencode-calls"))
+        .expect("the stand-in was called");
+    assert!(calls.contains("session delete ses_fixture_main"), "{calls}");
+    let copy = archive_dir(&alone).join("opencode/ses_fixture_main.db");
+    let rows: String = rusqlite::Connection::open(&copy)
+        .expect("the archived database")
+        .query_row("select title from session_v2", [], |row| row.get(0))
+        .expect("the conversation");
+    assert_eq!(rows, "Socket tuning");
+}
+
+/// A conversation that changed in the last week stays, whatever the limits say.
+#[test]
+fn a_recent_conversation_stays_local() {
+    let alone = daemon();
+    let mut conn = alone.connect();
+    conn.open();
+    let mut admin = alone.door("admin");
+    admin.open();
+    indexed(&mut conn);
+    archive_settings(
+        &mut admin,
+        &alone,
+        json!({ "on": true, "most_per_client": 0 }),
+    );
+    indexed(&mut conn);
+    assert!(
+        alone
+            .stores
+            .claude_dir()
+            .join("-home-you-work-app/claude-fixture.jsonl")
+            .is_file()
+    );
+}
+
+/// Over the size limit, a client's oldest conversations move although they are younger than the
+/// age limit.
+#[test]
+fn a_client_over_its_limit_moves_its_oldest_conversations() {
+    let alone = daemon();
+    age(&alone.stores.root);
+    let mut conn = alone.connect();
+    conn.open();
+    let mut admin = alone.door("admin");
+    admin.open();
+    indexed(&mut conn);
+    archive_settings(
+        &mut admin,
+        &alone,
+        json!({ "on": true, "older_than_days": 100000, "most_per_client": 0 }),
+    );
+    indexed(&mut conn);
+    assert!(
+        archive_dir(&alone)
+            .join("claude/-home-you-work-app/claude-fixture.jsonl")
+            .is_file()
+    );
 }
