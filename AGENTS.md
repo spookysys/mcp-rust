@@ -629,6 +629,12 @@ snippets come with FTS5, and `bundled` is what builds a SQLite that has it. Writ
 hand would be a worse idea than taking SQLite's word for them. Neither this daemon nor the other reads
 a table the other owns.
 
+`mcps/history` adds **`ruzstd`** to read the Codex conversations that Codex compresses to
+`.jsonl.zst`. It is a zstd decoder written in Rust, and with `default-features = false` and `std` it
+brings no other crate: its default `hash` feature only verifies frame checksums, and a damaged line is
+skipped anyway. The alternative, the `zstd` crate, binds the C library and builds it with `cc`.
+Running the `zstd` command instead would make History depend on a program that the machine may not have.
+
 `mcps/history` also runs **`rclone`** for its archive, the command line that already mounts Google
 Drive on this machine. It copies and checks files on any remote that the person's own rclone
 configuration names, so History needs no Google client, no TLS, and no secret of its own. It is the
