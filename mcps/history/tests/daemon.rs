@@ -903,6 +903,45 @@ fn a_search_reads_what_the_index_has_not_caught_up_with_and_writes_nothing() {
     assert_eq!(before, after, "a search must not write the index");
 }
 
+/// A conversation that its source rewrote since the index read it is read whole by a search, so its
+/// new text is found before the next walk, and the index's old rows for it stay out of that answer.
+#[test]
+fn a_search_reads_a_rewritten_conversation_whole() {
+    let alone = daemon();
+    let mut conn = alone.connect();
+    conn.open();
+    indexed(&mut conn);
+
+    let file = alone
+        .stores
+        .claude_dir()
+        .join("-home-you-work-app/claude-fixture.jsonl");
+    std::fs::write(
+        &file,
+        format!(
+            "{}\n",
+            json!({
+                "type": "user", "isSidechain": false, "cwd": "/home/you/work/app",
+                "sessionId": "claude-fixture", "timestamp": "2026-10-01T09:10:00.000Z",
+                "message": { "role": "user", "content": "rewritten around the zeppelinmarker" },
+            })
+        ),
+    )
+    .expect("the rewritten transcript");
+
+    let answer = data(&conn.tool("search", json!({ "query": "zeppelinmarker" })));
+    let found = answer["hits"].as_array().expect("hits");
+    assert_eq!(found.len(), 1, "{answer:#?}");
+    assert_eq!(found[0]["turn"], 1, "{answer:#?}");
+    let fresh = answer["fresh"].as_str().expect("where the turn came from");
+    assert!(!fresh.contains("rewritten"), "{fresh}");
+    let old = hits(&mut conn, CLAUDE_ANSWERED, json!({}));
+    assert!(
+        old.iter().all(|hit| hit["session"] != "claude-fixture"),
+        "{old:#?}"
+    );
+}
+
 /// Reading the same conversation fresh twice does not count a turn twice: the second read starts
 /// where the index stopped, so what it finds is the whole new stretch, each turn once.
 #[test]

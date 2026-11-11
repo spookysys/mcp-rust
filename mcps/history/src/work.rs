@@ -291,9 +291,12 @@ fn coverage() -> Result<Value, String> {
 /// Look for something, and say which conversations it was said in.
 /// How many conversations one search reads out of the sources before it stops, and how many bytes.
 ///
-/// A search answers in a moment, so it reads the newest changed conversations and says what it left;
-/// the index's own next read covers the rest. The byte cap is about a conversation the index has
-/// never read: its whole file is new, and some conversations here are hundreds of megabytes.
+/// The daemon reads what changed every five minutes, so a search usually finds a few changed
+/// conversations and reads all of them. These limits are for an index that is far behind, such as
+/// at the first start, when every conversation is new to it: a search answers in a moment, so it
+/// reads the newest changed conversations and says what it left. The byte cap is about a
+/// conversation that a search reads whole: its whole file is new, and some conversations here are
+/// hundreds of megabytes.
 const FRESH_CHATS: usize = 12;
 const FRESH_BYTES: u64 = 32 * 1024 * 1024;
 /// The most turns one search takes out of the sources, however many conversations that is. A store
@@ -305,8 +308,11 @@ const FRESH_TURNS: usize = 2_000;
 ///
 /// Nothing here writes, and nothing here waits for a walk: the index keeps its own appointment. What
 /// a search cannot read without holding up its answer is named in the note rather than silently left
-/// out: conversations over the count, ones too large to read in passing, and ones a source rewrote in
-/// place, whose turn numbers no longer line up with the rows the index holds.
+/// out: conversations over the count, and ones too large to read in passing.
+///
+/// A conversation that its source rewrote is read whole, and its turns stand in for the index's rows
+/// in this answer, because the old turn numbers no longer line up with the source. Turns that the
+/// rewrite removed are out of this answer; the next walk keeps them, see `index::keep_earlier`.
 fn reading_now() -> Result<index::Fresh, String> {
     // A settings file this daemon cannot read is a problem for the status card to report, not a reason
     // for a search to fail: the index still answers, and it says nothing was read fresh.
@@ -367,17 +373,28 @@ fn reading_now() -> Result<index::Fresh, String> {
                 continue;
             }
         };
+        let (read, base, whole) = if read.restart && row.is_some() {
+            if bytes_of(&session) > FRESH_BYTES {
+                left.push(format!(
+                    "One conversation ({} in {}) was rewritten and is too large to read in passing; \
+                     it waits for the index.",
+                    session.id,
+                    client.label()
+                ));
+                continue;
+            }
+            match client.messages(&at, &session) {
+                Ok(read) => (read, 0, true),
+                Err(why) => {
+                    left.push(format!("{} could not be read now: {why}", client.label()));
+                    continue;
+                }
+            }
+        } else {
+            (read, base, whole)
+        };
         if turns + read.messages.len() > FRESH_TURNS && !reads.is_empty() {
             over_turns += 1;
-            continue;
-        }
-        if read.restart && row.is_some() {
-            // A file the index read was rewritten, so this read is a full read of one file and a
-            // continuation of another: the turns cannot be numbered against the index's rows.
-            left.push(format!(
-                "One conversation ({}) was rewritten since the index read it and waits for the next read.",
-                session.id
-            ));
             continue;
         }
         turns += read.messages.len();

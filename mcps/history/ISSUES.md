@@ -10,23 +10,6 @@ So Codex itself very likely compresses the files and can list them.
 
 To resolve this issue, run the command from `continue_command` for a compressed conversation, and check that Codex opens it.
 
-## A search does not always search the whole tail
-
-`reading_now` (`work.rs`) reads the tail with limits, so that a search answers fast:
-
-- at most 12 changed conversations (`FRESH_CHATS`), the newest first;
-- at most 2,000 turns (`FRESH_TURNS`);
-- no conversation that the index has never read if its files hold more than 32 MiB (`FRESH_BYTES`);
-- no conversation that a source rewrote in place since the index read it.
-
-The answer names what was left out, in its `fresh` note. But those turns are not searched, so a search can miss recent text.
-
-To resolve this issue:
-
-- The refresh timer (every five minutes) keeps the tail small, so the limits are rarely reached.
-- Then decide whether the limits are still necessary, and measure the cost of a full tail read.
-- If a limit stays, keep the note in the answer.
-
 ## A search does not read one consistent snapshot
 
 A search reads the index in several separate steps, each on its own connection (`index.rs`, `access`):

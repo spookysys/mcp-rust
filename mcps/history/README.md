@@ -120,8 +120,11 @@ start. A newer schema adds columns and keeps every row; History never drops an i
 
 A read that searches answers from the index and from the conversations whose source changed since the
 index read them: the part of a source that is newer than the index is read from the source itself and
-searched with the rest. That read writes nothing, waits for nothing, and is bounded: the newest
-conversations, and a size limit, with what it left named in the answer.
+searched with the rest. A conversation that its client rewrote is read whole. That read writes
+nothing and waits for nothing. It is bounded, for an index that is far behind, such as at the first
+start: at most 12 conversations, the newest first, 2,000 turns, and 32 MiB for a conversation read
+whole. The answer names what it left. With the five-minute refresh, a search usually reads a few
+conversations; on 2026-11-12 a search took 0.3 to 0.5 s on this machine.
 
 A refresh starts when the daemon starts, and then every five minutes. You can also call `refresh` or
 select **Read what is new**. A refresh with nothing changed only lists the stores and compares change
