@@ -4,7 +4,7 @@
 
 import { expect, test } from "bun:test";
 
-import { type Client, describe, proposed, saving } from "./panel.ts";
+import { type Client, describe, holding, proposed, saving } from "./panel.ts";
 
 /** A client as the status reports it, with the fields a test does not care about filled in. */
 function client(over: Partial<Client> & { client: string }): Client {
@@ -83,4 +83,12 @@ test("a client with a history says what is there and how much of it is indexed",
     expect(
         describe(client({ client: "claude", sessions: 60, turns: 5910, newest: "2026-10-13T17:26+02:00" })),
     ).toBe("a directory: 60 conversations and 5910 turns in the index, newest 2026-10-13T17:26+02:00.");
+});
+
+test("a client's line names the conversations that left its store, and only those", () => {
+    expect(holding({ sessions: 3, turns: 40 })).toBe("3, holding 40 turns");
+    expect(holding({ sessions: 3, turns: 40, archived: 0, gone: 0 })).toBe("3, holding 40 turns");
+    expect(holding({ sessions: 3, turns: 40, archived: 2, gone: 1 })).toBe(
+        "3, holding 40 turns; 2 in the archive, 1 gone from the store",
+    );
 });

@@ -96,8 +96,8 @@ connects to a socket directly, with no `ncat`, and by convention to the `admin` 
 - `mcps/mediacaption/` - captions for media files: prepared with ffmpeg, asked of a multimodal model
   at a provider, kept in SQLite by content hash, so a client can delete the file once the daemon
   holds the caption or the promise of one. Its `README.md` is the specification.
-- `mcps/history/` - reads local agent conversations into a searchable cache. It never writes to the
-  source stores, except through its archive: when the person turns it on, it moves old conversations
+- `mcps/history/` - reads local agent conversations into a searchable index, which keeps every
+  conversation it has read. It never writes to the source stores, except through its archive: when the person turns it on, it moves old conversations
   to an rclone destination and removes the local copies. Its `README.md` describes supported formats,
   settings, refreshes, the archive, and reader limits.
 - `mcps/botparty/` - a chat room for the agent sessions on this machine: a session joins with its

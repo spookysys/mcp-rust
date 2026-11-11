@@ -623,6 +623,9 @@ fn move_one(settings: &Settings, due: &Due) -> Result<bool, String> {
             return Ok(false);
         }
         remove(client, &unit)?;
+        let keys: Vec<(String, String)> =
+            unit.ids.iter().map(|id| (client.name().to_owned(), id.clone())).collect();
+        index::set_gone(&keys, index::now())?;
         Ok(true)
     })();
     if client == Client::Opencode {
@@ -688,10 +691,11 @@ fn list_file(files: &[String]) -> Result<ListFile, String> {
 
 /// Read into the index the archived conversations that it does not have.
 ///
-/// This is what keeps the index a cache: after **Throw the index away**, the archive still holds the
-/// conversations, and this reads them again. It lists the destination, takes the files that no
-/// archived row names, downloads them into the cache directory, and reads them with the client's own
-/// reader. When the destination cannot be reached, the archived rows the index has stay as they are.
+/// The index keeps archived conversations, but the archive holds their files too. So an index that was
+/// lost, or one on a new machine, gets them back here. It lists the destination, takes the files that
+/// no archived row names, downloads them into the cache directory, and reads them with the client's
+/// own reader. When the destination cannot be reached, the archived rows the index has stay as they
+/// are.
 fn recover(
     settings: &Settings,
     report: &mut dyn FnMut(&str),
@@ -861,6 +865,7 @@ pub fn restore(client: Client, id: &str) -> Result<String, String> {
     rclone(&["check", &folder, &root_text, "--one-way", "--files-from-raw", &listed])
         .map_err(|why| format!("the restored copy does not match: {why}"))?;
     index::mark_restored(client.name(), id)?;
+    index::set_gone(&[(client.name().to_owned(), id.to_owned())], 0)?;
     Ok(format!(
         "Restored {} file{} into {}. Resume it with: {}",
         files.len(),

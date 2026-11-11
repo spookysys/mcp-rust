@@ -44,8 +44,8 @@ fn daemon() -> Alone {
     spawn(true, || {})
 }
 
-/// Start a daemon over a freshly built tree. `wipe` clears the previous daemon's settings and index,
-/// which is what a test about an install wants; a test about a restart keeps them.
+/// Start a daemon over a freshly built tree. `wipe` clears the previous daemon's settings, index and
+/// archive, which is what a test about an install wants; a test about a restart keeps them.
 fn spawn(wipe: bool, before: impl FnOnce()) -> Alone {
     static PREPARED: Once = Once::new();
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
@@ -59,10 +59,22 @@ fn spawn(wipe: bool, before: impl FnOnce()) -> Alone {
     if wipe {
         let _ = std::fs::remove_dir_all(root.join("config"));
         let _ = std::fs::remove_dir_all(root.join("cache"));
+        let _ = std::fs::remove_dir_all(root.join("archive"));
     }
     before();
 
+    // The index is in the data directory under the home directory, which `Stores::build` makes again.
+    // A restart keeps it, so it waits outside while the stores are rebuilt.
+    let index = root.join("home/.local/share/mcp-history");
+    let aside = root.join("index-aside");
+    let _ = std::fs::remove_dir_all(&aside);
+    if !wipe && index.exists() {
+        std::fs::rename(&index, &aside).expect("the index set aside");
+    }
     let stores = Stores::build(&root.join("home"));
+    if aside.exists() {
+        std::fs::rename(&aside, &index).expect("the index put back");
+    }
     // A stand-in for `opencode`, first on the daemon's PATH. The archive runs `opencode session
     // delete`, and the real command talks to the OpenCode service of whoever runs the tests. The
     // stand-in only writes down how it was called.
@@ -543,19 +555,38 @@ fn a_search_with_no_words_in_it_answers_with_a_sentence() {
     assert!(said.contains("no words"), "{said}");
 }
 
+/// Point every client at a directory that is not there, before the daemon starts: a first start
+/// with no history yet, rather than a broken settings file.
+fn nothing_to_read() {
+    let missing = scratch().join("no-history-here");
+    let mut clients = serde_json::Map::new();
+    for name in ["opencode", "claude", "codex", "agy"] {
+        clients.insert(
+            name.to_owned(),
+            json!({ "path": missing.display().to_string(), "autodetect": false }),
+        );
+    }
+    let dir = scratch().join("config/mcp-history");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("clients.json"), json!({ "clients": clients }).to_string()).unwrap();
+}
+
 /// A search reads what the index has not caught up with, so an index with nothing in it is no
 /// longer an empty answer: the sources are asked, and the answer says where the turns came from.
 #[test]
 fn a_search_on_an_empty_index_reads_the_sources() {
-    let alone = daemon();
+    let alone = spawn(true, nothing_to_read);
     let mut conn = alone.connect();
     conn.open();
-    // Wait for the startup walk first, so that what wipes the index is not followed by a walk that
-    // fills it again a moment later.
+    // The startup walk reads nothing, so the index stays empty. Pointing a client at its store
+    // starts no walk.
     indexed(&mut conn);
     let mut admin = alone.door("admin");
     admin.open();
-    admin.text("forget_index", json!({}));
+    admin.text(
+        "set_client",
+        json!({ "client": "opencode", "path": alone.stores.opencode_db().to_string_lossy() }),
+    );
 
     let answer = data(&conn.tool("search", json!({ "query": "socket" })));
     let found = answer["hits"].as_array().expect("hits");
@@ -568,28 +599,10 @@ fn a_search_on_an_empty_index_reads_the_sources() {
 /// is empty rather than that the word was not found. Those are two different answers.
 #[test]
 fn a_search_with_nothing_indexed_and_nothing_readable_says_so() {
-    let alone = daemon();
+    let alone = spawn(true, nothing_to_read);
     let mut conn = alone.connect();
     conn.open();
     indexed(&mut conn);
-    let mut admin = alone.door("admin");
-    admin.open();
-    admin.text("forget_index", json!({}));
-    // Point every client at a directory that is not there, which is a first start with no history
-    // yet rather than a broken settings file.
-    let missing = scratch().join("no-history-here");
-    let mut clients = serde_json::Map::new();
-    for name in ["opencode", "claude", "codex", "agy"] {
-        clients.insert(
-            name.to_owned(),
-            json!({ "path": missing.display().to_string(), "autodetect": false }),
-        );
-    }
-    std::fs::write(
-        scratch().join("config/mcp-history/clients.json"),
-        json!({ "clients": clients }).to_string(),
-    )
-    .unwrap();
 
     let answer = data(&conn.tool("search", json!({ "query": "socket" })));
     let note = answer["note"].as_str().expect("a note");
@@ -858,7 +871,7 @@ fn a_search_reads_what_the_index_has_not_caught_up_with_and_writes_nothing() {
     );
     std::fs::write(&file, text).expect("the transcript");
 
-    let index = scratch().join("cache/mcp-history/index.sqlite");
+    let index = scratch().join("home/.local/share/mcp-history/index.sqlite");
     let before = std::fs::metadata(&index)
         .expect("the index")
         .modified()
@@ -1061,75 +1074,48 @@ fn a_conversation_no_walk_has_read_can_still_be_carried_on_with() {
     );
 }
 
-/// Throwing the index away while a read is running is refused. A read that lost the index half way
-/// would fill the new file with the conversations it had left to do and leave the ones it had
-/// already done missing, and nothing would say so until the next read filled the gaps.
-///
-/// The store this uses has one conversation in it big enough that reading it takes a moment, which
-/// is what makes the window in the middle of a read wide enough to call into.
+// ---- the index keeps what it has read -------------------------------------------------------------
+
+/// An index from before the index kept history for ever lived in the cache directory, at an older
+/// schema version. The first start moves it to the data directory, adds the new columns, and keeps
+/// every row: here one conversation that only the index still has.
 #[test]
-fn throwing_the_index_away_while_a_read_is_running_is_refused() {
-    let alone = daemon();
-    alone.stores.a_long_read();
-    let mut reading = alone.connect();
-    reading.open();
-    let mut admin = alone.door("admin");
-    admin.open();
-
-    // Either the walk the daemon started with is still going, or this starts one: either way a read
-    // is running when the next line runs, and neither may have the index taken out from under it.
-    let started = reading.text("refresh", json!({ "wait": 0 }));
-    let reply = admin.tool("forget_index", json!({}));
-
-    assert_eq!(
-        reply["result"]["isError"], true,
-        "answered `{started}`, then {reply}"
-    );
-    let said = reply["result"]["content"][0]["text"]
-        .as_str()
-        .expect("a message");
-    assert!(said.contains("being read right now"), "{said}");
-}
-
-// ---- the index is a cache -------------------------------------------------------------------------
-
-/// Throwing the index away loses nothing: the conversations are the clients' own files, and the next
-/// read builds the index again from them.
-#[test]
-fn the_index_can_be_thrown_away_and_built_again() {
+fn an_older_index_is_moved_and_kept() {
     let alone = daemon();
     let mut conn = alone.connect();
     conn.open();
-    let mut admin = alone.door("admin");
-    admin.open();
     indexed(&mut conn);
+    drop(conn);
+    drop(alone);
+
+    let data = scratch().join("home/.local/share/mcp-history/index.sqlite");
+    let cache = scratch().join("cache/mcp-history/index.sqlite");
+    let alone = spawn(false, || {
+        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        std::fs::rename(&data, &cache).unwrap();
+        let _ = std::fs::remove_file(format!("{}-wal", data.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", data.display()));
+        let old = rusqlite::Connection::open(&cache).unwrap();
+        old.execute_batch(
+            "insert into session (client, id, title, dir, sub, started, updated, turns, stamp, key)
+                 values ('claude', 'only-in-the-index', 'Kept', '/home/you/old', 0, 1, 1, 1, '', '');
+             insert into turn (text, client, session, ordinal, role, at, sub)
+                 values ('the nebulaharbor plan', 'claude', 'only-in-the-index', 0, 'user', 1, 0);
+             alter table session drop column gone;
+             pragma user_version = 3;",
+        )
+        .unwrap();
+    });
+    let mut conn = alone.connect();
+    conn.open();
+    indexed(&mut conn);
+
+    assert!(data.is_file(), "the index is in the data directory");
+    assert!(!cache.exists(), "the old index is still in the cache directory");
+    let kept = hits(&mut conn, "nebulaharbor", json!({}));
+    assert_eq!(kept.len(), 1, "{kept:#?}");
+    assert_eq!(kept[0]["files"], "gone", "{kept:#?}");
     assert!(!hits(&mut conn, OPENCODE_SAID, json!({})).is_empty());
-
-    let said = admin.text("forget_index", json!({}));
-    assert!(said.contains("refresh"), "{said}");
-
-    // With nothing indexed a search answers from the sources, and says so.
-    let answer = data(&conn.tool("search", json!({ "query": OPENCODE_SAID })));
-    assert!(
-        !answer["hits"].as_array().expect("hits").is_empty(),
-        "{answer:#?}"
-    );
-    assert!(
-        answer["fresh"]
-            .as_str()
-            .expect("the source it read")
-            .contains("read from"),
-        "{answer:#?}"
-    );
-
-    indexed(&mut conn);
-    // Now the index holds it, and the answer has nothing fresh to report.
-    let answer = data(&conn.tool("search", json!({ "query": OPENCODE_SAID })));
-    assert!(
-        !answer["hits"].as_array().expect("hits").is_empty(),
-        "{answer:#?}"
-    );
-    assert!(answer["fresh"].is_null(), "{answer:#?}");
 }
 
 /// A second read with nothing changed reads nothing again: that is the whole reason the index keeps
@@ -1199,30 +1185,66 @@ fn a_conversation_that_changed_is_read_again() {
         "{replaced}"
     );
     assert!(!hits(&mut conn, "new_ledger_name", json!({})).is_empty());
-    assert!(hits(&mut conn, "gross_total", json!({})).is_empty());
+    // The rewrite no longer holds what was said before. The index keeps those turns, as a
+    // conversation of their own whose files are gone.
+    let earlier = hits(&mut conn, "gross_total", json!({}));
+    assert_eq!(earlier.len(), 1, "{earlier:#?}");
+    assert!(
+        earlier[0]["session"]
+            .as_str()
+            .unwrap()
+            .starts_with("claude-fixture@"),
+        "{earlier:#?}"
+    );
+    assert_eq!(earlier[0]["files"], "gone", "{earlier:#?}");
+    assert!(
+        earlier[0]["title"]
+            .as_str()
+            .unwrap()
+            .ends_with("(earlier turns)"),
+        "{earlier:#?}"
+    );
 }
 
-/// A conversation somebody deleted is dropped from the index: a search that answered from a walk
-/// three days ago would offer to read a file that is gone.
+/// A conversation whose file left its store stays findable and readable from the index, and the
+/// answers say that its files are gone. When the file comes back, the conversation is local again.
 #[test]
-fn a_conversation_that_is_gone_is_dropped() {
+fn a_conversation_whose_file_is_gone_stays_findable() {
     let alone = daemon();
     let mut conn = alone.connect();
     conn.open();
     indexed(&mut conn);
     assert!(!hits(&mut conn, CLAUDE_SAID, json!({})).is_empty());
 
-    std::fs::remove_file(
-        alone
-            .stores
-            .claude_dir()
-            .join("-home-you-work-app/claude-fixture.jsonl"),
-    )
-    .expect("removing the transcript");
+    let file = alone
+        .stores
+        .claude_dir()
+        .join("-home-you-work-app/claude-fixture.jsonl");
+    let text = std::fs::read(&file).expect("the transcript");
+    std::fs::remove_file(&file).expect("removing the transcript");
     let again = conn.text("refresh", json!({ "wait": 60 }));
+    assert!(again.contains("1 no longer in their stores"), "{again}");
 
-    assert!(again.contains("1 carried away"), "{again}");
-    assert!(hits(&mut conn, CLAUDE_SAID, json!({})).is_empty());
+    let found = hits(&mut conn, CLAUDE_SAID, json!({}));
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert_eq!(found[0]["files"], "gone", "{found:#?}");
+    let said = conn.text(
+        "read_chat",
+        json!({ "client": "claude", "session": "claude-fixture" }),
+    );
+    assert!(said.contains(CLAUDE_ANSWERED), "{said}");
+    assert!(said.contains("no longer in"), "{said}");
+    let resume = conn.tool(
+        "continue_command",
+        json!({ "client": "claude", "session": "claude-fixture" }),
+    );
+    assert_eq!(resume["result"]["isError"], true, "{resume}");
+
+    std::fs::write(&file, text).expect("the transcript back");
+    indexed(&mut conn);
+    let found = hits(&mut conn, CLAUDE_SAID, json!({}));
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert!(found[0]["files"].is_null(), "{found:#?}");
 }
 
 /// A client pointed at a store that is not there is reported on the card and does not stop the other
@@ -1518,8 +1540,11 @@ fn same_size_rewrites_within_a_second_are_indexed() {
     assert_eq!(hits(&mut conn, "oldprecision", json!({})).len(), 1);
     write("newprecision", 200);
     indexed(&mut conn);
-    assert!(hits(&mut conn, "oldprecision", json!({})).is_empty());
     assert_eq!(hits(&mut conn, "newprecision", json!({})).len(), 1);
+    // The text the rewrite replaced stays, in a conversation of its own whose files are gone.
+    let earlier = hits(&mut conn, "oldprecision", json!({}));
+    assert_eq!(earlier.len(), 1, "{earlier:#?}");
+    assert_eq!(earlier[0]["files"], "gone", "{earlier:#?}");
 }
 
 #[test]
@@ -1536,7 +1561,7 @@ fn refresh_rejects_unbounded_waits_without_panicking() {
 }
 
 #[test]
-fn a_deleted_agy_transcript_leaves_the_index_even_if_its_summary_remains() {
+fn a_deleted_agy_transcript_is_gone_even_if_its_summary_remains() {
     let alone = daemon();
     let mut conn = alone.connect();
     conn.open();
@@ -1544,17 +1569,19 @@ fn a_deleted_agy_transcript_leaves_the_index_even_if_its_summary_remains() {
     assert!(!hits(&mut conn, AGY_SAID, json!({})).is_empty());
     std::fs::remove_file(alone.stores.agy_dir().join("agy-fixture.db")).unwrap();
     indexed(&mut conn);
-    assert!(hits(&mut conn, AGY_SAID, json!({})).is_empty());
+    let found = hits(&mut conn, AGY_SAID, json!({}));
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert_eq!(found[0]["files"], "gone", "{found:#?}");
 }
 
 #[test]
-fn only_the_owner_can_read_the_cached_conversations() {
+fn only_the_owner_can_read_the_indexed_conversations() {
     use std::os::unix::fs::PermissionsExt;
     let alone = daemon();
     let mut conn = alone.connect();
     conn.open();
     indexed(&mut conn);
-    let directory = scratch().join("cache/mcp-history");
+    let directory = scratch().join("home/.local/share/mcp-history");
     assert_eq!(
         std::fs::metadata(&directory).unwrap().permissions().mode() & 0o777,
         0o700
@@ -1575,7 +1602,7 @@ fn searches_read_latest_source_while_a_refresh_write_is_blocked() {
     let mut conn = alone.connect();
     conn.open();
     indexed(&mut conn);
-    let db = rusqlite::Connection::open(scratch().join("cache/mcp-history/index.sqlite")).unwrap();
+    let db = rusqlite::Connection::open(scratch().join("home/.local/share/mcp-history/index.sqlite")).unwrap();
     let mode: String = db
         .query_row("pragma journal_mode", [], |row| row.get(0))
         .unwrap();
@@ -1634,9 +1661,10 @@ fn age(home: &std::path::Path) {
     }
 }
 
-/// The archive folder the tests use: a local path, which rclone treats as any other remote.
-fn archive_dir(alone: &Alone) -> PathBuf {
-    alone.stores.root.join("archive")
+/// The archive folder the tests use: a local path, which rclone treats as any other remote. It is
+/// outside the home directory, so a restart that rebuilds the stores keeps it.
+fn archive_dir(_: &Alone) -> PathBuf {
+    scratch().join("archive")
 }
 
 fn archive_settings(admin: &mut Conn, alone: &Alone, extra: Value) -> String {
@@ -1711,6 +1739,7 @@ fn an_archived_conversation_is_found_and_read_without_its_local_copy() {
 
     let found = hits(&mut conn, CLAUDE_SAID, json!({}));
     assert_eq!(found.len(), 1, "{found:#?}");
+    assert_eq!(found[0]["files"], "archive", "{found:#?}");
     let said = conn.text(
         "read_chat",
         json!({ "client": "claude", "session": "claude-fixture" }),
@@ -1765,24 +1794,44 @@ fn a_restored_conversation_can_be_resumed() {
     assert_eq!(hits(&mut conn, CODEX_SAID, json!({})).len(), 1);
 }
 
-/// The index stays a cache: thrown away, it reads the archived conversations back from the archive.
+/// An index that does not have what the archive holds, such as a new one on another machine, reads
+/// it back from the archive, and the answers say where the files are.
 #[test]
 fn a_new_index_reads_the_archive_back() {
-    let alone = daemon();
-    age(&alone.stores.root);
+    let alone = spawn(true, || {
+        let archive = scratch().join("archive");
+        let project = archive.join("claude/-home-you-work-old");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(
+            project.join("archived-only.jsonl"),
+            format!(
+                "{}\n",
+                json!({ "type": "user", "cwd": "/home/you/work/old", "sessionId": "archived-only",
+                        "timestamp": "2026-08-01T09:00:00.000Z",
+                        "message": { "content": "the quasarlantern idea" } })
+            ),
+        )
+        .unwrap();
+        let config = scratch().join("config/mcp-history");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(
+            config.join("archive.json"),
+            json!({ "on": false, "destination": archive.to_string_lossy() }).to_string(),
+        )
+        .unwrap();
+    });
     let mut conn = alone.connect();
     conn.open();
-    let mut admin = alone.door("admin");
-    admin.open();
-    indexed(&mut conn);
-    archive_settings(&mut admin, &alone, json!({ "on": true }));
     indexed(&mut conn);
 
-    admin.text("forget_index", json!({}));
-    indexed(&mut conn);
-    for said in [CLAUDE_SAID, AGY_SAID, CODEX_SAID] {
-        assert_eq!(hits(&mut conn, said, json!({})).len(), 1, "{said}");
-    }
+    let found = hits(&mut conn, "quasarlantern", json!({}));
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert_eq!(found[0]["files"], "archive", "{found:#?}");
+    let said = conn.text(
+        "read_chat",
+        json!({ "client": "claude", "session": "archived-only" }),
+    );
+    assert!(said.contains("quasarlantern"), "{said}");
 }
 
 /// OpenCode rows leave through OpenCode's own delete command, and the archive holds them as a small

@@ -1,43 +1,5 @@
 # Open issues
 
-The intended design: the index keeps every conversation that it has read, for ever.
-It grows with each refresh. When a conversation's files move, the index keeps its turns and records where the files are now.
-The archive (`archive.rs`) follows this design for conversations that it moves to the archive.
-Several issues below are places where the code does not follow it yet.
-
-## The index forgets conversations whose files disappear
-
-A refresh deletes every conversation that the source no longer lists (`index.rs`, end of `refresh`).
-The comment there assumes that a person deleted the conversation, or that the store moved.
-The archive work exempts archived conversations. All other vanished conversations are still deleted.
-
-Evidence, 2026-11-11: Codex had compressed 514 conversation files to `.jsonl.zst`.
-The Codex reader read only `.jsonl` files then, so it stopped listing them, and the index deleted them.
-Search and listing no longer found them. The reader now reads compressed files, but the next change of this kind deletes history again.
-
-Impact: any change that hides a file from a reader deletes history from the index without a warning.
-Examples are a new file format, a renamed file, a changed store path, or a reader bug.
-The deleted turns come back only if the source still has them and a reader can read them.
-
-Two more paths lose indexed turns:
-
-- `write` replaces all turns of a conversation with what the source holds now.
-  It runs for a new conversation and when a reader reports that a file was rewritten in place.
-  If a client shortens or rewrites a file, the turns that the file no longer holds are lost.
-- `connect` drops the whole index when the schema version changes, and the next refresh fills it only from the sources.
-  The code and the README call the index a cache, but with the archive design it holds history that the local stores do not.
-
-To resolve this issue:
-
-- Never delete a conversation from the index because its files disappeared.
-  Mark it as gone from its store, and keep its turns.
-- Show that state in search, listing and `read_chat` answers, as an archived conversation shows its archive location.
-- When a rewrite reads fewer turns than the index holds, decide whether to keep the old turns. Do not lose them silently.
-- Migrate the index on a schema change instead of dropping it.
-- Keep explicit deletion as an operation that a person starts, such as "throw the index away".
-- Update the README sections "Storage and refreshes" and the module comment in `index.rs`, which describe the index as a cache.
-- Add daemon tests: a conversation whose file is removed or renamed stays searchable, and its answer says that it is gone.
-
 ## Resuming a compressed Codex conversation is not verified
 
 The Codex reader reads `rollout-*.jsonl.zst` files, so `continue_command` returns a `codex resume` command for them.

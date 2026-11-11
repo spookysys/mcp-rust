@@ -375,41 +375,6 @@ impl Stores {
         .expect("a transcript");
     }
 
-    /// One more Codex conversation, large enough that reading it takes long enough to be caught.
-    ///
-    /// A test about what happens while a read is running needs a read that is still running a moment
-    /// later, and every conversation above this line is read in under a millisecond.
-    pub fn a_long_read(&self) {
-        let at = self.codex_dir().join("2026/10/05");
-        fs::create_dir_all(&at).expect("a directory");
-        let mut lines = vec![json_line(&json!({
-            "timestamp": "2026-10-05T08:00:00.000Z", "type": "session_meta",
-            "payload": {
-                "id": "01a00002-fixture", "session_id": "01a00002-fixture",
-                "timestamp": "2026-10-05T08:00:00.000Z", "cwd": "/home/you/work/big",
-                "thread_source": "user",
-            },
-        }))];
-        for turn in 0..40 {
-            let text =
-                format!("turn {turn}: ") + &"the same long line again and again ".repeat(3000);
-            lines.push(json_line(&json!({
-                "timestamp": format!("2026-10-05T08:00:{turn:02}.000Z"),
-                "type": "response_item",
-                "payload": {
-                    "type": "custom_tool_call_output",
-                    "id": format!("ctco_big_{turn}"),
-                    "output": [{ "type": "input_text", "text": text }],
-                },
-            })));
-        }
-        fs::write(
-            at.join("rollout-2026-10-05T08-00-00-01a00002-fixture.jsonl"),
-            lines.join("\n"),
-        )
-        .expect("a transcript");
-    }
-
     /// Agy: an index of conversations, and one SQLite file per conversation whose turns are protobuf.
     fn agy(&self) {
         let at = self.agy_dir();

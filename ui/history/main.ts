@@ -17,7 +17,7 @@ import { openDoor } from "../libs/transport.ts";
 import { ARCHIVE, archivePanel, clientsPanel, indexPanel } from "./panel.ts";
 
 /** The tools this page draws itself, so the library does not draw them again. */
-const OWN = ["detect", "set_client", "forget_index", "who", ...ARCHIVE];
+const OWN = ["detect", "set_client", "who", ...ARCHIVE];
 
 page("history", "Chat history", {
     own: OWN,

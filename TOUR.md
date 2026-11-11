@@ -388,7 +388,7 @@ cargo test --workspace --features modern
 - `mcps/examples/hello/tests/daemon.rs`: the same for the tools-only backend, asserting the empty lists
   come back as lists and the two doors do not share their tools.
 - `mcps/botparty/tests/daemon.rs`: room delivery, PMs, Human messages, presence, and storage recovery.
-- `mcps/history/tests/daemon.rs`: synthetic client stores, searches, refreshes, continuation files, and cache permissions.
+- `mcps/history/tests/daemon.rs`: synthetic client stores, searches, refreshes, continuation files, and index permissions.
 - `xtask/src/main.rs`: the parsers that read `claude mcp list` and `opencode mcp list`.
 - `cargo xtask verify`: the real clients, against each build.
 
@@ -428,7 +428,7 @@ checks this boundary. A failed or omitted client check remains unverified; see t
 | `mcps/gdrive/` | Google Drive and Sheets: `api.rs` is the nine requests, `tools.rs` is both doors |
 | `mcps/browser/` | Chrome and the apps built on it: `chrome.rs` starts and stops a program, `cdp.rs` and `ws.rs` speak the DevTools Protocol, `snapshot.rs` writes a page out, `act.rs` clicks and types, `config.rs` holds the programs and their tabs |
 | `mcps/botparty/` | local agent chat, connection-bound seats, and retained room events |
-| `mcps/history/` | read-only client history readers and a searchable SQLite cache |
+| `mcps/history/` | read-only client history readers and a searchable SQLite index that keeps every conversation it read |
 | `mcps/mediacaption/` | media preparation, provider requests, and stored captions |
 | `mcps/teamup/` | Teamup calendar requests and settings |
 | `mcp-remote/` | the stdio port of the npm `mcp-remote`: `target.rs` reads the command line, `remote.rs` speaks both transports, `oauth.rs` signs in |

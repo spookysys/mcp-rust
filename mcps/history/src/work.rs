@@ -1,8 +1,8 @@
 //! What the reading door serves: find where something was said, read it back, and say how to carry on.
 //!
-//! Nothing on this door writes anywhere. The one exception to that is [`refresh_now`], which fills the
-//! search index - and the index is a cache in this daemon's own cache directory, so a call to it
-//! changes nothing that anybody else owns and nothing that cannot be built again.
+//! Nothing on this door writes anywhere. The one exception to that is [`refresh_now`], which adds to
+//! the search index in this daemon's own data directory. While the person has the archive on, the
+//! same walk also moves what is due; the tool changes when that happens, never what moves.
 //!
 //! ```text
 //! search          -> the turns that match, each with the conversation it is in
@@ -182,8 +182,9 @@ fn walk(report: &mut dyn FnMut(&str), cancelled: &dyn Fn() -> bool) -> Result<St
     );
 
     let mut said = format!(
-        "{} conversations read again, {} already current, {} carried away; {} turns in the index.",
-        tally.read, tally.current, tally.dropped, tally.turns
+        "{} conversations read again, {} already current, {} no longer in their stores; {} turns in \
+         the index.",
+        tally.read, tally.current, tally.gone, tally.turns
     );
     if moved.moved > 0 {
         said.push_str(&format!(
@@ -244,27 +245,6 @@ pub fn card() -> Value {
         out["problem"] = json!(trouble.join("; "));
     }
     out
-}
-
-/// Throw the index away, unless something is reading it.
-///
-/// The check and the wipe happen under one lock, and it is the same lock a read takes to claim
-/// itself before its first conversation. So either a read had already begun and this refuses, or
-/// this wipes first and the read that starts afterwards begins from an empty index. The index is
-/// never taken out from under a read: a read that lost it half way would fill the new file with the
-/// conversations it had left to do, leaving the ones it had already done missing, and nothing would
-/// say so until the next read filled the gaps.
-pub fn forget_index() -> Result<String, String> {
-    let now = progress();
-    if now.running {
-        return Err(format!(
-            "the index is being read right now ({}). Throwing it away would leave that read writing \
-             into an index that no longer holds what it has already done. Wait for it to finish, or \
-             read what it has so far.",
-            now.saying
-        ));
-    }
-    index::forget()
 }
 
 // ---- the tools -------------------------------------------------------------------------------------
@@ -541,7 +521,7 @@ pub fn find_chats(ctx: &Ctx) -> Result<Out, String> {
 pub fn read_chat(ctx: &Ctx) -> Result<Out, String> {
     let client = client(ctx)?;
     let id = ctx.str("session")?;
-    let (found, messages, archived) = open(client, id)?;
+    let (found, messages, files) = open(client, id)?;
 
     let count = match ctx.args.get("count").and_then(Value::as_i64) {
         Some(n) if n > 0 => n as usize,
@@ -570,13 +550,17 @@ pub fn read_chat(ctx: &Ctx) -> Result<Out, String> {
     if !found.dir.is_empty() {
         said.push_str(&format!("{}\n", found.dir));
     }
-    if archived {
-        said.push_str(
+    match files {
+        Files::Store => said.push_str(&format!("{}\n", resume_line(client, &found, id))),
+        Files::Archive => said.push_str(
             "This conversation is in the archive. These turns come from the search index; restore \
              it on the history page to resume it.\n",
-        );
-    } else {
-        said.push_str(&format!("{}\n", resume_line(client, &found, id)));
+        ),
+        Files::Gone => said.push_str(&format!(
+            "This conversation's files are no longer in {}'s store. These turns come from the \
+             search index, which keeps them, and the conversation cannot be resumed.\n",
+            client.label()
+        )),
     }
     said.push('\n');
 
@@ -644,10 +628,15 @@ pub fn continue_command(ctx: &Ctx) -> Result<Out, String> {
     let id = ctx.str("session")?;
     match locate(client, id) {
         Ok((found, _)) => Ok(resume_line(client, &found, id).into()),
-        Err(why) => match index::archived_of(client.name(), id)? {
-            Some(_) => Err(format!(
+        Err(why) => match index::row(client.name(), id)? {
+            Some(row) if !row.archived.is_empty() => Err(format!(
                 "{id} is in the archive, not on this machine, so {} cannot resume it yet. The \
                  person can restore it on the history page, and this command works after that.",
+                client.label()
+            )),
+            Some(_) => Err(format!(
+                "{id} is no longer in {}'s store, so it cannot be resumed. The search index keeps \
+                 its turns, and `read_chat` reads them.",
                 client.label()
             )),
             None => Err(why),
@@ -779,19 +768,33 @@ fn client_named(name: &str) -> Result<Client, String> {
 
 // ---- reading one conversation ----------------------------------------------------------------------
 
+/// Where the turns of one conversation are read from.
+enum Files {
+    /// Its client's store, which has the newest turns.
+    Store,
+    /// The index, because the archive holds the files.
+    Archive,
+    /// The index, because no store has the files any more.
+    Gone,
+}
+
 /// One conversation, as its own client's store has it right now.
 ///
 /// Read current source metadata so new continuation files and changed paths take effect immediately.
 ///
-/// A conversation that the archive holds is read from the index, which has its text. That read
-/// needs no network.
-fn open(client: Client, id: &str) -> Result<(Found, Vec<crate::source::Message>, bool), String> {
+/// A conversation that is not in its store is read from the index, which keeps its text. That read
+/// needs no network, also when the archive holds the files.
+fn open(client: Client, id: &str) -> Result<(Found, Vec<crate::source::Message>, Files), String> {
     let (found, at) = match locate(client, id) {
         Ok(local) => local,
         Err(why) => {
-            let Some(row) = index::row(client.name(), id)?.filter(|row| !row.archived.is_empty())
-            else {
+            let Some(row) = index::row(client.name(), id)? else {
                 return Err(why);
+            };
+            let files = if row.archived.is_empty() {
+                Files::Gone
+            } else {
+                Files::Archive
             };
             let found = Found {
                 id: id.to_owned(),
@@ -803,11 +806,11 @@ fn open(client: Client, id: &str) -> Result<(Found, Vec<crate::source::Message>,
                 stamp: String::new(),
                 key: String::new(),
             };
-            return Ok((found, index::turns(client.name(), id)?, true));
+            return Ok((found, index::turns(client.name(), id)?, files));
         }
     };
     let read = client.messages(&at, &found)?;
-    Ok((found, read.messages, false))
+    Ok((found, read.messages, Files::Store))
 }
 
 /// One conversation's place in the world: what it is called, where it ran, and where its turns are.
@@ -863,7 +866,7 @@ fn resume_line(client: Client, found: &Found, id: &str) -> String {
 
 /// One hit, as it goes on the wire.
 fn hit_json(hit: &index::Hit) -> Value {
-    json!({
+    let mut out = json!({
         "client": hit.client,
         "session": hit.session,
         "title": hit.title,
@@ -873,7 +876,11 @@ fn hit_json(hit: &index::Hit) -> Value {
         "turn": hit.ordinal + 1,
         "sub": hit.sub,
         "said": hit.snippet,
-    })
+    });
+    if !hit.files.is_empty() {
+        out["files"] = json!(hit.files);
+    }
+    out
 }
 
 /// A time as the wall clock it happened on, which is the form this workspace puts on the wire.

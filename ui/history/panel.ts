@@ -9,8 +9,8 @@
 // fills the boxes and saves nothing, so a person sees where their history would be read from before
 // it is kept. Save is the one write path, and it sends only the rows that changed.
 //
-// The index panel is the cache: how many conversations and turns are in it, what a read is on right
-// now, and the two buttons that matter when something is wrong.
+// The index panel is what the index holds: how many conversations and turns, how many of them left
+// their stores, what a read is on right now, and the button that reads what is new.
 //
 // The archive panel is the library's own forms for the three archive tools. The settings form starts
 // at the status card's `archive` record, which is where the daemon reports the settings.
@@ -252,11 +252,12 @@ export function indexPanel(mcp: Mcp, reading: Mcp, status: Record<string, unknow
     const reading_line = el("p", { class: "hint" });
     const held = el("div");
     const trouble = el("p", { class: "answer failed", role: "status" });
-    const forget = button(mcp, "forget_index", {}, "Throwing the index away", "Throw the index away");
 
     const draw = () => {
         const index = (status.index as Record<string, unknown> | undefined) ?? {};
-        const counts = (index.by_client as Record<string, { sessions: number; turns: number }>) ?? {};
+        const counts =
+            (index.by_client as Record<string, { sessions: number; turns: number; archived?: number; gone?: number }>) ??
+            {};
         // The size is the daemon's, because only it can see the file. It is the whole file, free
         // pages included, which is the number a person would see in a file manager.
         const facts = [el("dt", {}, "turns"), el("dd", {}, String(index.turns ?? 0))];
@@ -269,7 +270,7 @@ export function indexPanel(mcp: Mcp, reading: Mcp, status: Record<string, unknow
                     "dl",
                     {},
                     el("dt", {}, `${client} conversations`),
-                    el("dd", {}, `${one.sessions}, holding ${one.turns} turns`),
+                    el("dd", {}, holding(one)),
                 ),
             ),
         );
@@ -282,68 +283,17 @@ export function indexPanel(mcp: Mcp, reading: Mcp, status: Record<string, unknow
                   : "Nothing has been read yet.",
         );
         fill(trouble, [index.problem, ...(Array.isArray(index.trouble) ? index.trouble : [])].filter(Boolean).join("\n"));
-        // Throwing the index away is refused while something is reading it, so the button is not
-        // offered then. A button that can only answer "no" is worse than one that says why it is off.
-        forget.disabled = Boolean(index.reading);
-        forget.title = index.reading
-            ? "A read is running; the index can be thrown away once it finishes."
-            : "";
     };
     draw();
 
-    /** Run a tool from a button, and put its answer on the panel's one line. */
-    function button(
-        on: Mcp,
-        name: string,
-        args: Record<string, unknown>,
-        running: string,
-        text: string,
-    ): HTMLButtonElement {
-        const made = el(
-            "button",
-            { type: "button", class: name === "forget_index" ? "" : "primary" },
-            text,
-        );
-        const run = () => {
-            say(answer, `${running}...`, false, true);
-            on.call(name, args)
-                .then(({ text: said, failed }: { text: string; failed: boolean }) =>
-                    say(answer, said, failed),
-                )
-                .catch((e: unknown) => say(answer, String(e), true));
-        };
-        // A button that destroys something asks with a second click, the same way a form's does: the
-        // first changes the words, the second runs, and a click anywhere else puts them back. The
-        // index is a cache and comes back from a read, but that read is minutes long.
-        if (name === "forget_index") {
-            let armed = false;
-            const away = (event: Event) => {
-                if (event.target !== made) disarm();
-            };
-            const disarm = () => {
-                armed = false;
-                made.classList.remove("danger");
-                fill(made, text);
-                document.removeEventListener("click", away);
-            };
-            made.addEventListener("click", () => {
-                if (!armed) {
-                    armed = true;
-                    made.classList.add("danger");
-                    fill(made, `${text}?`);
-                    // Added after this click has finished travelling, or the click that armed the
-                    // button would also be the click away from it, and it would disarm at once.
-                    setTimeout(() => document.addEventListener("click", away), 0);
-                    return;
-                }
-                disarm();
-                run();
-            });
-        } else {
-            made.addEventListener("click", run);
-        }
-        return made;
-    }
+    /** Read what is new from the reading door, and put the answer on the panel's one line. */
+    const readNew = () => {
+        say(answer, "Reading what is new...", false, true);
+        reading
+            .call("refresh", { wait: 25 })
+            .then(({ text: said, failed }) => say(answer, said, failed))
+            .catch((e: unknown) => say(answer, String(e), true));
+    };
 
     let first = true;
     mcp.watch(STATUS, () => {
@@ -366,8 +316,8 @@ export function indexPanel(mcp: Mcp, reading: Mcp, status: Record<string, unknow
         el(
             "p",
             { class: "note" },
-            "A cache, built from the four histories and the archive, and rebuildable from them at " +
-                "any time: throwing it away loses nothing of anybody's conversations.",
+            "Every conversation that History has read, from the four histories and the archive. " +
+                "It keeps a conversation also after it left its store, so you can still find it.",
         ),
         held,
         reading_line,
@@ -375,8 +325,7 @@ export function indexPanel(mcp: Mcp, reading: Mcp, status: Record<string, unknow
         el(
             "div",
             { class: "row" },
-            button(reading, "refresh", { wait: 25 }, "Reading what is new", "Read what is new"),
-            forget,
+            el("button", { type: "button", class: "primary", onclick: readNew }, "Read what is new"),
         ),
         answer,
     );
@@ -404,6 +353,15 @@ export function archivePanel(mcp: Mcp, tools: Tool[], status: Record<string, unk
         plan ? toolForm(mcp, plan, {}, "open") : null,
         restore ? toolForm(mcp, restore) : null,
     );
+}
+
+/** One client's line under the index: its conversations, and how many of them left the store. */
+export function holding(one: { sessions: number; turns: number; archived?: number; gone?: number }): string {
+    const away = [
+        one.archived ? `${one.archived} in the archive` : "",
+        one.gone ? `${one.gone} gone from the store` : "",
+    ].filter(Boolean);
+    return `${one.sessions}, holding ${one.turns} turns${away.length ? `; ${away.join(", ")}` : ""}`;
 }
 
 /** A tool's answer as JSON, or an empty object when it answered in sentences. */

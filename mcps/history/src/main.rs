@@ -11,9 +11,9 @@
 //!
 //! The two doors are sorted the way every door here is, by what they do to the world. The bare door
 //! reads: it looks things up, reads them back, and says how to open a conversation again. It writes
-//! nothing anywhere, except its own index, which is a cache in its own cache directory and can be
-//! rebuilt from the source stores. The admin door is what a person sets: where each client keeps its history,
-//! and what to do when the index has gone wrong.
+//! nothing anywhere, except its own index in its own data directory. The index keeps every
+//! conversation it has read, also after the conversation left its store. The admin door is what a
+//! person sets: where each client keeps its history, and the archive.
 //!
 //! The agents' own files are read read-only, with one exception that the person turns on: the
 //! archive in `archive.rs` moves old conversations to another place and then removes the local
@@ -32,8 +32,8 @@ use net::Stamp;
 
 use source::Client;
 
-/// The rule the one tool that writes anything carries. It is a cache in this daemon's own directory
-/// and never a client's history, which is what makes one yes enough and a sentence enough to say it.
+/// The rule that the reading tools carry. They write nothing; `refresh` writes this daemon's own index
+/// and says so in its own description.
 macro_rules! reads_only {
     ($what:literal) => {
         concat!(
@@ -219,8 +219,8 @@ const MAIN_TOOLS: &[Tool] = &[
          itself, and the daemon also reads them itself at most once an hour. Use it to force the index \
          up to date now, or when the index is empty. A first read can take a minute, so this may answer \
          `still reading`; call it again to follow it. It writes this daemon's own search index, \
-         which is a cache that can be deleted at any moment. When the person has turned the archive \
-         on, the same read also moves the conversations that are due to the archive.",
+         which keeps every conversation it has read. When the person has turned the archive on, \
+         the same read also moves the conversations that are due to the archive.",
         || {
             json!({
                 "type": "object",
@@ -294,18 +294,6 @@ const ADMIN_TOOLS: &[Tool] = &[
     )
     .titled("Say where a history is")
     .doing(Hints::WRITES),
-    Tool::new(
-        "forget_index",
-        "Throw the search index away. It is a cache in this daemon's own cache directory, so nothing \
-         of anybody's history is lost: the next read builds it again out of the clients' own stores, \
-         which takes a minute the first time. Do this when a search has gone wrong in a way you think \
-         the index is responsible for. Ask the person before deleting the index.",
-        || json!({ "type": "object", "additionalProperties": false }),
-        admin::forget_index,
-    )
-    .titled("Throw the index away")
-    .doing(Hints::DESTROYS)
-    .confirming(),
     Tool::new(
         "set_archive",
         "Save the archive settings: where old conversations go, which ones go, and whether the \
@@ -416,10 +404,9 @@ const DOORS: &[Door] = &[
     Door::new(Some("admin"), ADMIN_TOOLS)
         .described("history MCP - the admin door, where a person says where each history is")
         .instructing(
-            "Where each of the four clients keeps its history, and what to do when the index has gone \
-             wrong. `who` says what is set up and how much of it is indexed; `detect` looks where \
-             each client usually keeps its history and writes nothing; `set_client` saves a path; \
-             `forget_index` throws the cache away so the next read builds it again. The archive \
+            "Where each of the four clients keeps its history, and the archive. `who` says what is \
+             set up and how much of it is indexed; `detect` looks where each client usually keeps its \
+             history and writes nothing; `set_client` saves a path. The archive \
              moves old conversations to an rclone destination and removes the local copies: \
              `plan_archive` says what would move, `set_archive` sets it up and turns it on, and \
              `restore_chat` brings one conversation back. Ask the person before you turn the \
@@ -490,6 +477,7 @@ fn clients_card_with(counts: &Value) -> Vec<Value> {
                 "sessions": held["sessions"].as_i64().unwrap_or(0),
                 "turns": held["turns"].as_i64().unwrap_or(0),
                 "archived": held["archived"].as_i64().unwrap_or(0),
+                "gone": held["gone"].as_i64().unwrap_or(0),
                 "resume": client.resume(),
             });
             if let Some(newest) = held["newest"].as_i64().filter(|n| *n > 0) {

@@ -3,7 +3,9 @@
 Search conversations from OpenCode, Claude Code, Codex, and Agy in one local index.
 Find a conversation, read its turns, and get the command that resumes it in its working directory.
 
-History opens the client stores read-only. It keeps searchable copies in its own cache and never changes the original conversations.
+History opens the client stores read-only and never changes the original conversations.
+Its index keeps every conversation that it has read, also after the conversation left its store, so
+you can find things as far back as History has read them.
 The one exception is the archive, which is off until you turn it on. It moves old conversations to
 another place, such as a folder on Google Drive, and keeps them searchable here. See [Archive](#archive).
 
@@ -91,7 +93,6 @@ The admin door provides these tools:
 - `who`: report paths, detection settings, and index counts.
 - `detect`: propose source paths without saving them.
 - `set_client`: save a path, an Autodetect setting, or both.
-- `forget_index`: delete the cache after confirmation. It refuses while a refresh runs.
 - `set_archive`: save the archive settings, and turn the archive on or off.
 - `plan_archive`: list what the archive would move now. It writes nothing.
 - `restore_chat`: copy one archived conversation back into its client's store.
@@ -105,13 +106,17 @@ If a connection fails after a daemon restart, reload the page.
 |---|---|
 | Source settings | `~/.config/mcp-history/clients.json` |
 | Archive settings | `~/.config/mcp-history/archive.json` |
-| Search index | `~/.cache/mcp-history/index.sqlite` |
+| Search index | `~/.local/share/mcp-history/index.sqlite` |
 | Optional service environment | `~/.config/mcp-history/env` |
 
-Settings follow `XDG_CONFIG_HOME`; the index follows `XDG_CACHE_HOME`.
+Settings follow `XDG_CONFIG_HOME`; the index follows `XDG_DATA_HOME`.
 The systemd environment file stays at the default path above.
 The index directory has mode `0700`, and the index file has mode `0600`.
-Only the owner can read the cached conversations.
+Only the owner can read the indexed conversations.
+
+The index is in the data directory because it can hold the only local copy of a conversation.
+An index from an older version, in `~/.cache/mcp-history/`, moves to the new place on the first
+start. A newer schema adds columns and keeps every row; History never drops an index file.
 
 A read that searches answers from the index and from the conversations whose source changed since the
 index read them: the part of a source that is newer than the index is read from the source itself and
@@ -125,20 +130,25 @@ A large initial index can take several minutes; searches answer from the sources
 entries while it runs.
 
 Searches use separate read-only SQLite connections with WAL enabled.
-They read committed data while a refresh writes. Cache removal waits for active connections to close.
+They read committed data while a refresh writes.
 Each changed conversation updates its entries in one transaction.
 Change markers include source paths, transcript files, and timestamps. Agy markers also track its SQLite write-ahead log.
 A conversation split across continuation files has one index entry with the turns from those files.
 `read_chat` reads current files, so it can include turns that a search has not indexed yet, as a
 search does for the conversations whose source changed.
 
-An unreadable store keeps its previous search results and reports an error.
-A successful scan removes conversations that no longer exist. An empty source path removes that client's results on refresh.
-Malformed settings report an error instead of clearing the index.
+The index keeps a conversation that left its store. A client deleted or moved it, the archive moved
+it, a person deleted it, or a reader no longer sees its file; History cannot tell these apart. The
+conversation stays searchable and readable from the index, and the answers say `"files": "gone"`,
+or `"files": "archive"` when the archive holds it. `continue_command` cannot resume it. When the
+file comes back, the conversation is local again.
 
-Use **Throw the index away** if the cache needs rebuilding. Searches still answer from the sources
-while the index is empty, and the next read builds it again, from the archive too.
-Deleting the index does not delete source conversations.
+When a client rewrites a conversation and the new version no longer holds some turns, the index
+keeps those turns as a conversation of their own, `<id>@<seconds>`, titled "(earlier turns)" and
+marked gone. A turn that only grew, as a streamed answer does, counts as kept.
+
+An unreadable store and an empty source path leave that client's conversations as they are, and an
+unreadable store reports an error. Malformed settings report an error and change nothing.
 
 ## Archive
 
@@ -188,7 +198,8 @@ turn, so that is also the limit for an archived conversation.
 
 Each refresh with a destination set lists the destination, also while the archive is off. Files that
 no archived conversation in the index names are downloaded into the cache directory, read, and
-deleted again. That is how a new index gets the archived conversations back. When the destination
+deleted again. That is how a lost index, or one on another machine, gets the archived conversations
+back. When the destination
 cannot be reached, the index keeps what it has and the refresh reports the error.
 
 **Bring a conversation back** copies the files back into the client's store and checks them. The

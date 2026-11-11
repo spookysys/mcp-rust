@@ -1,7 +1,10 @@
-//! The search index: what was said, where, and when, in one SQLite file that can be thrown away.
+//! The search index: what was said, where, and when, in one SQLite file.
 //!
-//! The index caches text from client-owned stores. Each hit identifies its source conversation and turn.
-//! A refresh rebuilds missing entries; a search alone only opens the index.
+//! The index keeps every conversation that it has read, for ever. The clients' stores do not: a client
+//! deletes or compresses old files, the archive moves them, and a person deletes some. So the index can
+//! hold the only local copy of a conversation's text, and it lives in the data directory. A
+//! conversation that left its store keeps its turns here, with `gone` set. Each hit identifies its
+//! source conversation and turn. A refresh adds what is new; a search alone only opens the index.
 //!
 //! ```text
 //! session   one row per conversation: its client, its id, its name, where it ran, when, and the
@@ -15,7 +18,7 @@
 //! # Reading it while it is being written
 //!
 //! Searches use independent read-only connections. WAL lets them read committed data during refresh writes.
-//! Each conversation update remains atomic. Cache removal waits for all active connections to close.
+//! Each conversation update remains atomic.
 //!
 //! # Reading current conversations
 //!
@@ -34,7 +37,8 @@ use rusqlite::{Connection, OpenFlags, params};
 use crate::settings;
 use crate::source::{Client, Found};
 
-// Readers and refreshes share this guard. Cache removal needs exclusive access.
+// Whether the file is open and its schema current. The first use sets it up under the write lock, so
+// the move from the old place and the schema change happen once, before any connection.
 static READY: RwLock<bool> = RwLock::new(false);
 
 struct Index {
@@ -61,11 +65,10 @@ fn ready() -> Result<RwLockReadGuard<'static, bool>, String> {
     }
 }
 
-/// The index file's name, in the cache directory.
+/// The index file's name, in the data directory.
 const FILE: &str = "index.sqlite";
 
-/// The schema. Written with `if not exists` so that opening an empty file makes a usable index, which
-/// is the whole of what a rebuild is.
+/// The schema. Written with `if not exists` so that opening an empty file makes a usable index.
 ///
 /// `cursor` is where the read of this conversation stopped, in the source's own terms. A search hands
 /// it back to the reader to ask for only what is new since, which is how an answer includes turns the
@@ -74,6 +77,9 @@ const FILE: &str = "index.sqlite";
 /// `archived` names the conversation's files in the archive, one per line, or is empty for a
 /// conversation that was never archived. `restored` is when `restore_chat` last brought it back, in
 /// seconds since the epoch, or 0. See `crate::archive`.
+///
+/// `gone` is when a refresh first found the conversation missing from its store, or 0 while the store
+/// has it. The turns stay, so a search still finds it, and the answer says that its files are gone.
 const SCHEMA: &str = "
 create table if not exists session (
     client   text not null,
@@ -89,6 +95,7 @@ create table if not exists session (
     cursor   text not null default '',
     archived text not null default '',
     restored integer not null default 0,
+    gone     integer not null default 0,
     primary key (client, id)
 );
 
@@ -104,13 +111,28 @@ create virtual table if not exists turn using fts5(
 );
 ";
 
-/// The schema's version, in the index file's own `user_version`. A file with another number is from
-/// another shape of this index, and the index is a cache: it is dropped and built again rather than
-/// migrated, because the next walk refills it either way and no reader has to know both shapes.
-const VERSION: i64 = 3;
+/// The columns that `session` gained after files of it existed, with their definitions. Opening an
+/// older file adds the ones it does not have, and their defaults fill the rows that are there. The
+/// index can hold the only copy of a conversation, so a new shape never drops an old file.
+const ADDED: &[(&str, &str)] = &[
+    ("cursor", "text not null default ''"),
+    ("archived", "text not null default ''"),
+    ("restored", "integer not null default 0"),
+    ("gone", "integer not null default 0"),
+];
+
+/// The schema's version, in the index file's own `user_version`. A file with a higher number was
+/// written by a newer History, which can have changed what a column means, so it is refused rather
+/// than read or changed.
+const VERSION: i64 = 4;
 
 /// Where the index lives.
 pub fn path() -> Result<PathBuf, String> {
+    Ok(mcp::xdg::data("history")?.join(FILE))
+}
+
+/// Where the index lived before it kept history for ever: the cache directory.
+fn old_path() -> Result<PathBuf, String> {
     Ok(mcp::xdg::cache("history")?.join(FILE))
 }
 
@@ -145,7 +167,7 @@ pub fn readable(bytes: u64) -> String {
     }
 }
 
-/// Hold the cache lifecycle guard, but let SQLite coordinate independent connections.
+/// Open a connection once the index is set up, and let SQLite coordinate independent connections.
 fn access<T>(
     readonly: bool,
     work: impl FnOnce(&mut Index) -> Result<T, String>,
@@ -181,7 +203,8 @@ fn connect(at: &Path) -> Result<Connection, String> {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
             .map_err(|e| format!("cannot protect {}: {e}", dir.display()))?;
     }
-    // The index contains conversation text, even though it can be rebuilt.
+    move_from(&old_path()?, at)?;
+    // The index contains conversation text.
     std::fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -198,38 +221,60 @@ fn connect(at: &Path) -> Result<Connection, String> {
     let version: i64 = conn
         .query_row("pragma user_version", [], |row| row.get(0))
         .map_err(|e| format!("cannot read {}: {e}", at.display()))?;
-    if version != VERSION {
-        // Another shape of this index, or none. An index is a cache, so the old one goes and the
-        // next walk fills the new one; nothing that is not in the sources could be lost.
-        conn.execute_batch("drop table if exists turn; drop table if exists session;")
-            .map_err(|e| format!("cannot replace the old index at {}: {e}", at.display()))?;
+    if version > VERSION {
+        return Err(format!(
+            "{} was written by a newer version of History, so this one leaves it alone; install \
+             the newer one again",
+            at.display()
+        ));
     }
     conn.execute_batch(SCHEMA)
         .map_err(|e| format!("cannot set up {}: {e}", at.display()))?;
+    let mut have = HashSet::new();
+    {
+        let mut query = conn
+            .prepare("select name from pragma_table_info('session')")
+            .map_err(|e| e.to_string())?;
+        let names = query
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        for name in names {
+            have.insert(name.map_err(|e| e.to_string())?);
+        }
+    }
+    for (column, definition) in ADDED {
+        if !have.contains(*column) {
+            conn.execute_batch(&format!("alter table session add column {column} {definition}"))
+                .map_err(|e| format!("cannot add {column} to {}: {e}", at.display()))?;
+        }
+    }
     conn.execute_batch(&format!("pragma user_version = {VERSION}"))
         .map_err(|e| format!("cannot mark {}: {e}", at.display()))?;
     Ok(conn)
 }
 
-/// Throw the index away and start again. The next use makes a new one.
-pub fn forget() -> Result<String, String> {
-    let at = path()?;
-    let mut slot = READY.write().unwrap_or_else(|_| poisoned());
-    *slot = false;
-    let mut removed = 0;
-    // The exclusive guard ensures that no connection still uses these files.
-    for extra in ["", "-wal", "-shm"] {
-        let one = PathBuf::from(format!("{}{extra}", at.display()));
-        match std::fs::remove_file(&one) {
-            Ok(()) => removed += 1,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("cannot remove {}: {e}", one.display())),
-        }
+/// Move an index from its old place to `to`, once: only when `to` does not exist yet.
+///
+/// The old file's write-ahead log is folded into it first, so the one file that moves holds every
+/// committed write. A rename is enough on one filesystem; across two, the file is copied and the old
+/// one removed after the copy.
+fn move_from(old: &Path, to: &Path) -> Result<(), String> {
+    if to.exists() || !old.exists() {
+        return Ok(());
     }
-    Ok(match removed {
-        0 => format!("there was no index at {} to remove", at.display()),
-        _ => format!("removed {}; call `refresh` to build it again", at.display()),
-    })
+    let conn = Connection::open(old).map_err(|e| format!("cannot open {}: {e}", old.display()))?;
+    conn.query_row("pragma wal_checkpoint(truncate)", [], |_| Ok(()))
+        .map_err(|e| format!("cannot finish the writes in {}: {e}", old.display()))?;
+    drop(conn);
+    if std::fs::rename(old, to).is_err() {
+        std::fs::copy(old, to)
+            .map_err(|e| format!("cannot copy {} to {}: {e}", old.display(), to.display()))?;
+        std::fs::remove_file(old).map_err(|e| format!("cannot remove {}: {e}", old.display()))?;
+    }
+    for extra in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{extra}", old.display()));
+    }
+    Ok(())
 }
 
 /// What one refresh did, for a caller that has to say something afterwards.
@@ -238,8 +283,8 @@ pub struct Tally {
     /// Conversations read again, and conversations that were already current.
     pub read: usize,
     pub current: usize,
-    /// Conversations dropped because their source no longer has them.
-    pub dropped: usize,
+    /// Conversations that this refresh found missing from their stores for the first time.
+    pub gone: usize,
     /// Turns in the index now.
     pub turns: usize,
     /// One line per client that could not be read, and why.
@@ -257,6 +302,8 @@ pub fn refresh(
 ) -> Result<Tally, String> {
     let mut tally = Tally::default();
     let mut known = known()?;
+    // Conversations marked gone that their store has again, such as a restored one.
+    let mut back: Vec<(String, String)> = Vec::new();
 
     for (client, setting) in settings::all()? {
         if cancelled() {
@@ -264,6 +311,8 @@ pub fn refresh(
             return Ok(tally);
         }
         if setting.path.trim().is_empty() {
+            // A client that is not read says nothing about its conversations.
+            known.retain(|(name, _), _| name != client.name());
             continue;
         }
         let at = PathBuf::from(&setting.path);
@@ -289,7 +338,11 @@ pub fn refresh(
             }
             let key = (client.name().to_owned(), session.id.clone());
             session.stamp = folded_stamp(&at, &session);
-            let before = match known.remove(&key) {
+            let before = known.remove(&key);
+            if before.as_ref().is_some_and(|before| before.gone != 0) {
+                back.push(key.clone());
+            }
+            let before = match before {
                 Some(before) if before.stamp == session.stamp => {
                     tally.current += 1;
                     continue;
@@ -314,7 +367,7 @@ pub fn refresh(
                                 }
                             };
                             let total = read.messages.len();
-                            write(client, &session, &read)?;
+                            write(client, &session, &read, Some(before))?;
                             total
                         }
                         Err(why) => {
@@ -334,7 +387,7 @@ pub fn refresh(
                         }
                     };
                     let total = read.messages.len();
-                    write(client, &session, &read)?;
+                    write(client, &session, &read, before.as_ref())?;
                     total
                 }
             };
@@ -352,16 +405,17 @@ pub fn refresh(
         }
     }
 
-    // A conversation the source no longer has is one a person deleted, or a store that was pointed
-    // somewhere else. Either way its turns are not to be found by a search any more. An archived
-    // conversation is the exception: it left the store because the archive holds it.
-    for ((client, id), before) in known {
-        if !before.archived.is_empty() {
-            continue;
-        }
-        forget_one(&client, &id)?;
-        tally.dropped += 1;
-    }
+    // A conversation that the store no longer has keeps its turns. A person deleted it, the client
+    // removed it, the archive moved it, or a reader no longer sees its file; the index cannot tell
+    // which, and only the first is a wish to forget it.
+    let left: Vec<(String, String)> = known
+        .into_iter()
+        .filter(|(_, before)| before.gone == 0)
+        .map(|(key, _)| key)
+        .collect();
+    tally.gone = left.len();
+    set_gone(&left, now())?;
+    set_gone(&back, 0)?;
     tally.turns = total_turns()?;
     Ok(tally)
 }
@@ -382,10 +436,10 @@ pub struct Known {
     pub updated: i64,
     /// Whether every turn the index holds for it is a subagent's.
     pub sub: bool,
-    /// Its files in the archive, one per line, or empty when it was never archived.
-    pub archived: String,
     /// When `restore_chat` last brought it back, or 0.
     pub restored: i64,
+    /// When a refresh first found it missing from its store, or 0.
+    pub gone: i64,
 }
 
 /// Every conversation the index already has, with what says whether it needs another read.
@@ -393,7 +447,7 @@ pub fn known() -> Result<HashMap<(String, String), Known>, String> {
     read(|index| {
         let mut query = index
             .conn
-            .prepare("select client, id, stamp, cursor, turns, title, updated, sub, archived, restored \
+            .prepare("select client, id, stamp, cursor, turns, title, updated, sub, restored, gone \
              from session")
             .map_err(|e| e.to_string())?;
         let rows = query
@@ -407,8 +461,8 @@ pub fn known() -> Result<HashMap<(String, String), Known>, String> {
                         title: row.get(5)?,
                         updated: row.get(6)?,
                         sub: row.get::<_, i64>(7)? != 0,
-                        archived: row.get(8)?,
-                        restored: row.get(9)?,
+                        restored: row.get(8)?,
+                        gone: row.get(9)?,
                     },
                 ))
             })
@@ -512,7 +566,16 @@ fn append(
 /// One transaction: the old turns go, the new ones arrive, and the row saying when this conversation
 /// was last read arrives with them. A search running at that moment sees the conversation before or
 /// after, never half of it.
-fn write(client: Client, found: &Found, read: &crate::source::Reading) -> Result<(), String> {
+///
+/// `before` is what the index held, for a conversation that its source rewrote. The turns that the
+/// rewrite no longer holds stay as a conversation of their own, see [`keep_earlier`], so the rewrite
+/// loses nothing that was said.
+fn write(
+    client: Client,
+    found: &Found,
+    read: &crate::source::Reading,
+    before: Option<&Known>,
+) -> Result<(), String> {
     let messages = &read.messages;
     // When the conversation ran, as its own turns say. A source's own metadata is right nearly
     // always, and the turns are right always, so the turns win when there are any.
@@ -530,8 +593,12 @@ fn write(client: Client, found: &Found, read: &crate::source::Reading) -> Result
 
     let client_name = client.name().to_owned();
     let cursor = read.cursor.clone();
+    let rewrite = before.is_some_and(|before| before.turns > 0);
     with(move |index| {
         let tx = index.conn.transaction().map_err(|e| e.to_string())?;
+        if rewrite {
+            keep_earlier(&tx, &client_name, &found.id, messages)?;
+        }
         tx.execute(
             "delete from turn where client = ?1 and session = ?2",
             params![client_name, found.id],
@@ -586,6 +653,71 @@ fn write(client: Client, found: &Found, read: &crate::source::Reading) -> Result
     })
 }
 
+/// Keep the turns that a rewrite of a conversation no longer holds.
+///
+/// They become a conversation of their own, `<id>@<seconds>`, marked gone, with the old title and
+/// "(earlier turns)" after it, numbered from the first. A new id keeps the turn numbers of the current
+/// version true to its source, which `read_chat` and the cursors depend on. An old turn counts as kept
+/// when a new turn holds its text, so a turn that only grew, as a streamed answer does, is not copied.
+fn keep_earlier(
+    tx: &rusqlite::Transaction,
+    client: &str,
+    id: &str,
+    now_said: &[crate::source::Message],
+) -> Result<(), String> {
+    let new: HashSet<&str> = now_said.iter().map(|m| m.text.as_str()).collect();
+    let mut lost: Vec<(String, i64, i64, String)> = Vec::new();
+    {
+        let mut query = tx
+            .prepare(
+                "select role, at, sub, text from turn where client = ?1 and session = ?2
+                 order by cast(ordinal as integer)",
+            )
+            .map_err(|e| e.to_string())?;
+        let old = query
+            .query_map(params![client, id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .map_err(|e| e.to_string())?;
+        for turn in old {
+            let turn: (String, i64, i64, String) = turn.map_err(|e| e.to_string())?;
+            let text = turn.3.as_str();
+            if !new.contains(text) && !now_said.iter().any(|m| m.text.contains(text)) {
+                lost.push(turn);
+            }
+        }
+    }
+    if lost.is_empty() {
+        return Ok(());
+    }
+    let at = now();
+    let earlier = format!("{id}@{at}");
+    let first = lost.iter().map(|turn| turn.1).filter(|t| *t > 0).min().unwrap_or(at);
+    let last = lost.iter().map(|turn| turn.1).max().unwrap_or(at);
+    tx.execute(
+        "insert or ignore into session
+             (client, id, title, dir, sub, started, updated, turns, stamp, key, cursor, gone)
+         select client, ?3,
+                case when title = '' then 'earlier turns' else title || ' (earlier turns)' end,
+                dir, sub, ?4, ?5, ?6, '', '', '', ?7
+         from session where client = ?1 and id = ?2",
+        params![client, id, earlier, first, last, lost.len() as i64, at],
+    )
+    .map_err(|e| e.to_string())?;
+    let mut insert = tx
+        .prepare(
+            "insert into turn (text, client, session, ordinal, role, at, sub)
+             values (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )
+        .map_err(|e| e.to_string())?;
+    for (ordinal, (role, at, sub, text)) in lost.iter().enumerate() {
+        insert
+            .execute(params![text, client, earlier, ordinal as i64, role, at, sub])
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// A name for a conversation nobody named: the first thing the person said in it.
 fn default_title(messages: &[crate::source::Message]) -> String {
     messages
@@ -601,29 +733,30 @@ fn default_title(messages: &[crate::source::Message]) -> String {
         .unwrap_or_default()
 }
 
-fn forget_one(client: &str, id: &str) -> Result<(), String> {
-    let (client, id) = (client.to_owned(), id.to_owned());
+/// Mark conversations as gone from their stores since `at`, or as back in them with 0.
+pub fn set_gone(keys: &[(String, String)], at: i64) -> Result<(), String> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let keys = keys.to_vec();
     with(move |index| {
         let tx = index.conn.transaction().map_err(|e| e.to_string())?;
-        tx.execute(
-            "delete from turn where client = ?1 and session = ?2",
-            params![client, id],
-        )
-        .map_err(|e| e.to_string())?;
-        tx.execute(
-            "delete from session where client = ?1 and id = ?2",
-            params![client, id],
-        )
-        .map_err(|e| e.to_string())?;
-        tx.commit().map_err(|e| e.to_string())?;
-        Ok(())
+        for (client, id) in &keys {
+            tx.execute(
+                "update session set gone = ?3 where client = ?1 and id = ?2",
+                params![client, id, at],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())
     })
 }
 
 /// Write one conversation that was read from somewhere other than a refresh: the archive, when the
-/// index did not have it.
+/// index did not have it. It is not in its local store, so it is gone from there.
 pub fn put(client: Client, found: &Found, read: &crate::source::Reading) -> Result<(), String> {
-    write(client, found, read)
+    write(client, found, read, None)?;
+    set_gone(&[(client.name().to_owned(), found.id.clone())], now())
 }
 
 /// Mark conversations as archived, with the files the archive holds for them.
@@ -773,7 +906,15 @@ pub struct Hit {
     pub ordinal: i64,
     /// The matched words with a little of what surrounds them, ready to show.
     pub snippet: String,
+    /// Where the conversation's files are when they are not in its store: see [`FILES`].
+    pub files: String,
 }
+
+/// Where a conversation's files are, as an answer says it: empty while its store has them, `archive`
+/// when the archive holds them, and `gone` when nothing does. A gone conversation is read from the
+/// index, and so is an archived one.
+const FILES: &str =
+    "case when session.gone = 0 then '' when session.archived != '' then 'archive' else 'gone' end";
 
 /// What a caller may narrow a search by.
 #[derive(Debug, Default, Clone)]
@@ -992,10 +1133,10 @@ fn query_on(
     wanted: &Wanted,
 ) -> Result<Vec<Hit>, String> {
     let mut query = conn
-        .prepare(
+        .prepare(&format!(
             "select turn.client, turn.session, session.title, session.dir, turn.role, turn.at,
                     turn.sub, turn.ordinal,
-                    snippet(turn, 0, '**', '**', ' ... ', 14)
+                    snippet(turn, 0, '**', '**', ' ... ', 14), {FILES}
              from turn join session on session.client = turn.client and session.id = turn.session
              where turn match ?1
                and (?2 is null or turn.client = ?2)
@@ -1005,8 +1146,8 @@ fn query_on(
                and (?6 = 1 or turn.sub = 0)
                and (?7 is null or turn.role = ?7)
              order by bm25(turn)
-             limit ?8",
-        )
+             limit ?8"
+        ))
         .map_err(|e| e.to_string())?;
     let rows = query
         .query_map(
@@ -1035,6 +1176,7 @@ fn query_on(
                     sub: row.get::<_, i64>(6)? != 0,
                     ordinal: row.get(7)?,
                     snippet: row.get(8)?,
+                    files: row.get(9)?,
                 })
             },
         )
@@ -1083,11 +1225,11 @@ fn sessions_on(
     limit: usize,
 ) -> Result<Vec<Value>, String> {
     let mut query = conn
-        .prepare(
-            "select client, id, title, dir, sub, started, updated, turns from session
+        .prepare(&format!(
+            "select client, id, title, dir, sub, started, updated, turns, {FILES} from session
              where (?1 is null or client = ?1) and (?2 = 1 or sub = 0) and turns > 0
-             order by updated desc limit ?3",
-        )
+             order by updated desc limit ?3"
+        ))
         .map_err(|e| e.to_string())?;
     let rows = query
         .query_map(
@@ -1097,7 +1239,7 @@ fn sessions_on(
                 if limit == 0 { -1 } else { limit as i64 }
             ],
             |row| {
-                Ok(json!({
+                let mut one = json!({
                     "client": row.get::<_, String>(0)?,
                     "session": row.get::<_, String>(1)?,
                     "title": row.get::<_, String>(2)?,
@@ -1106,7 +1248,12 @@ fn sessions_on(
                     "started": net::tz::format(net::Stamp::from_unix(row.get::<_, i64>(5)?)),
                     "updated": net::tz::format(net::Stamp::from_unix(row.get::<_, i64>(6)?)),
                     "turns": row.get::<_, i64>(7)?,
-                }))
+                });
+                let files: String = row.get(8)?;
+                if !files.is_empty() {
+                    one["files"] = json!(files);
+                }
+                Ok(one)
             },
         )
         .map_err(|e| e.to_string())?;
@@ -1124,7 +1271,8 @@ pub fn counts() -> Result<Value, String> {
             .conn
             .prepare(
                 "select client, count(*), coalesce(sum(turns), 0), coalesce(max(updated), 0),
-                        coalesce(sum(archived != ''), 0)
+                        coalesce(sum(archived != '' and gone != 0), 0),
+                        coalesce(sum(archived = '' and gone != 0), 0)
                  from session where turns > 0 group by client",
             )
             .map_err(|e| e.to_string())?;
@@ -1136,18 +1284,20 @@ pub fn counts() -> Result<Value, String> {
                     row.get::<_, i64>(2)?,
                     row.get::<_, i64>(3)?,
                     row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
                 ))
             })
             .map_err(|e| e.to_string())?;
         let mut by_client = serde_json::Map::new();
         let mut total = 0i64;
         for row in rows {
-            let (client, sessions, turns, newest, archived) = row.map_err(|e| e.to_string())?;
+            let (client, sessions, turns, newest, archived, gone) =
+                row.map_err(|e| e.to_string())?;
             total += turns;
             by_client.insert(
                 client,
                 json!({ "sessions": sessions, "turns": turns, "newest": newest,
-                        "archived": archived }),
+                        "archived": archived, "gone": gone }),
             );
         }
         Ok(json!({ "turns": total, "by_client": Value::Object(by_client) }))

@@ -1,7 +1,6 @@
-//! What the admin door serves: where each client's history is, how to throw the index away, and the
-//! archive.
+//! What the admin door serves: where each client's history is, and the archive.
 //!
-//! The first four tools are about this daemon's own files. They read a client's history only to
+//! The first three tools are about this daemon's own files. They read a client's history only to
 //! count what is at a path. The archive tools are the only ones that change a client's store; see
 //! `crate::archive`.
 //!
@@ -9,7 +8,6 @@
 //! who          -> the four clients, where each is pointed, and what the index has from each
 //! detect       -> look where each client usually keeps its history, and say what is there. Writes nothing
 //! set_client   -> point one client at its store, however it was found
-//! forget_index -> throw the search index away
 //! set_archive  -> save where old conversations go and which ones go, and turn the archive on or off
 //! plan_archive -> say what the archive would move now. Writes nothing
 //! restore_chat -> copy one archived conversation back into its client's store
@@ -116,16 +114,6 @@ pub fn set_client(ctx: &Ctx) -> Result<Out, String> {
         path.as_deref(),
         ctx.args.get("autodetect").and_then(Value::as_bool),
     )?;
-    mcp::changed(mcp::STATUS);
-    Ok(said.into())
-}
-
-/// Throw the search index away, so that the next walk builds it again from the clients' own stores.
-///
-/// Refused while a read is running: see [`crate::work::forget_index`], which is where the rule lives,
-/// because the lock a read claims is the one that has to be held across this.
-pub fn forget_index(_: &Ctx) -> Result<Out, String> {
-    let said = crate::work::forget_index()?;
     mcp::changed(mcp::STATUS);
     Ok(said.into())
 }
