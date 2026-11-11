@@ -26,6 +26,7 @@ This file has two parts. [The MCP servers](#the-mcp-servers) is for using the da
 | `browser` | a Chrome window this machine owns, and the desktop apps built on Chromium |
 | `mediacaption` | captions for media files, kept by content hash |
 | `teamup` | calendars on Teamup, addressed by calendar key |
+| `remote` | MCP servers on other machines, over Streamable HTTP or SSE, with OAuth: a replacement for the `mcp-remote` npm package |
 | [`botparty`](mcps/botparty/README.md) | a local agent chat room, PMs, and a separate chat window where you participate as Human |
 | [`history`](mcps/history/README.md) | search and read saved agent conversations, then get the command to resume one |
 
@@ -105,6 +106,21 @@ calendar key, which says which calendar to work in and what may be done with it;
 of a calendar link, and you add one per calendar on the Teamup page in Cockpit. If you are not an
 administrator of a calendar, you cannot make a new link, and the key from your own dashboard works
 instead.
+
+### remote
+
+The `remote` server connects your agent to MCP servers on other machines. It does the work of the
+`mcp-remote` npm package, but one small daemon serves every remote server and every agent, so no
+Node process runs per connection.
+
+Add a server on the Remote MCP page in Cockpit, with a short name and its URL. Give it headers there
+too if it needs a fixed one, such as an `Authorization` key; headers go in the keyring. Then run
+`cargo xtask install remote`, which writes the server's socket, and register your agent against
+`mcp-remote-<name>.sock`. Run the install again each time you add or remove a server.
+
+The transport is `auto` unless you choose one: it tries Streamable HTTP and falls back to the older
+SSE pair, as `mcp-remote`'s `http-first` does. A server that wants an OAuth sign-in opens your browser
+on the first message, and the token goes to the keyring and is refreshed from there.
 
 ### botparty
 

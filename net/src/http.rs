@@ -322,58 +322,94 @@ impl Client {
         headers: &[(&str, &str)],
         body: Option<&[u8]>,
     ) -> Result<Response, Failure> {
-        if !self.serves(url) {
-            let mine = format!(
-                "{}://{}:{}",
-                if self.tls { "https" } else { "http" },
-                self.host,
-                self.port
-            );
-            let message = if self.auth.is_empty() {
-                format!(
-                    "this client is for {mine} and cannot reach {}",
-                    url.origin()
-                )
-            } else {
-                format!(
-                    "refusing to send credentials to {}: this account is on {mine}",
-                    url.origin()
-                )
-            };
-            return Err(Failure {
-                sent: false,
-                message,
-            });
-        }
-
-        let reused = self.open.is_some();
-        match self.exchange(method, url, headers, body) {
-            Ok(response) => Ok(response),
-            Err(e) if reused => {
-                self.open = None;
-                self.exchange(method, url, headers, body)
-                    .map_err(|again| Failure {
-                        sent: again.sent,
-                        message: format!(
-                            "{} (a kept connection had also failed: {})",
-                            again.message, e.message
-                        ),
-                    })
-            }
-            Err(e) => {
-                self.open = None;
-                Err(e)
-            }
-        }
+        self.checked(url)?;
+        self.retry(|client| client.exchange(method, url, headers, body))
     }
 
-    fn exchange(
+    /// Send one request and hold its answer open while the body arrives.
+    ///
+    /// This is [`request_bytes`](Self::request_bytes) for an answer that is a stream. A streamable
+    /// MCP server answers a POST with one when it has progress to send, and holds a GET open for
+    /// messages it wants to push. Both are server-sent events, and the caller reads
+    /// [`Streamed::event`] until the body ends.
+    ///
+    /// The kept connection belongs to the returned [`Streamed`] until the caller either reads the
+    /// whole body through [`Streamed::whole`] or drops it, which closes the connection. A caller
+    /// that takes the events and stops must drop the stream, or the client has no connection for
+    /// its next request.
+    pub fn stream(
         &mut self,
         method: &str,
         url: &Url,
         headers: &[(&str, &str)],
         body: Option<&[u8]>,
-    ) -> Result<Response, Failure> {
+    ) -> Result<Streamed, Failure> {
+        self.checked(url)?;
+        self.retry(|client| client.opening(method, url, headers, body))
+    }
+
+    /// Refuse a URL that is not this client's server, before anything is sent.
+    fn checked(&self, url: &Url) -> Result<(), Failure> {
+        if self.serves(url) {
+            return Ok(());
+        }
+        let mine = format!(
+            "{}://{}:{}",
+            if self.tls { "https" } else { "http" },
+            self.host,
+            self.port
+        );
+        let message = if self.auth.is_empty() {
+            format!(
+                "this client is for {mine} and cannot reach {}",
+                url.origin()
+            )
+        } else {
+            format!(
+                "refusing to send credentials to {}: this account is on {mine}",
+                url.origin()
+            )
+        };
+        Err(Failure {
+            sent: false,
+            message,
+        })
+    }
+
+    /// Run `work`, and once more on a fresh connection when a kept one was already dead.
+    ///
+    /// A server may close an idle connection at any time, and a failure on the first write or read
+    /// is the shape that leaves. A fresh connection answers the same request, so the caller never
+    /// sees that failure. Nothing else is retried: a request that may have arrived must not be sent
+    /// twice, because the far end may already have acted on it.
+    fn retry<T>(&mut self, work: impl Fn(&mut Client) -> Result<T, Failure>) -> Result<T, Failure> {
+        let reused = self.open.is_some();
+        match work(self) {
+            Ok(answer) => Ok(answer),
+            Err(e) => {
+                self.open = None;
+                if !reused {
+                    return Err(e);
+                }
+                work(self).map_err(|again| Failure {
+                    sent: again.sent,
+                    message: format!(
+                        "{} (a kept connection had also failed: {})",
+                        again.message, e.message
+                    ),
+                })
+            }
+        }
+    }
+
+    /// Write one request and read the head of its answer.
+    fn send(
+        &mut self,
+        method: &str,
+        url: &Url,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> Result<BufReader<Stream>, Failure> {
         // Nothing has left this machine until the first write, so a failure here is one a caller may
         // retry without sending twice.
         let early = |message: String| Failure {
@@ -421,8 +457,20 @@ impl Client {
                 message: format!("cannot send {method} to {}: {e}", url.text()),
             })?;
 
-        let mut reader = BufReader::new(stream);
-        let response = read_response(&mut reader).map_err(|e| Failure {
+        let reader = BufReader::new(stream);
+        Ok(reader)
+    }
+
+    /// Send one request whose answer is read whole.
+    fn exchange(
+        &mut self,
+        method: &str,
+        url: &Url,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> Result<Response, Failure> {
+        let reader = self.send(method, url, headers, body)?;
+        let (response, reader) = read_response(reader).map_err(|e| Failure {
             sent: true,
             message: format!("cannot read the answer to {method} {}: {e}", url.text()),
         })?;
@@ -433,14 +481,50 @@ impl Client {
             .header("connection")
             .is_some_and(|v| v.eq_ignore_ascii_case("close"));
         if !closing {
-            self.open = Some(reader.into_inner());
+            self.adopt(reader.into_inner());
         }
         Ok(response)
     }
+
+    /// Send one request whose answer is held open.
+    fn opening(
+        &mut self,
+        method: &str,
+        url: &Url,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> Result<Streamed, Failure> {
+        let reader = self.send(method, url, headers, body)?;
+        Streamed::opening(reader).map_err(|e| Failure {
+            sent: true,
+            message: format!("cannot read the answer to {method} {}: {e}", url.text()),
+        })
+    }
+
+    /// Take back a connection whose body ended at a clean boundary.
+    fn adopt(&mut self, stream: Stream) {
+        self.open = Some(stream);
+    }
 }
 
-/// Read a status line, the headers, and the body, leaving the reader on the next response.
-fn read_response(reader: &mut BufReader<Stream>) -> Result<Response, String> {
+/// How one response's body is laid out, read from its headers.
+#[derive(PartialEq)]
+enum Body {
+    /// Chunked: each chunk a hexadecimal length, the last one length zero.
+    Chunked,
+    /// Exactly this many bytes.
+    Length(usize),
+    /// None at all: 204, 304, and the 1xx range carry no body by definition.
+    Empty,
+    /// Everything until the connection closes.
+    ToEnd,
+}
+
+/// The status, the headers, and how the body is laid out.
+type Head = (u16, Vec<(String, String)>, Body);
+
+/// Read a status line and the headers, leaving the reader at the first byte of the body.
+fn read_head(reader: &mut BufReader<Stream>) -> Result<Head, String> {
     let status_line = read_line(reader)?;
     let status: u16 = status_line
         .split_whitespace()
@@ -470,31 +554,309 @@ fn read_response(reader: &mut BufReader<Stream>) -> Result<Response, String> {
     let length: Option<usize> = find("content-length").and_then(|v| v.trim().parse().ok());
 
     let body = if chunked {
-        read_chunked(reader)?
+        Body::Chunked
     } else if let Some(length) = length {
-        let mut bytes = vec![0; length];
-        reader
-            .read_exact(&mut bytes)
-            .map_err(|e| format!("the body stopped after fewer than {length} bytes: {e}"))?;
-        bytes
+        Body::Length(length)
     } else if status == 204 || status == 304 || (100..200).contains(&status) {
-        // These statuses carry no body by definition, so there is nothing to wait for.
-        Vec::new()
+        Body::Empty
     } else {
-        // No length and no chunking means the body ends when the connection does. Reading to the end is
-        // then correct, and the connection is spent either way.
-        let mut bytes = Vec::new();
-        reader
-            .read_to_end(&mut bytes)
-            .map_err(|e| format!("the body stopped early: {e}"))?;
-        bytes
+        // No length and no chunking means the body ends when the connection does.
+        Body::ToEnd
     };
+    Ok((status, headers, body))
+}
 
-    Ok(Response {
+/// One response, held open while its body is still arriving.
+///
+/// [`Client::stream`] builds one. The body is decoded the same way whichever way it is read, so
+/// a chunked body meets one state machine whether a caller takes it all at once or as it comes.
+/// The two callers that want it as it comes are the push stream of a streamable MCP server, whose
+/// GET answer never ends, and a POST the server answers with a stream rather than a value; both
+/// read [`event`](Self::event) until the server ends the body.
+pub struct Streamed {
+    status: u16,
+    headers: Vec<(String, String)>,
+    reader: BufReader<Stream>,
+    body: Body,
+    /// For a chunked body, the bytes left in the current chunk; for one with a length, the bytes
+    /// left overall. Zero in a chunked body means the next chunk has not been stepped to.
+    left: usize,
+    /// A chunk's bytes have begun, so a CRLF closes the chunk before the next chunk header.
+    after: bool,
+    /// The final chunk of a chunked body has ended, so there is no more to read.
+    done: bool,
+    /// Body bytes read but not yet used: the tail of a fill that ran past a line ending.
+    pending: Vec<u8>,
+}
+
+impl Streamed {
+    /// Read one response's head and hold its body open.
+    fn opening(mut reader: BufReader<Stream>) -> Result<Streamed, String> {
+        let (status, headers, body) = read_head(&mut reader)?;
+        let left = match body {
+            Body::Length(length) => length,
+            _ => 0,
+        };
+        Ok(Streamed {
+            status,
+            headers,
+            reader,
+            body,
+            left,
+            after: false,
+            done: false,
+            pending: Vec::new(),
+        })
+    }
+
+    /// The status the server answered with.
+    pub fn status(&self) -> u16 {
+        self.status
+    }
+
+    /// Another handle to the socket under this stream, so another thread can wake a blocked read.
+    pub fn handle(&self) -> std::io::Result<std::net::TcpStream> {
+        self.reader.get_ref().handle()
+    }
+
+    /// Take the read deadline off the connection under this stream.
+    ///
+    /// A stream that carries events is quiet for as long as the server has nothing to send, and a
+    /// deadline would report that quiet as a fault. Call this once the answer has arrived and the
+    /// body is known to be a stream, and keep [`handle`](Self::handle) to stop it.
+    pub fn quiet(&self) -> Result<(), String> {
+        self.reader
+            .get_ref()
+            .quiet()
+            .map_err(|e| format!("cannot take the deadline off the stream: {e}"))
+    }
+
+    /// The first value of a header, by lowercase name.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// Whether the body is server-sent events, by the type the server named for it.
+    pub fn events(&self) -> bool {
+        self.header("content-type")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("text/event-stream"))
+    }
+
+    /// Read more of the body into the pending bytes, or say the body has ended.
+    fn fill(&mut self) -> Result<bool, String> {
+        if self.done {
+            return Ok(false);
+        }
+        let mut piece = [0u8; PIECE];
+        let want = match self.body {
+            Body::Empty => return Ok(false),
+            Body::ToEnd => piece.len(),
+            Body::Length(..) => self.left.min(piece.len()),
+            Body::Chunked => {
+                if self.left == 0 && !self.next_chunk()? {
+                    self.done = true;
+                    return Ok(false);
+                }
+                self.left.min(piece.len())
+            }
+        };
+        if want == 0 {
+            return Ok(false);
+        }
+        let got = self
+            .reader
+            .by_ref()
+            .take(want as u64)
+            .read(&mut piece[..want])
+            .map_err(|e| e.to_string())?;
+        if got == 0 {
+            // A connection that closed with bytes still promised. A body that ends with the
+            // connection has none promised, and this is its ordinary end.
+            return match self.left {
+                0 => Ok(false),
+                more => Err(format!("the body stopped with {more} bytes still promised")),
+            };
+        }
+        // Only a promised length counts down. A body that ends with the connection promises none, so
+        // there is nothing to subtract and the count would underflow on its first byte.
+        if !matches!(self.body, Body::ToEnd) {
+            self.left -= got;
+        }
+        self.pending.extend_from_slice(&piece[..got]);
+        Ok(true)
+    }
+
+    /// Step to the next chunk of a chunked body. `false` when the final chunk has ended.
+    fn next_chunk(&mut self) -> Result<bool, String> {
+        if self.after {
+            // The CRLF that closes the chunk before this header.
+            read_line(&mut self.reader)?;
+            self.after = false;
+        }
+        let header = read_line(&mut self.reader)?;
+        // A chunk length may carry extensions after a semicolon. Nothing here uses them.
+        let size = header.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size, 16)
+            .map_err(|_| format!("`{header}` is not a chunk length"))?;
+        if size == 0 {
+            // The trailer: header lines until a blank one, which nothing here reads.
+            while !read_line(&mut self.reader)?.is_empty() {}
+            return Ok(false);
+        }
+        self.left = size;
+        self.after = true;
+        Ok(true)
+    }
+
+    /// One line of the body, with its line ending removed. `None` at the end of the body.
+    fn line(&mut self) -> Result<Option<String>, String> {
+        loop {
+            if let Some(at) = self.pending.iter().position(|&b| b == b'\n') {
+                let mut line: Vec<u8> = self.pending.drain(..=at).collect();
+                while line.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
+                    line.pop();
+                }
+                return Ok(Some(String::from_utf8_lossy(&line).into_owned()));
+            }
+            if !self.fill()? {
+                // A last line with no ending: return it rather than lose it, and let the caller
+                // decide what it is worth.
+                let rest = String::from_utf8_lossy(&self.pending).into_owned();
+                self.pending.clear();
+                return match rest.is_empty() {
+                    true => Ok(None),
+                    false => Ok(Some(rest)),
+                };
+            }
+        }
+    }
+
+    /// One server-sent event: the `event` field, when the server sent one, and the `data` field.
+    ///
+    /// `None` at the end of the body. A line the format does not use for data - a comment, an
+    /// `id:`, a `retry:` - is skipped, and an event is dispatched on the blank line that ends
+    /// it. Several `data` lines join with newlines, the way the format defines. A body that ends
+    /// mid-event drops it, which is also what the format says.
+    pub fn event(&mut self) -> Result<Option<Event>, String> {
+        let mut kind = None;
+        let mut id = None;
+        let mut data: Vec<String> = Vec::new();
+        loop {
+            let Some(line) = self.line()? else {
+                return Ok(None);
+            };
+            if line.is_empty() {
+                if kind.is_none() && data.is_empty() {
+                    continue;
+                }
+                return Ok(Some(Event {
+                    kind,
+                    id,
+                    data: data.join("\n"),
+                }));
+            }
+            let Some((field, value)) = line.split_once(':') else {
+                continue;
+            };
+            let value = value.strip_prefix(' ').unwrap_or(value);
+            match field {
+                "event" => kind = Some(value.to_owned()),
+                "id" => id = Some(value.to_owned()),
+                "data" => data.push(value.to_owned()),
+                _ => {}
+            }
+        }
+    }
+
+    /// The whole rest of the body. The body must end; a stream that never ends never returns.
+    fn rest(&mut self) -> Result<Vec<u8>, String> {
+        while self.fill()? {}
+        Ok(std::mem::take(&mut self.pending))
+    }
+
+    /// The whole of this answer, for a caller that has no connection to keep.
+    ///
+    /// A caller that sends one request per message has nothing to reuse the connection for, and
+    /// this says so without asking for a [`Client`] to hand it back to.
+    pub fn read(mut self) -> Result<Response, String> {
+        let body = self.rest()?;
+        Ok(Response {
+            status: self.status,
+            headers: self.headers,
+            body,
+        })
+    }
+
+    /// The whole of this answer, and the connection back where it can be reused.
+    ///
+    /// This is for an answer that turned out not to be an unending stream. A body that ended at a
+    /// clean boundary - its last chunk, or a length that ran out - leaves the connection usable,
+    /// so it returns to `client` and that client's next request reuses it. A body that ran to the
+    /// end of the connection, or a server that said `Connection: close`, spends it.
+    pub fn whole(mut self, client: &mut Client) -> Result<Response, String> {
+        let body = self.rest()?;
+        let keep = self.reusable();
+        let Streamed {
+            status,
+            headers,
+            reader,
+            ..
+        } = self;
+        let response = Response {
+            status,
+            headers,
+            body,
+        };
+        if keep {
+            client.adopt(reader.into_inner());
+        }
+        Ok(response)
+    }
+
+    /// Whether this body ended where the connection can serve a next request.
+    fn reusable(&self) -> bool {
+        self.body != Body::ToEnd
+            && !self
+                .headers
+                .iter()
+                .any(|(k, v)| k == "connection" && v.eq_ignore_ascii_case("close"))
+    }
+}
+
+/// One server-sent event, as [`Streamed::event`] reads it.
+pub struct Event {
+    /// The `event:` field, such as `endpoint` or `message`. `None` when the event named none.
+    pub kind: Option<String>,
+    /// The `id:` field, which a resumable stream takes back as `Last-Event-ID`.
+    pub id: Option<String>,
+    /// The `data:` field, several lines joined with newlines.
+    pub data: String,
+}
+
+/// How much one fill of a streaming body reads at a time.
+const PIECE: usize = 8192;
+
+/// Read a whole response, leaving the reader on the next one.
+fn read_response(reader: BufReader<Stream>) -> Result<(Response, BufReader<Stream>), String> {
+    let mut open = Streamed::opening(reader)?;
+    let body = open.rest()?;
+    let Streamed {
         status,
         headers,
-        body,
-    })
+        reader,
+        ..
+    } = open;
+    Ok((
+        Response {
+            status,
+            headers,
+            body,
+        },
+        reader,
+    ))
 }
 
 /// One CRLF-terminated line, with the line ending removed.
@@ -510,30 +872,6 @@ fn read_line(reader: &mut BufReader<Stream>) -> Result<String, String> {
         line.pop();
     }
     Ok(String::from_utf8_lossy(&line).into_owned())
-}
-
-/// Read a chunked body: each chunk is a hexadecimal length, the bytes, and a CRLF, ending at length 0.
-fn read_chunked(reader: &mut BufReader<Stream>) -> Result<Vec<u8>, String> {
-    let mut body = Vec::new();
-    loop {
-        let header = read_line(reader)?;
-        // A chunk length may carry extensions after a semicolon. Nothing here uses them.
-        let size = header.split(';').next().unwrap_or("").trim();
-        let size = usize::from_str_radix(size, 16)
-            .map_err(|_| format!("`{header}` is not a chunk length"))?;
-        if size == 0 {
-            // The trailer: header lines until a blank one, which nothing here reads.
-            while !read_line(reader)?.is_empty() {}
-            return Ok(body);
-        }
-        let mut chunk = vec![0; size];
-        reader
-            .read_exact(&mut chunk)
-            .map_err(|e| format!("a chunk of {size} bytes stopped early: {e}"))?;
-        body.extend_from_slice(&chunk);
-        // The CRLF that closes the chunk.
-        read_line(reader)?;
-    }
 }
 
 #[cfg(test)]
@@ -661,6 +999,164 @@ mod tests {
             .request("GET", &url, &[], None)
             .expect_err("port 1 answers nobody");
         assert!(!failure.sent, "{failure}");
+    }
+
+    /// A server that answers `answers` in order on one connection, reading a request before each.
+    /// Returns the port to reach it on and the requests it was sent.
+    fn server(answers: Vec<Vec<u8>>) -> (u16, std::thread::JoinHandle<Vec<String>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let handle = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let mut seen = Vec::new();
+            for answer in answers {
+                let mut request = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = std::io::Read::read(&mut sock, &mut buf).expect("read");
+                    if n == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buf[..n]);
+                }
+                std::io::Write::write_all(&mut sock, &answer).expect("answer");
+                seen.push(String::from_utf8_lossy(&request).into_owned());
+            }
+            seen
+        });
+        (port, handle)
+    }
+
+    /// One chunked body, cut into pieces of `size` bytes so a line can span a chunk boundary.
+    fn chunked(body: &str, size: usize) -> Vec<u8> {
+        let mut wire = Vec::new();
+        for piece in body.as_bytes().chunks(size) {
+            wire.extend_from_slice(format!("{:x}\r\n", piece.len()).as_bytes());
+            wire.extend_from_slice(piece);
+            wire.extend_from_slice(b"\r\n");
+        }
+        wire.extend_from_slice(b"0\r\n\r\n");
+        wire
+    }
+
+    /// A server with no length ahead of it answers chunked, and the body must come back whole. The
+    /// connection must still serve a second request afterwards.
+    #[test]
+    fn a_chunked_answer_arrives_whole_and_serves_another_request() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let body = "an answer with more than one chunk";
+        let answer = {
+            let mut wire =
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n"
+                    .to_vec();
+            wire.extend(chunked(body, 5));
+            wire
+        };
+        let served = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 4096];
+            for _ in 0..2 {
+                let mut request = Vec::new();
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = std::io::Read::read(&mut sock, &mut buf).expect("read");
+                    request.extend_from_slice(&buf[..n]);
+                }
+                std::io::Write::write_all(&mut sock, &answer).expect("answer");
+            }
+        });
+
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/x")).expect("a url");
+        let mut client = Client::bare(&url);
+        for _ in 0..2 {
+            let response = client
+                .request("POST", &url, &[], Some("{}"))
+                .expect("a response");
+            assert_eq!(response.text(), body);
+        }
+        served.join().expect("the server");
+    }
+
+    /// A push stream never ends, so the caller reads events as they arrive. The chunks may split a
+    /// line anywhere, and the last event is still the last event.
+    #[test]
+    fn an_event_stream_gives_each_event_and_ends_at_the_end_of_the_body() {
+        let body =
+            "event: message\ndata: {\"a\":1}\n\n: keepalive\n\nevent: message\ndata: two\n\n";
+        let mut answer = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        answer.extend(chunked(body, 7));
+        let second = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec();
+        let (port, served) = server(vec![answer, second]);
+
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/mcp")).expect("a url");
+        let mut client = Client::bare(&url);
+        let mut stream = client
+            .stream("GET", &url, &[("Accept", "text/event-stream")], None)
+            .expect("a stream");
+        assert!(stream.events());
+
+        let first = stream.event().expect("an event").expect("the first event");
+        assert_eq!(first.kind.as_deref(), Some("message"));
+        assert_eq!(first.data, "{\"a\":1}");
+        let second = stream.event().expect("an event").expect("the second event");
+        assert_eq!(second.kind.as_deref(), Some("message"));
+        assert_eq!(second.data, "two");
+        assert!(stream.event().expect("the end").is_none());
+
+        // The body ended on its final chunk, so the connection comes back and a next request reuses it.
+        let response = stream.whole(&mut client).expect("the whole answer");
+        assert_eq!(response.status, 200);
+        let next = client.request("GET", &url, &[], None).expect("a response");
+        assert_eq!(next.text(), "ok");
+        assert_eq!(served.join().expect("the server").len(), 2);
+    }
+
+    /// The same stream with no length and no chunking: some servers end a body by closing the
+    /// connection, and every event must still arrive. This is the shape a legacy MCP event stream
+    /// arrives in when the server writes the head and keeps the socket open.
+    #[test]
+    fn an_event_stream_that_ends_with_the_connection_still_gives_its_events() {
+        let answer = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n\
+                       event: endpoint\ndata: /messages\n\n\
+                       event: message\ndata: two\n\n"
+            .to_vec();
+        let (port, served) = server(vec![answer]);
+
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/mcp")).expect("a url");
+        let mut client = Client::bare(&url);
+        let mut stream = client
+            .stream("GET", &url, &[("Accept", "text/event-stream")], None)
+            .expect("a stream");
+        assert!(stream.events());
+
+        let first = stream.event().expect("an event").expect("the first event");
+        assert_eq!(first.kind.as_deref(), Some("endpoint"));
+        assert_eq!(first.data, "/messages");
+        let second = stream.event().expect("an event").expect("the second event");
+        assert_eq!(second.data, "two");
+        assert!(stream.event().expect("the end").is_none());
+        assert_eq!(served.join().expect("the server").len(), 1);
+    }
+
+    /// The request a stream sends carries the headers the caller gave, including an `Accept` that
+    /// asks for events.
+    #[test]
+    fn a_stream_sends_the_callers_headers() {
+        let answer =
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 0\r\n\r\n"
+                .to_vec();
+        let (port, served) = server(vec![answer]);
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/mcp")).expect("a url");
+        let mut client = Client::bare(&url);
+        let _stream = client
+            .stream("GET", &url, &[("Accept", "text/event-stream")], None)
+            .expect("a stream");
+        let requests = served.join().expect("the server");
+        assert!(
+            requests[0].contains("Accept: text/event-stream\r\n"),
+            "{}",
+            requests[0]
+        );
     }
 
     #[test]

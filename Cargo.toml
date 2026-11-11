@@ -12,6 +12,7 @@ members = [
     "mcps/history",
     "mcps/imap",
     "mcps/mediacaption",
+    "mcps/remote",
     "mcps/teamup",
     "mcps/examples/*",
     "net",
@@ -27,6 +28,7 @@ default-members = [
     "mcps/history",
     "mcps/imap",
     "mcps/mediacaption",
+    "mcps/remote",
     "mcps/teamup",
     "mcps/examples/*",
 ]

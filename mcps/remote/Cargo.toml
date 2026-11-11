@@ -1,0 +1,22 @@
+[package]
+name = "remote"
+description = "Remote MCP servers behind this machine's doors, with OAuth kept in the keyring."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "remoted"
+path = "src/main.rs"
+
+# Passes the protocol choice through to the lib, so `cargo test --features modern` reaches this crate's
+# tests and the dispatcher they drive. No source file here reads it.
+[features]
+modern = ["mcp/modern"]
+
+[dependencies]
+mcp = { workspace = true }
+# `tls` because every remote server this reaches is on the internet.
+net = { workspace = true, features = ["tls"] }
+serde_json = { workspace = true }

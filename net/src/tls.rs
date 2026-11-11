@@ -110,6 +110,30 @@ impl Stream {
     pub fn is_encrypted(&self) -> bool {
         matches!(self, Stream::Tls(_))
     }
+
+    /// Take the deadline off this connection, for a stream that stays open until it is closed.
+    ///
+    /// A server-sent event stream is quiet whenever the far server has nothing to say, and that is
+    /// not a failure. The ordinary deadline is for a request and its answer; a caller that keeps a
+    /// stream open wakes it with [`Stream::handle`] and a shutdown instead.
+    pub fn quiet(&self) -> io::Result<()> {
+        match self {
+            Stream::Plain(sock) => sock.set_read_timeout(None),
+            Stream::Tls(tls) => tls.sock.set_read_timeout(None),
+        }
+    }
+
+    /// Another handle to the same socket.
+    ///
+    /// A reader blocked on a stream that never ends cannot see a flag in our own memory. A caller
+    /// that must stop one keeps this handle and shuts it down, which makes the blocked read return
+    /// at once. The handle shares the socket, not the buffers, so nothing is copied.
+    pub fn handle(&self) -> io::Result<TcpStream> {
+        match self {
+            Stream::Plain(sock) => sock.try_clone(),
+            Stream::Tls(tls) => tls.sock.try_clone(),
+        }
+    }
 }
 
 impl Read for Stream {

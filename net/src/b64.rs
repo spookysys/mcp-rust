@@ -27,6 +27,18 @@ pub fn encode(bytes: &[u8]) -> String {
     out
 }
 
+/// Encode bytes in the URL-safe alphabet of RFC 4648, with the padding removed.
+///
+/// PKCE and JWT both use this spelling: `-` and `_` in place of `+` and `/`, and no `=`, because the
+/// result travels in a query string or a path segment where those characters carry meaning.
+pub fn encode_url(bytes: &[u8]) -> String {
+    let mut text = encode(bytes).replace('+', "-").replace('/', "_");
+    while text.ends_with('=') {
+        text.pop();
+    }
+    text
+}
+
 /// Encode into lines of `width` characters, joined by CRLF. What a MIME body wants.
 pub fn encode_wrapped(bytes: &[u8], width: usize) -> String {
     let flat = encode(bytes);

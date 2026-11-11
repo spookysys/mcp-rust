@@ -419,6 +419,7 @@ checks this boundary. A failed or omitted client check remains unverified; see t
 | `mcps/libs/src/feature.rs` | every MCP method, written once for both protocols |
 | `mcps/libs/src/rpc.rs` | the envelope for MCP `2026-07-28` (`--modern`) |
 | `mcps/libs/src/rpc_legacy.rs` | the envelope for the `initialize` era (default) |
+| `mcps/libs/src/pipe.rs` | the door that forwards every message to another MCP server |
 | `mcps/libs/src/sock.rs` | socket activation, the accept loops, and the per-connection threads |
 | `mcps/libs/src/subs.rs` | the connection registry, subscriptions, and in-flight requests |
 | `mcps/libs/src/testing.rs` | the test harness that drives a daemon over a socket |
@@ -431,6 +432,7 @@ checks this boundary. A failed or omitted client check remains unverified; see t
 | `mcps/history/` | read-only client history readers and a searchable SQLite cache |
 | `mcps/mediacaption/` | media preparation, provider requests, and stored captions |
 | `mcps/teamup/` | Teamup calendar requests and settings |
+| `mcps/remote/` | remote MCP servers: `remote.rs` is the pipe to one server over both transports, `oauth.rs` the sign-in, `config.rs` the servers, `tools.rs` the admin door |
 | `net/src/` | `tls.rs`, `http.rs`, `date.rs`, `tz.rs`: the network and the clock, with no MCP in them |
 | `mcps/examples/demo/` | the backend with an example of every feature |
 | `mcps/examples/hello/` | the tools-only backend, over a bare door and an admin door |

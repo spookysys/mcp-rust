@@ -238,6 +238,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "remote"
+version = "0.1.1"
+dependencies = [
+ "mcp",
+ "net",
+ "serde_json",
+]
+
+[[package]]
 name = "ring"
 version = "0.17.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
