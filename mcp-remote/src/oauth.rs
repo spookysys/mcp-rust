@@ -9,18 +9,21 @@
 //! the PKCE that protects the code on its way back through the browser. RFC 8707 rides along as the
 //! `resource` parameter, so a token issued for one server cannot be replayed at another.
 //!
-//! Two values are secrets and live in the keyring: the token, and the client registration when the
-//! server issued a client secret. A registration without a secret is not sensitive, but it belongs
-//! with the token it was made for, and keeping the pair together is one rule instead of two.
+//! Two values are secrets and live in the keyring, under the service `mcp-remote` and an account
+//! named after the server's URL: the token, and the client registration when the server issued a
+//! client secret. A registration without a secret is not sensitive, but it belongs with the token it
+//! was made for, and keeping the pair together is one rule instead of two.
 //!
-//! A sign-in starts in one of two ways, as in `mcp-remote`. A message that meets a 401 with no token
-//! that can be refreshed opens the browser, and the message waits until the person is back. The
-//! `authorize` tool does the same from the Cockpit page. Both take [`SIGNING`], so several connections
-//! that meet a 401 together open one browser tab, and the others use the token it brings back.
+//! A message that meets a 401 with no token that can be refreshed opens the browser, as in the npm
+//! package, and the message waits until the person is back. Every agent starts its own process, so
+//! several processes may serve one server. They take turns on a lock file for each refresh and each
+//! sign-in, and each reads the keyring again once it has the lock. So two processes never spend one
+//! refresh token, and several that meet a 401 together open one browser tab.
 
-use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -28,8 +31,10 @@ use mcp::{Value, json, secret};
 use net::http::{self, Client, Url};
 use net::{b64, hash};
 
-use crate::config;
+use crate::target::Target;
 
+/// The keyring service every secret of `mcp-remote` is filed under.
+const SERVICE: &str = "mcp-remote";
 /// How long a person has to finish the sign-in before the callback listener gives up.
 const SIGN_IN: Duration = Duration::from_secs(300);
 /// How long a discovery request may take. A server that answers nothing is not one to wait on.
@@ -46,7 +51,7 @@ pub struct Token {
     pub token_type: String,
 }
 
-/// The registration this daemon made with one authorization server.
+/// The registration this client made with one authorization server.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ClientInfo {
     client_id: String,
@@ -69,58 +74,112 @@ struct Found {
     scope: Option<String>,
 }
 
-/// The tokens read so far, so a call does not spawn `secret-tool` for every message.
-static TOKENS: Mutex<Option<HashMap<String, Option<Token>>>> = Mutex::new(None);
-/// One refresh at a time. Two calls that meet a 401 together must not both spend the refresh token,
-/// because a server may rotate it and the second exchange would fail with the first one's token.
-static REFRESHING: Mutex<()> = Mutex::new(());
-/// One browser sign-in at a time, for every server. Two at once would bind two callback listeners and
-/// open two tabs, and the person could finish them in either order.
-static SIGNING: Mutex<()> = Mutex::new(());
+/// The token this process read last, so a message does not run `secret-tool`. The outer `None`
+/// means the keyring has not been asked yet; the inner one means it holds no token.
+static TOKEN: Mutex<Option<Option<Token>>> = Mutex::new(None);
 
-/// Tell a page whether there is a token, without reading it.
-pub fn present(name: &str) -> Result<bool, String> {
-    secret::present(config::SERVICE, &config::account(name, "oauth"))
+/// Why a refresh gave no token.
+enum Refresh {
+    /// The grant is gone, so only a new sign-in can help. The token is already cleared.
+    Spent,
+    /// The server could not answer now. The token stays, and a later message tries again.
+    Failed(String),
 }
 
-/// The access token to send, refreshed when it is near its end.
-pub fn access(name: &str) -> Result<Option<String>, String> {
-    let Some(token) = cached(name)? else {
+/// The lock file that every process serving one URL takes turns on. Dropping it lets the next one in.
+struct Turn(#[allow(dead_code)] File);
+
+impl Turn {
+    /// Wait for this process's turn. The lock is `flock`, which the kernel releases when the file
+    /// closes, so a process that dies holding it holds nothing.
+    fn take(target: &Target) -> Result<Turn, String> {
+        let dir = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let digest = hash::sha256(target.url.text().as_bytes(), || false)?;
+        let path = dir.join(format!("mcp-remote-{}.lock", &digest[..16]));
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(|e| format!("cannot open the lock file {}: {e}", path.display()))?;
+        file.lock()
+            .map_err(|e| format!("cannot lock {}: {e}", path.display()))?;
+        Ok(Turn(file))
+    }
+}
+
+/// The access token to send, or `None` before the first sign-in.
+///
+/// A token near its end is refreshed first. When the refresh fails, the old token is sent anyway,
+/// and the 401 that follows comes to [`after_refusal`], which can open the browser.
+pub fn access(target: &Target) -> Result<Option<String>, String> {
+    let Some(token) = cached(target)? else {
         return Ok(None);
     };
-    if fresh(&token) {
+    if fresh(&token) || token.refresh.is_none() {
         return Ok(Some(token.access));
     }
-    match token.refresh.is_some() {
-        true => Ok(Some(renewed(name, &token.access)?)),
-        // Expired and not renewable. The caller sends no token, the server answers 401, and the
-        // message it gives the person says to sign in again.
-        false => Ok(None),
+    let _turn = Turn::take(target)?;
+    match reread(target)? {
+        None => Ok(None),
+        Some(now) if now.access != token.access && fresh(&now) => Ok(Some(now.access)),
+        Some(now) => match refresh(target, &now) {
+            Ok(access) => Ok(Some(access)),
+            Err(_) => Ok(Some(now.access)),
+        },
     }
 }
 
-/// A new access token after `rejected` was refused, or the current one when another call already
-/// replaced it.
-pub fn renewed(name: &str, rejected: &str) -> Result<String, String> {
-    let _one = mcp::lock(&REFRESHING, "the OAuth refresh");
-    let Some(token) = cached(name)? else {
-        return Err(format!(
-            "`{name}` is not signed in; open the Cockpit page and use `authorize`"
-        ));
-    };
-    if token.access != rejected && fresh(&token) {
-        return Ok(token.access);
+/// The token to send again after the server refused one with 401.
+///
+/// `rejected` is the token that was sent, or `None` when there was none, and `challenge` is the
+/// 401's `WWW-Authenticate` header. Another process may already have a new token, so that comes
+/// first, then a refresh. When the server refuses the grant, or there is nothing to refresh, the
+/// browser sign-in runs and the caller waits for it. A refresh that failed for another reason keeps
+/// the token and returns the error: a server that is down for a moment is no reason to send the
+/// person through the browser again.
+pub fn after_refusal(
+    target: &Target,
+    rejected: Option<&str>,
+    challenge: Option<&str>,
+    stop: &dyn Fn() -> bool,
+) -> Result<String, String> {
+    let _turn = Turn::take(target)?;
+    let current = reread(target)?;
+    if let Some(token) = &current
+        && Some(token.access.as_str()) != rejected
+        && fresh(token)
+    {
+        return Ok(token.access.clone());
     }
-    let Some(info) = load_client(name)? else {
-        return Err(format!(
-            "`{name}` is not signed in; open the Cockpit page and use `authorize`"
-        ));
+    if let Some(token) = &current {
+        match refresh(target, token) {
+            Ok(access) => return Ok(access),
+            Err(Refresh::Failed(e)) => return Err(e),
+            Err(Refresh::Spent) => {}
+        }
+    }
+    sign_in(target, challenge, stop)
+        .map_err(|e| format!("`{}` needs a sign-in, and it failed: {e}", target.name))?;
+    cached(target)?
+        .map(|token| token.access)
+        .ok_or_else(|| format!("the sign-in to `{}` kept no token", target.name))
+}
+
+/// Trade the refresh token for a new access token. The caller holds a [`Turn`].
+fn refresh(target: &Target, token: &Token) -> Result<String, Refresh> {
+    let spent = |target: &Target| {
+        // A token that cannot be used again goes, so no later message tries it.
+        let _ = clear_token(target);
+        Err(Refresh::Spent)
     };
     let Some(refresh) = token.refresh.clone() else {
-        clear_token(name)?;
-        return Err(format!(
-            "the token for `{name}` has expired and cannot be refreshed; sign in again"
-        ));
+        return spent(target);
+    };
+    let Some(info) = load_client(target).map_err(Refresh::Failed)? else {
+        return spent(target);
     };
 
     let mut form = vec![
@@ -139,94 +198,47 @@ pub fn renewed(name: &str, rejected: &str) -> Result<String, String> {
         form.push(("scope".to_owned(), scope));
     }
 
-    let response = post_form(&info.token_endpoint, &form)?;
+    let response = post_form(&info.token_endpoint, &form).map_err(Refresh::Failed)?;
     // RFC 6749 section 5.2: a refused grant is 400 (`invalid_grant`) or 401 (`invalid_client`), and
-    // only then is the refresh token spent. Any other status is trouble at the server, so the token
-    // stays, and the next message tries the refresh again.
+    // only then is the refresh token spent. Any other status is trouble at the server.
     if matches!(response.status, 400 | 401) {
-        clear_token(name)?;
-        return Err(format!(
-            "the token server refused the refresh ({}); sign in to `{name}` again",
-            response.status
-        ));
+        return spent(target);
     }
     if !response.ok() {
-        return Err(format!(
-            "the token server answered {} to a refresh for `{name}`: {}",
+        return Err(Refresh::Failed(format!(
+            "the token server answered {} to a refresh for `{}`: {}",
             response.status,
+            target.name,
             snippet(&response.text())
-        ));
+        )));
     }
-    let mut next = parse_token(&response)?;
+    let mut next = parse_token(&response).map_err(Refresh::Failed)?;
     if next.refresh.is_none() {
         next.refresh = Some(refresh);
     }
-    save_token(name, &next)?;
+    save_token(target, &next).map_err(Refresh::Failed)?;
     Ok(next.access)
 }
 
-/// The token to send again after the server refused one with 401.
+/// The browser sign-in itself. The caller holds a [`Turn`].
 ///
-/// `rejected` is the token that was sent, or `None` when there was none, and `challenge` is the
-/// 401's `WWW-Authenticate` header. A refresh comes first. When the server refuses the grant, or
-/// there is nothing to refresh, the browser sign-in runs and the caller waits for it. A refresh that
-/// failed for another reason keeps the token and returns the error: a server that is down for a
-/// moment is no reason to send the person through the browser again.
-pub fn after_refusal(
-    server: &config::Server,
-    rejected: Option<&str>,
-    challenge: Option<&str>,
-    stop: &dyn Fn() -> bool,
-) -> Result<String, String> {
-    if let Some(rejected) = rejected {
-        match renewed(&server.name, rejected) {
-            Ok(token) => return Ok(token),
-            Err(e) if cached(&server.name)?.is_some() => return Err(e),
-            Err(_) => {}
-        }
-    }
-    let _one = mcp::lock(&SIGNING, "the OAuth sign-in");
-    // Another connection may have signed in while this one waited for the lock.
-    if let Some(token) = cached(&server.name)?
-        && Some(token.access.as_str()) != rejected
-        && fresh(&token)
-    {
-        return Ok(token.access);
-    }
-    sign_in(server, challenge, stop)
-        .map_err(|e| format!("`{}` needs a sign-in, and it failed: {e}", server.name))?;
-    cached(&server.name)?
-        .map(|token| token.access)
-        .ok_or_else(|| format!("the sign-in to `{}` kept no token", server.name))
-}
-
-/// Run the whole sign-in for one server from the `authorize` tool, and keep what it returns.
-pub fn authorize(server: &config::Server, stop: &dyn Fn() -> bool) -> Result<String, String> {
-    let _one = mcp::lock(&SIGNING, "the OAuth sign-in");
-    sign_in(server, None, stop)?;
-    Ok(format!(
-        "Signed in to `{}`. Its tools are reachable through `mcp-remote-{}.sock`.",
-        server.name, server.name
-    ))
-}
-
-/// The browser sign-in itself. The caller holds [`SIGNING`].
-///
-/// The listener waits for the redirect for up to [`SIGN_IN`]. `stop` is asked between polls, so a
-/// cancelled call or a client that left ends the wait without leaving the listener behind.
+/// The listener waits for the redirect for up to [`SIGN_IN`]. `stop` is asked between polls, so an
+/// agent that stopped reading ends the wait without leaving the listener behind.
 fn sign_in(
-    server: &config::Server,
+    target: &Target,
     challenge: Option<&str>,
     stop: &dyn Fn() -> bool,
 ) -> Result<(), String> {
-    let url = server.parsed()?;
-    let found = discover(&url, challenge)?;
-    let (listener, port) = bind(port_for(&server.name))?;
+    let found = discover(&target.url, challenge)?;
+    let start = target
+        .callback_port
+        .unwrap_or_else(|| port_for(&target.url.text()));
+    let (listener, port) = bind(start)?;
     let redirect = format!("http://127.0.0.1:{port}/callback");
 
     // Keep the registration when it still points at this listener and this token endpoint. A changed
     // port means a changed redirect_uri, and a server may refuse a code sent to one it never saw.
-    let info = match load_client(&server.name)? {
+    let info = match load_client(target)? {
         Some(info)
             if info.redirect_uri == redirect && info.token_endpoint == found.token_endpoint =>
         {
@@ -234,7 +246,7 @@ fn sign_in(
         }
         _ => {
             let info = register(&found, &redirect)?;
-            save_client(&server.name, &info)?;
+            save_client(target, &info)?;
             info
         }
     };
@@ -259,9 +271,9 @@ fn sign_in(
     }
     let at = join_query(&found.authorization_endpoint, &query);
 
-    // The journal is where a person looks when a browser did not open, so the URL is written there
-    // before the attempt. It is not a secret: it is one half of a PKCE exchange.
-    eprintln!("remote: sign in to {} at {at}", server.name);
+    // The agent's log is where a person looks when a browser did not open, so the URL is written to
+    // standard error before the attempt. It is not a secret: it is one half of a PKCE exchange.
+    eprintln!("mcp-remote: sign in to {} at {at}", target.name);
     open(&at);
 
     let code = wait_for_code(&listener, &state, stop)?;
@@ -288,15 +300,13 @@ fn sign_in(
         ));
     }
     let token = parse_token(&response)?;
-    save_token(&server.name, &token)
+    save_token(target, &token)
 }
 
-/// Forget the token for one server. The registration stays, so signing in again asks for less.
-pub fn clear_token(name: &str) -> Result<(), String> {
-    if let Some(cache) = &mut *mcp::lock(&TOKENS, "the OAuth tokens") {
-        cache.insert(name.to_owned(), None);
-    }
-    secret::clear(config::SERVICE, &config::account(name, "oauth"))
+/// Forget the token. The registration stays, so signing in again asks for less.
+fn clear_token(target: &Target) -> Result<(), String> {
+    *mcp::lock(&TOKEN, "the OAuth token") = Some(None);
+    secret::clear(SERVICE, &target.account("oauth"))
 }
 
 // ---- discovery ------------------------------------------------------------------------------------
@@ -469,7 +479,7 @@ fn resource_metadata_url(header: &str) -> Option<String> {
     Some(rest[..end].to_owned())
 }
 
-/// RFC 7591: ask the authorization server to register this daemon as a client.
+/// RFC 7591: ask the authorization server to register this program as a client.
 fn register(found: &Found, redirect: &str) -> Result<ClientInfo, String> {
     let endpoint = found.registration_endpoint.as_deref().ok_or(
         "the server offers no dynamic client registration, and this build sets no client id by hand",
@@ -533,7 +543,7 @@ fn text(document: &Value, key: &str) -> Result<String, String> {
 
 // ---- the browser round trip ---------------------------------------------------------------------
 
-/// The first port to try for a server's callback, derived from its name so that signing in again
+/// The first port to try for a server's callback, derived from its URL so that signing in again
 /// reuses the registration's `redirect_uri`.
 fn port_for(name: &str) -> u16 {
     let mut hash = 0x811c_9dc5u32;
@@ -688,30 +698,37 @@ fn open(url: &str) {
 
 // ---- token and registration storage ------------------------------------------------------------
 
-fn cached(name: &str) -> Result<Option<Token>, String> {
-    let mut cache = mcp::lock(&TOKENS, "the OAuth tokens");
-    let map = cache.get_or_insert_with(HashMap::new);
-    if let Some(found) = map.get(name) {
-        return Ok(found.clone());
+fn cached(target: &Target) -> Result<Option<Token>, String> {
+    let mut cache = mcp::lock(&TOKEN, "the OAuth token");
+    if let Some(known) = cache.as_ref() {
+        return Ok(known.clone());
     }
-    let found = match secret::lookup(config::SERVICE, &config::account(name, "oauth"))? {
+    let found = match secret::lookup(SERVICE, &target.account("oauth"))? {
         None => None,
         Some(text) => Some(from_token(&text)?),
     };
-    map.insert(name.to_owned(), found.clone());
+    *cache = Some(found.clone());
     Ok(found)
 }
 
-fn save_token(name: &str, token: &Token) -> Result<(), String> {
+/// The token as the keyring holds it now, which another process may have changed.
+fn reread(target: &Target) -> Result<Option<Token>, String> {
+    let found = match secret::reread(SERVICE, &target.account("oauth"))? {
+        None => None,
+        Some(text) => Some(from_token(&text)?),
+    };
+    *mcp::lock(&TOKEN, "the OAuth token") = Some(found.clone());
+    Ok(found)
+}
+
+fn save_token(target: &Target, token: &Token) -> Result<(), String> {
     secret::save(
-        config::SERVICE,
-        &config::account(name, "oauth"),
-        &format!("OAuth token for the MCP server `{name}`"),
+        SERVICE,
+        &target.account("oauth"),
+        &format!("OAuth token for the MCP server {}", target.url.text()),
         &as_token(token).to_string(),
     )?;
-    if let Some(cache) = &mut *mcp::lock(&TOKENS, "the OAuth tokens") {
-        cache.insert(name.to_owned(), Some(token.clone()));
-    }
+    *mcp::lock(&TOKEN, "the OAuth token") = Some(Some(token.clone()));
     Ok(())
 }
 
@@ -757,8 +774,8 @@ fn as_token(token: &Token) -> Value {
     Value::Object(map)
 }
 
-fn load_client(name: &str) -> Result<Option<ClientInfo>, String> {
-    let Some(text) = secret::lookup(config::SERVICE, &config::account(name, "client"))? else {
+fn load_client(target: &Target) -> Result<Option<ClientInfo>, String> {
+    let Some(text) = secret::lookup(SERVICE, &target.account("client"))? else {
         return Ok(None);
     };
     let value: Value = serde_json::from_str(&text)
@@ -778,7 +795,7 @@ fn load_client(name: &str) -> Result<Option<ClientInfo>, String> {
     }))
 }
 
-fn save_client(name: &str, info: &ClientInfo) -> Result<(), String> {
+fn save_client(target: &Target, info: &ClientInfo) -> Result<(), String> {
     let mut map = serde_json::Map::new();
     for (key, value) in [
         ("client_id", Some(&info.client_id)),
@@ -795,9 +812,12 @@ fn save_client(name: &str, info: &ClientInfo) -> Result<(), String> {
         }
     }
     secret::save(
-        config::SERVICE,
-        &config::account(name, "client"),
-        &format!("OAuth client registration for the MCP server `{name}`"),
+        SERVICE,
+        &target.account("client"),
+        &format!(
+            "OAuth client registration for the MCP server {}",
+            target.url.text()
+        ),
         &Value::Object(map).to_string(),
     )
 }

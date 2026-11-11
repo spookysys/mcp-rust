@@ -52,13 +52,11 @@ pub mod journal;
 // Exactly one dispatcher is compiled. The `modern` feature picks it, and neither dispatcher ever
 // checks the protocol at runtime, because the build has already settled it. `rpc_legacy.rs` records
 // why the older one still exists and when it can be deleted.
-mod pipe;
 #[cfg(feature = "modern")]
 mod rpc;
 #[cfg(not(feature = "modern"))]
 #[path = "rpc_legacy.rs"]
 mod rpc;
-pub use pipe::{Connect, Pipe, PipeEnd};
 pub mod secret;
 mod sock;
 pub mod store;
@@ -119,10 +117,6 @@ pub trait Mcp {
 ///
 /// The suffix is the socket name: `None` is the bare `mcp-<name>.sock`, and `Some("admin")` is
 /// `mcp-<name>-admin.sock`. A backend can declare any set of doors, with or without a bare one.
-///
-/// A door either serves features of its own or pipes to another MCP server: see [`Door::piping`].
-/// Those are the two kinds, and a door does not do both, because a client that connected to a
-/// pipe must meet the far server rather than half of it.
 ///
 /// A connection may call only what its door lists. Nothing filters by who is calling, because the door
 /// a connection arrived on already decides what it may call, and the kernel fixed the door when it
@@ -197,9 +191,6 @@ pub struct Door {
     pub presence: Option<Presence>,
     /// Whether this door can deliver Claude Code channel events.
     pub channel: bool,
-    /// A far server this door pipes to, instead of serving features here. `None` on every door
-    /// but a piping one.
-    pub pipe: Option<Pipe>,
 }
 
 impl Door {
@@ -214,21 +205,6 @@ impl Door {
             prompts: Serves::Fixed(&[]),
             presence: None,
             channel: false,
-            pipe: None,
-        }
-    }
-
-    /// A door that pipes every message to another MCP server, rather than serving anything here.
-    ///
-    /// The door offers no tools, resources, or prompts of its own and answers no `initialize`:
-    /// the client that connects meets the far server, in the far server's protocol era, with the
-    /// far server's features. `connect` builds one far end per connection and is given the door's
-    /// suffix, so one function can serve every door of a backend whose doors are its servers.
-    /// See [`pipe`](crate::pipe) for what that far end owes.
-    pub const fn piping(suffix: Option<&'static str>, connect: Connect) -> Door {
-        Door {
-            pipe: Some(Pipe { connect }),
-            ..Door::new(suffix, &[])
         }
     }
 
@@ -980,21 +956,6 @@ impl Peer {
                 json!({ "level": level.wire(), "data": message }),
             ),
         )
-    }
-
-    /// Write one message to this connection, framed the way its protocol expects.
-    ///
-    /// This is a pipe's route back: a far server's reply arrives long after the request that
-    /// provoked it, on no thread of the caller's, and this names the connection it belongs to.
-    /// The message is framed with one newline if it does not already end in one, so a far end
-    /// can hand over a JSON object exactly as it arrived. `false` means the connection is gone,
-    /// which is how a far end notices a caller that left.
-    pub fn deliver(&self, message: &[u8]) -> bool {
-        let mut framed = message.to_vec();
-        if !framed.ends_with(b"\n") {
-            framed.push(b'\n');
-        }
-        subs::notify_to(self.conn, framed)
     }
 
     /// Whether the connection is still there.

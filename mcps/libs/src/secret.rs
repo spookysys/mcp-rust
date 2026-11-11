@@ -138,6 +138,18 @@ pub fn lookup(service: &str, account: &str) -> Result<Option<String>, String> {
     Ok(Some(password))
 }
 
+/// Read a password from the keyring itself, past the cache.
+///
+/// This is for a value that another process may have changed since this one read it, such as an
+/// OAuth token that one of several `mcp-remote` processes refreshed. The answer replaces the cached
+/// one, so a later [`lookup`] sees it too.
+pub fn reread(service: &str, account: &str) -> Result<Option<String>, String> {
+    if let Some(cache) = cached().as_mut() {
+        cache.remove(&key(service, account));
+    }
+    lookup(service, account)
+}
+
 /// Whether a password is stored, without producing it. This is what a status card and a tool may say.
 ///
 /// `Err` means the keyring could not be asked at all, which is usually a locked one, and it is not the

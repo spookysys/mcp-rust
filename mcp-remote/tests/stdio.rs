@@ -1,28 +1,26 @@
-//! Integration tests for the remote backend, each driving the real binary over a real socket.
+//! Integration tests for `mcp-remote`, each driving the real binary through its standard input and
+//! output, as an agent does.
 //!
 //! The far server is a fake on loopback, and each test says which transport it speaks. What is tested
-//! is the part this daemon owns: that a message reaches the far server unchanged, that the reply comes
-//! back to the client that asked, that the older SSE pair is found when the newer transport is not
-//! served, and that a server which asks for a sign-in says so in a sentence a person can act on.
+//! is the part this program owns: that a message reaches the far server unchanged, that the reply comes
+//! back, that each transport strategy finds the server it should, that a header from the command line
+//! arrives with its variable filled in, and that a sign-in runs when a server asks for one.
 //!
 //! The keyring is not touched. `PATH` points at a fake `secret-tool` that stores nothing and finds
 //! nothing, so a test run cannot leave a token in the developer's keyring or ask them to unlock it.
-//! That also proves the shape a status card reads: no token is an ordinary state, not an error.
-//!
-//! Every daemon gets its own settings directory, passed to the child, so no test writes another's
-//! file and the suite can run in parallel.
+//! Every process gets its own runtime directory for its lock file, so the suite can run in parallel.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{fs, thread};
 
 use mcp::Value;
 use mcp::json;
-use mcp::testing::{Conn, Daemon};
 
 // ---- the fake far server ---------------------------------------------------------------------------
 
@@ -423,85 +421,150 @@ fn reply(body: &[u8]) -> Option<Value> {
     }
 }
 
-// ---- a daemon set up for one fake server -----------------------------------------------------------
+// ---- one mcp-remote process, as an agent starts it ------------------------------------------------
 
-/// A daemon, its fake server, and the directories that keep them apart from every other test.
-struct Setup {
+/// A running `mcp-remote`, its fake far server, and the files that keep it apart from other tests.
+struct Proc {
     far: Far,
-    daemon: Daemon,
-    /// The settings file the daemon reads, so a test can see what a tool left there.
-    settings: PathBuf,
-    /// Where the fake `xdg-open` writes each URL the daemon asks it to open.
+    child: Child,
+    stdin: Option<ChildStdin>,
+    lines: mpsc::Receiver<Value>,
+    /// Where the fake `xdg-open` writes each URL this process asks it to open.
     opened: PathBuf,
+    next_id: i64,
 }
 
-impl Setup {
-    /// Start a fake far server in `mode`, write one server into a fresh settings directory, and
-    /// start the daemon against it.
-    fn start(mode: Mode) -> Setup {
-        Setup::reaching(mode, "auto")
-    }
-
-    /// The same, with the server set to one `transport`.
-    fn reaching(mode: Mode, transport: &str) -> Setup {
+impl Proc {
+    /// Start a fake far server in `mode`, and `mcp-remote` against it with `args` after the URL.
+    fn start(mode: Mode, args: &[&str]) -> Proc {
         let far = Far::start(mode);
-        let (config, settings) = paths("remote");
-        let url = far.url();
-        write_settings(&config, &settings, &[("fake", url.as_str(), transport)]);
-        let opened = config.join("opened");
-
-        let daemon = Daemon::with_env(
-            env!("CARGO_BIN_EXE_remoted"),
-            "remote",
-            &[
-                ("XDG_CONFIG_HOME", config.as_path()),
-                ("PATH", bin_dir()),
-                ("OPENED", opened.as_path()),
-            ],
-        );
-        Setup {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_mcp-remote"));
+        command.arg(far.url()).args(args);
+        let (child, opened) = spawn(command);
+        let mut child = child;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().expect("stdout was piped");
+        let (tx, lines) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                let value: Value = serde_json::from_str(&line).unwrap_or_else(|e| {
+                    panic!("mcp-remote wrote a line that is not JSON ({e}): {line}")
+                });
+                if tx.send(value).is_err() {
+                    break;
+                }
+            }
+        });
+        Proc {
             far,
-            daemon,
-            settings,
+            child,
+            stdin,
+            lines,
             opened,
+            next_id: 0,
         }
     }
 
-    fn admin(&self) -> Conn {
-        self.daemon.door("admin")
+    fn send(&mut self, message: &Value) {
+        let stdin = self.stdin.as_mut().expect("the input is open");
+        writeln!(stdin, "{message}").expect("mcp-remote reads its input");
     }
 
-    fn server(&self) -> Conn {
-        self.daemon.door("fake")
+    /// The next message from mcp-remote. A test that waits longer than this has found a hang.
+    fn recv(&self) -> Value {
+        self.lines
+            .recv_timeout(Duration::from_secs(30))
+            .expect("mcp-remote answered within 30 seconds")
+    }
+
+    /// Send a request and return its answer, skipping any notification in between.
+    fn call(&mut self, method: &str, params: Value) -> Value {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
+        loop {
+            let message = self.recv();
+            if message["id"] == id {
+                return message;
+            }
+        }
+    }
+
+    /// The handshake an agent makes first.
+    fn open(&mut self) -> Value {
+        let answer = self.call(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "0" },
+            }),
+        );
+        self.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+        answer
+    }
+
+    fn names(&mut self) -> Vec<String> {
+        let answer = self.call("tools/list", json!({}));
+        answer["result"]["tools"]
+            .as_array()
+            .unwrap_or_else(|| panic!("a tool list: {answer}"))
+            .iter()
+            .map(|tool| tool["name"].as_str().expect("a tool name").to_owned())
+            .collect()
+    }
+
+    /// Close the input, as an agent does when it is done, and wait for the process to exit.
+    fn finish(&mut self) -> ExitStatus {
+        self.stdin = None;
+        wait(&mut self.child)
     }
 }
 
-/// A settings directory and the file inside it, made fresh for one test.
-fn paths(tag: &str) -> (PathBuf, PathBuf) {
-    static NEXT: Mutex<u32> = Mutex::new(0);
-    let n = {
-        let mut next = NEXT.lock().expect("the counter");
-        *next += 1;
-        *next
-    };
-    let dir = std::env::temp_dir().join(format!("mcp-{tag}-test-{}-{n}", std::process::id()));
+impl Drop for Proc {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Start `command` the way an agent would, with the fake tools first on `PATH`, a runtime directory
+/// of its own, and `KEY` set for the tests that fill in a header. Returns the child and the file the
+/// fake `xdg-open` writes to.
+fn spawn(mut command: Command) -> (Child, PathBuf) {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("mcp-remote-test-{}-{n}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
-    let settings = dir.join(format!("mcp-{tag}"));
-    fs::create_dir_all(&settings).expect("a settings directory");
-    (dir, settings.join("servers.json"))
+    fs::create_dir_all(&dir).expect("a runtime directory");
+    let opened = dir.join("opened");
+    let child = command
+        .env("PATH", bin_dir())
+        .env("XDG_RUNTIME_DIR", &dir)
+        .env("OPENED", &opened)
+        .env("KEY", "the-key")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("mcp-remote starts");
+    (child, opened)
 }
 
-/// Write a settings file as a person's `add_server` would leave it.
-fn write_settings(root: &Path, file: &Path, servers: &[(&str, &str, &str)]) {
-    let list: Vec<Value> = servers
-        .iter()
-        .map(|(name, url, transport)| {
-            json!({ "name": name, "url": url, "transport": transport, "headers": false })
-        })
-        .collect();
-    let text = json!({ "servers": list }).to_string();
-    fs::create_dir_all(root.join("mcp-remote")).expect("the settings directory");
-    fs::write(file, text).expect("the settings file");
+/// Wait for a child to exit, and stop it if it does not within 10 seconds.
+fn wait(child: &mut Child) -> ExitStatus {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.try_wait().expect("the child state") {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("mcp-remote did not exit after its input closed");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// A `PATH` with only a fake `secret-tool` and a fake `xdg-open`, so no test reaches the login
@@ -509,7 +572,7 @@ fn write_settings(root: &Path, file: &Path, servers: &[(&str, &str, &str)]) {
 ///
 /// `secret-tool` stores nothing and finds nothing, which is exactly the state of a server nobody has
 /// signed in to. `xdg-open` writes the URL it was given to the file `$OPENED` names, which each test
-/// sets for its own daemon. The directory is written once per test run: rewriting a script while
+/// sets for its own process. The directory is written once per test run: rewriting a script while
 /// another test runs it fails with "text file busy".
 fn bin_dir() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -535,214 +598,127 @@ fn bin_dir() -> &'static Path {
     })
 }
 
-fn names(conn: &mut Conn) -> Vec<String> {
-    conn.list_all("tools/list", "tools")
-        .iter()
-        .map(|tool| tool["name"].as_str().expect("a tool name").to_owned())
-        .collect()
-}
+// ---- forwarding ------------------------------------------------------------------------------------
 
-// ---- the pipe door ---------------------------------------------------------------------------------
-
-/// A message reaches the far server, and the far server's answer reaches the client that asked.
-///
-/// The tool list is the far server's own: this daemon adds no tool of its own to a pipe door, which is
-/// what makes the client meet the far server rather than a description of it.
+/// A message reaches the far server, and the far server's answer comes back. The tool list is the far
+/// server's own: mcp-remote adds nothing between them.
 #[test]
-fn the_pipe_door_forwards_the_far_servers_tools_and_their_answers() {
-    let setup = Setup::start(Mode::Http);
-    let mut conn = setup.server();
-    conn.open();
-
-    assert_eq!(names(&mut conn), ["far_tool"]);
-    let reply = conn.tool("far_tool", json!({}));
-    assert_eq!(reply["result"]["isError"], false, "{reply}");
+fn the_far_servers_tools_and_answers_come_back() {
+    let mut proc = Proc::start(Mode::Http, &[]);
+    proc.open();
+    assert_eq!(proc.names(), ["far_tool"]);
+    let reply = proc.call("tools/call", json!({ "name": "far_tool", "arguments": {} }));
     assert_eq!(
         reply["result"]["content"][0]["text"], "the far server answered",
         "{reply}"
     );
 }
 
-/// The answer goes to the address the far server named on its stream, and the request to open that
-/// stream is the GET a legacy server expects.
+/// The default strategy, `http-first`, finds an older server: its POST to the main address answers
+/// 404, so the GET opens the SSE pair and the message goes to the endpoint the stream named.
 #[test]
 fn a_server_that_takes_no_post_is_reached_over_the_older_sse_pair() {
-    let setup = Setup::start(Mode::Sse);
-    let mut conn = setup.server();
-    conn.open();
-
-    assert_eq!(names(&mut conn), ["far_tool"]);
-    let reply = conn.tool("far_tool", json!({}));
-    assert_eq!(
-        reply["result"]["content"][0]["text"], "the far server answered",
-        "{reply}"
-    );
-
-    let seen = setup.far.seen();
-    assert!(
-        seen.iter().any(|line| line == "POST /mcp"),
-        "the fallback starts with the newer transport: {seen:?}"
-    );
-    assert!(
-        seen.iter().any(|line| line == "GET /mcp"),
-        "the older pair opens with a GET: {seen:?}"
-    );
-    assert!(
-        seen.iter().any(|line| line == "POST /messages?session=abc"),
-        "the message goes to the endpoint the stream named: {seen:?}"
-    );
+    let mut proc = Proc::start(Mode::Sse, &[]);
+    proc.open();
+    assert_eq!(proc.names(), ["far_tool"]);
+    let seen = proc.far.seen();
+    for step in ["POST /mcp", "GET /mcp", "POST /messages?session=abc"] {
+        assert!(
+            seen.iter().any(|line| line == step),
+            "no `{step}`: {seen:?}"
+        );
+    }
 }
 
-/// A 401 from a server that publishes no way to sign in becomes an answer to the request, not a hang,
-/// and no browser is opened for a sign-in that cannot work.
+/// `sse-only` opens its stream before the first message and never tries Streamable HTTP.
 #[test]
-fn a_server_that_refuses_and_offers_no_sign_in_says_so() {
-    let setup = Setup::start(Mode::Refuse);
-    let mut conn = setup.server();
-    // No `open`: the handshake is refused like everything else, and this test is about the answer a
-    // failure carries.
-    let reply = conn.call("tools/list", json!({}));
-    let message = reply["error"]["message"]
-        .as_str()
-        .unwrap_or_else(|| panic!("a failed call carries a message: {reply}"));
-    assert!(message.contains("needs a sign-in"), "{message}");
-    assert!(message.contains("fake"), "{message}");
-    assert!(!setup.opened.exists(), "a browser was opened");
+fn sse_only_opens_its_stream_before_the_first_message() {
+    let mut proc = Proc::start(Mode::Sse, &["--transport", "sse-only"]);
+    proc.open();
+    assert_eq!(proc.names(), ["far_tool"]);
+    let seen = proc.far.seen();
+    assert!(!seen.iter().any(|line| line == "POST /mcp"), "{seen:?}");
+}
+
+/// `sse-first` tries the GET first, and falls back to Streamable HTTP when the server answers 405.
+#[test]
+fn sse_first_falls_back_to_streamable_http() {
+    let mut proc = Proc::start(Mode::Http, &["--transport", "sse-first"]);
+    proc.open();
+    assert_eq!(proc.names(), ["far_tool"]);
+    let seen = proc.far.seen();
+    assert_eq!(
+        seen.first().map(String::as_str),
+        Some("GET /mcp"),
+        "{seen:?}"
+    );
 }
 
 /// Two messages in flight at once each get their own answer, and neither waits for the other.
 #[test]
 fn two_requests_at_once_each_get_their_own_reply() {
-    let setup = Setup::start(Mode::Http);
-    let mut conn = setup.server();
-    conn.open();
-
-    conn.request(101, "tools/list", json!({}));
-    conn.request(102, "tools/list", json!({}));
-    let mut ids = Vec::new();
-    for _ in 0..2 {
-        let msg = conn.recv();
-        ids.push(msg["id"].as_i64().expect("an id"));
-        assert!(msg["result"]["tools"].is_array(), "{msg}");
+    let mut proc = Proc::start(Mode::Http, &[]);
+    proc.open();
+    for id in [101, 102] {
+        proc.send(&json!({ "jsonrpc": "2.0", "id": id, "method": "tools/list" }));
     }
+    let mut ids: Vec<i64> = (0..2)
+        .map(|_| proc.recv()["id"].as_i64().expect("an id"))
+        .collect();
     ids.sort_unstable();
     assert_eq!(ids, [101, 102]);
 }
 
-// ---- the admin door --------------------------------------------------------------------------------
-
-/// The admin door reports the settings without contacting the server, and changing them is visible
-/// at once because the settings are kept in memory as well as on disk.
+/// A header from the command line reaches the server with its `${NAME}` filled in from the
+/// environment, and the session id the server issued goes back on every later request.
 #[test]
-fn the_admin_door_lists_the_servers_and_adds_one() {
-    let setup = Setup::start(Mode::Http);
-    let mut admin = setup.admin();
-    admin.open();
-
-    let listed = admin.tool("list_servers", json!({}));
-    let servers = listed["result"]["structuredContent"]["servers"]
-        .as_array()
-        .expect("a server list");
-    assert_eq!(servers.len(), 1, "{listed}");
-    assert_eq!(servers[0]["name"], "fake");
-    assert_eq!(servers[0]["signed_in"], false);
-
-    let added = admin.tool(
-        "add_server",
-        json!({ "name": "second", "url": "https://example.org/mcp" }),
-    );
-    assert_eq!(added["result"]["isError"], false, "{added}");
-    let text = added["result"]["content"][0]["text"]
-        .as_str()
-        .expect("a message");
-    assert!(text.contains("cargo xtask install remote"), "{text}");
-
-    let listed = admin.tool("list_servers", json!({}));
-    let text = listed["result"]["content"][0]["text"]
-        .as_str()
-        .expect("a message");
-    assert!(text.contains("second"), "{text}");
-}
-
-/// A header set is a secret, so the settings carry only that it exists.
-#[test]
-fn a_header_set_is_stored_as_a_secret_and_reported_as_present() {
-    let setup = Setup::start(Mode::Http);
-    let mut admin = setup.admin();
-    admin.open();
-
-    let done = admin.tool(
-        "set_headers",
-        json!({ "name": "fake", "headers": { "X-Trace": "on" } }),
-    );
-    assert_eq!(done["result"]["isError"], false, "{done}");
-
-    let listed = admin.tool("list_servers", json!({}));
-    assert_eq!(
-        listed["result"]["structuredContent"]["servers"][0]["headers"], true,
-        "{listed}"
+fn a_header_and_the_session_id_travel_with_each_request() {
+    let mut proc = Proc::start(Mode::Http, &["--header", "X-Key: ${KEY}"]);
+    proc.open();
+    proc.names();
+    let heads = proc.far.heads();
+    let listing = heads
+        .iter()
+        .find(|head| head.contains("\"tools/list\""))
+        .expect("the tools/list request");
+    assert!(listing.contains("x-key: the-key"), "{listing}");
+    assert!(
+        listing.contains("mcp-session-id: fake-session"),
+        "{listing}"
     );
 }
 
-/// The status card is built from settings, so it answers with a server that is down.
+/// The end of input does not drop an answer that is still owed, and the session is ended with a
+/// DELETE before the process exits.
 #[test]
-fn the_status_card_reports_the_servers_without_contacting_them() {
-    let setup = Setup::start(Mode::Http);
-    let mut admin = setup.admin();
-    admin.open();
-    // A page reads the status resource; the fake is never asked, and the numbers come from the file.
-    let status = admin.resource("mcp://status");
-    let servers = status["servers"].as_array().expect("a server list");
-    assert_eq!(servers.len(), 1, "{status}");
-    assert_eq!(servers[0]["name"], "fake");
-    assert_eq!(servers[0]["transport"], "auto");
+fn the_end_of_input_keeps_owed_answers_and_ends_the_session() {
+    let mut proc = Proc::start(Mode::Http, &[]);
+    proc.open();
+    proc.send(&json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/list" }));
+    let status = proc.finish();
+    assert!(status.success(), "{status}");
+    assert_eq!(proc.recv()["id"], 7);
+    let heads = proc.far.heads();
+    let delete = heads
+        .iter()
+        .find(|head| head.starts_with("DELETE"))
+        .unwrap_or_else(|| panic!("no DELETE: {:?}", proc.far.seen()));
+    assert!(delete.contains("mcp-session-id: fake-session"), "{delete}");
 }
 
-/// A server added over the admin door keeps its settings on disk, which is what the next install
-/// reads to write its socket.
+/// A command line that cannot work stops at once and says why, rather than failing on the first
+/// message. A header that needs a variable that is not set is the case that matters most.
 #[test]
-fn a_server_added_here_is_written_to_the_settings_file() {
-    let setup = Setup::start(Mode::Http);
-    let mut admin = setup.admin();
-    admin.open();
-    admin.tool(
-        "add_server",
-        json!({ "name": "written", "url": "https://example.org/mcp", "transport": "sse" }),
-    );
-    let text = fs::read_to_string(&setup.settings).expect("the settings file");
-    assert!(text.contains("\"written\""), "{text}");
-    assert!(text.contains("\"sse\""), "{text}");
-}
-
-/// A broken settings file is a refusal to start, not an empty setup.
-#[test]
-fn a_settings_file_that_does_not_parse_stops_the_daemon() {
-    let (config, path) = paths("remote");
-    fs::write(&path, "{ not json").expect("a broken file");
-    let runtime = config.join("run");
-    fs::create_dir_all(&runtime).expect("a runtime directory");
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_remoted"))
-        .env("XDG_CONFIG_HOME", &config)
-        .env("XDG_RUNTIME_DIR", &runtime)
-        .env("PATH", bin_dir())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("the daemon starts");
-    // A daemon that started anyway would never exit, so the wait has a limit and the child is
-    // stopped when it runs out.
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    let status = loop {
-        if let Some(status) = child.try_wait().expect("the child state") {
-            break status;
-        }
-        if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            panic!("the daemon started with a settings file that does not parse");
-        }
-        thread::sleep(Duration::from_millis(10));
-    };
-    assert_eq!(status.code(), Some(2), "a misconfigured daemon exits 2");
+fn a_command_line_that_cannot_work_stops_at_once() {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mcp-remote"));
+    command.args([
+        "https://example.org/mcp",
+        "--header",
+        "Authorization: Bearer ${MISSING}",
+    ]);
+    let (mut child, _) = spawn(command);
+    let status = wait(&mut child);
+    assert_eq!(status.code(), Some(2));
     let mut said = String::new();
     child
         .stderr
@@ -750,63 +726,23 @@ fn a_settings_file_that_does_not_parse_stops_the_daemon() {
         .expect("stderr was piped")
         .read_to_string(&mut said)
         .expect("what it said");
-    assert!(
-        said.contains("servers.json"),
-        "the message names the file: {said}"
-    );
-}
-
-/// A server set to `sse` reaches the older pair at once, with no POST to the main address first.
-#[test]
-fn a_server_set_to_sse_opens_its_stream_before_the_first_message() {
-    let setup = Setup::reaching(Mode::Sse, "sse");
-    let mut conn = setup.server();
-    conn.open();
-    assert_eq!(names(&mut conn), ["far_tool"]);
-    let seen = setup.far.seen();
-    assert!(
-        !seen.iter().any(|line| line == "POST /mcp"),
-        "a server set to sse is not tried over Streamable HTTP: {seen:?}"
-    );
-}
-
-/// The session id the far server issued goes back on each request, and closing the connection ends
-/// the session with a DELETE that carries it.
-#[test]
-fn the_session_id_travels_back_and_a_closed_connection_ends_the_session() {
-    let setup = Setup::start(Mode::Http);
-    let mut conn = setup.server();
-    conn.open();
-    names(&mut conn);
-    let heads = setup.far.heads();
-    let listing = heads
-        .iter()
-        .find(|head| head.contains("\"tools/list\""))
-        .expect("the tools/list request");
-    assert!(
-        listing.contains("mcp-session-id: fake-session"),
-        "{listing}"
-    );
-
-    drop(conn);
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while !setup.far.seen().iter().any(|line| line == "DELETE /mcp") {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "no DELETE arrived: {:?}",
-            setup.far.seen()
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
-    let heads = setup.far.heads();
-    let delete = heads
-        .iter()
-        .find(|head| head.starts_with("DELETE"))
-        .expect("the DELETE");
-    assert!(delete.contains("mcp-session-id: fake-session"), "{delete}");
+    assert!(said.contains("MISSING"), "{said}");
 }
 
 // ---- signing in ------------------------------------------------------------------------------------
+
+/// A 401 from a server that publishes no way to sign in becomes an answer to the request, not a hang,
+/// and no browser is opened for a sign-in that cannot work.
+#[test]
+fn a_server_that_refuses_and_offers_no_sign_in_says_so() {
+    let mut proc = Proc::start(Mode::Refuse, &[]);
+    let reply = proc.call("tools/list", json!({}));
+    let message = reply["error"]["message"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a failed call carries a message: {reply}"));
+    assert!(message.contains("needs a sign-in"), "{message}");
+    assert!(!proc.opened.exists(), "a browser was opened");
+}
 
 /// A message that meets a 401 runs the whole sign-in and then gets its answer, as `mcp-remote` does.
 ///
@@ -815,8 +751,8 @@ fn the_session_id_travels_back_and_a_closed_connection_ends_the_session() {
 /// one, and the sign-in must ignore it rather than fail.
 #[test]
 fn a_message_that_meets_a_401_signs_in_and_then_gets_its_answer() {
-    let setup = Setup::start(Mode::OAuth);
-    let opened = setup.opened.clone();
+    let mut proc = Proc::start(Mode::OAuth, &[]);
+    let opened = proc.opened.clone();
     let browser = thread::spawn(move || {
         let url = wait_for_line(&opened);
         let query = url.split_once('?').expect("a query").1;
@@ -842,19 +778,18 @@ fn a_message_that_meets_a_401_signs_in_and_then_gets_its_answer() {
         assert!(page.starts_with("HTTP/1.1 200"), "{page}");
     });
 
-    let mut conn = setup.server();
-    conn.open();
+    proc.open();
     browser.join().expect("the browser");
-    assert_eq!(names(&mut conn), ["far_tool"]);
+    assert_eq!(proc.names(), ["far_tool"]);
 
-    let seen = setup.far.seen();
+    let seen = proc.far.seen();
     for step in ["POST /register", "POST /token"] {
         assert!(
             seen.iter().any(|line| line == step),
             "no `{step}`: {seen:?}"
         );
     }
-    let heads = setup.far.heads();
+    let heads = proc.far.heads();
     let listing = heads
         .iter()
         .find(|head| head.contains("\"tools/list\""))

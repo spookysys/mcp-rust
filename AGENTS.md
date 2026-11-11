@@ -45,9 +45,7 @@ connects to a socket directly, with no `ncat`, and by convention to the `admin` 
 - **A connection is not a session.** The protocol is stateless: a connection carries no conversation and
   no identity, one client may open several, and unrelated work may share one. Nothing is minted or
   remembered between requests, so the count the status card shows is `connections`. `sessions` used to
-  name the same number and is gone. A door that pipes is the one exception: its connection carries the
-  far server's session id, because the far server issued one and the connection is the only thing
-  whose life matches it. The lib still mints nothing.
+  name the same number and is gone.
 - **`$XDG_RUNTIME_DIR` is `0700`**, so the kernel makes the socket per-user: no token, no network route
   in, nothing to DNS-rebind.
 
@@ -74,6 +72,16 @@ connects to a socket directly, with no `ncat`, and by convention to the `admin` 
   sits at the top level rather than under `mcps/`, because it is not an MCP.
   Its `tls` feature carries `http` with it and is on by default; a backend that reaches nobody over TLS
   turns it off and gets the base64 and the zones without a TLS stack.
+- `mcp-remote/` - packaged `mcp-remote`: connects an agent that speaks only stdio to an MCP server on
+  another machine, over Streamable HTTP or the older SSE pair, with OAuth. It is a port of the npm
+  package of the same name and takes the same command line. It is the one program here that is not a
+  daemon: an agent starts one process per connection, so its registration line carries the URL, the
+  transport, and the headers, with `${NAME}` filled in from the agent's environment. A daemon behind
+  `ncat` would need settings, a socket unit, and a keyring copy of the key for each server, because
+  `ncat -U <socket>` carries nothing but the socket. Its processes share only the OAuth token and the
+  client registration, in the keyring, and take turns on a lock file to change them. It sits at the
+  top level because `cargo xtask install` treats every crate under `mcps/` as a daemon; install it
+  with `cargo install --path mcp-remote --root ~/.local`.
 - `mcps/caldav/` - calendars and tasks on a CalDAV server. Nothing is mirrored: every read is a request.
 - `mcps/imap/` - mail on an IMAP server, several accounts, sending over SMTP. Nothing is mirrored either.
 - `mcps/gdrive/` - files on Google Drive and cells in a Google spreadsheet. Nothing is mirrored either.
@@ -82,10 +90,6 @@ connects to a socket directly, with no `ncat`, and by convention to the `admin` 
 - `mcps/teamup/` - calendars on Teamup, addressed by calendar key. Nothing is mirrored either. Teamup
   asks two things of every request: an API key, which is a secret in the keyring, and one calendar key
   per calendar, which is a setting because every tool call is addressed by it.
-- `mcps/remote/` - MCP servers on other machines, reached over Streamable HTTP or the older SSE pair,
-  with OAuth. It does what the `mcp-remote` npm package does, as one daemon for every server. Each
-  server is a door that pipes: it forwards every message unchanged, so a client meets the far server's
-  tools and protocol era. The servers are settings, so their doors come from the settings file.
 - `mcps/browser/` - one Chrome window this machine owns, and beside it the desktop apps that are set
   up, all driven over the DevTools Protocol. It is the one backend here that runs other programs,
   so it also owns their lives: see *A browser is a process* below.
@@ -183,9 +187,7 @@ with no shell, so nothing expands `$XDG_RUNTIME_DIR` either. `cargo xtask instal
   and the function behind it, and a backend writes nothing else. If it ever needs more, the gap is in the
   lib (`mcps/libs`, packaged `mcp`), and the lib is what we fix, not the backend. A backend never writes a
   handshake or a `tools/list`, never paginates, never asks which protocol it serves, and never asks at
-  runtime which door it was called through. `Door::piping` is the second kind of door, for a backend
-  whose product is another MCP server: the lib forwards each message to a `PipeEnd` the backend builds,
-  and the backend owns only how to reach the far server. A door serves features or pipes, never both.
+  runtime which door it was called through.
 - **Each door is its own MCP, not a permission level.** A backend declares `Door`s - a socket suffix and
   the tools on it - and each is its own MCP with a socket of its own. Doors do not nest, and none is a
   superset of another: an agent registers against the door it should have, and one that needs two
@@ -197,10 +199,7 @@ with no shell, so nothing expands `$XDG_RUNTIME_DIR` either. `cargo xtask instal
   answer. That is the one argument a daemon reads, and it starts no listener. Adding a door used to be
   three edits in two languages, tied together only by a person remembering, and `cargo test` could not
   see a missing unit because the tests bind by hand. **Never hand-write a `.socket` unit**, and never
-  recover a door name by parsing a filename. `mcps/remote` builds its doors from its settings file when
-  it starts, because a person's server names and addresses do not belong in a publishable repository.
-  The daemon is still the one place that names them, so `--doors` and the units work as before. A
-  server added there gets its socket from the next `cargo xtask install remote`.
+  recover a door name by parsing a filename.
 - **A door is not a boundary.** Everything in this uid is one user, so never design as if a door contains
   anything or protects the user from themselves. A door shapes what an agent is offered, which is about a
   short tool list, not defence.
@@ -597,7 +596,7 @@ the keyring are in `mcp`, so a backend that talks to nobody gets those without a
 
 **Which backends link it is now written down rather than implied.** `net`'s `tls` feature is off in the
 workspace's dependency line and `mcps/caldav`, `mcps/imap`, `mcps/gdrive`, `mcps/teamup` and
-`mcps/remote` each ask for it, so adding a backend makes you decide. `mcps/browser` does not ask: it speaks to Chrome on this
+`mcp-remote` each ask for it, so adding a backend makes you decide. `mcps/browser` does not ask: it speaks to Chrome on this
 machine and wants `b64` for the WebSocket handshake and `tz` for the times it reports. Building rustls
 for a base64 encoder would be a megabyte for twenty lines.
 
@@ -609,8 +608,9 @@ browser through **`kill`**, because sending a signal to a process group needs `l
 does not build it. That is the same trade `mcp::secret` makes when it reaches the keyring through
 `secret-tool`.
 
-`mcps/remote` opens the person's browser for an OAuth sign-in through **`xdg-open`**, the desktop's
-own command for that. A machine without it opens nothing, and the sign-in URL is in the journal.
+`mcp-remote` opens the person's browser for an OAuth sign-in through **`xdg-open`**, the desktop's
+own command for that. A machine without it opens nothing, and the sign-in URL is on standard error,
+which the agent keeps in its log.
 
 `mcps/mediacaption` adds **`rusqlite`**, with `bundled`. The caption table is the product there: it
 is queried by state and by batch, several calls write it at once under WAL, and it is the only copy

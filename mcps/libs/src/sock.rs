@@ -26,7 +26,7 @@ use serde_json::Value;
 use crate::feature;
 use crate::rpc;
 use crate::subs::line;
-use crate::{Door, Mcp, Pipe, PipeEnd, subs};
+use crate::{Door, Mcp, subs};
 
 /// The most requests one connection may run at once. Normal use never approaches it. A
 /// subscription does not count against it: `subscriptions/listen` registers and returns, so the
@@ -53,9 +53,6 @@ const MISCONFIGURED: i32 = 2;
 
 const PARSE_ERROR: i32 = -32700;
 const BUSY: i32 = -32000;
-/// The code for a message a pipe's far end would not take. In the JSON-RPC server-error range with
-/// `BUSY`, because the far server's trouble is not the caller's mistake.
-const FAREND: i32 = -32001;
 
 /// What a dispatcher knows about one connection: the door it arrived on, its registry id, and the
 /// channel its writer thread drains. The door is the tool list, and the kernel fixed it by accepting
@@ -445,11 +442,6 @@ fn peer_process(_: &UnixStream) -> Option<u32> {
 /// Runs one connection to its end. A reader loop hands each request to its own thread, and one
 /// writer drains every reply in order.
 fn session<T: Mcp>(conn: UnixStream, door: &'static Door) {
-    // A pipe door never reaches the dispatcher below: its messages belong to the far server.
-    if let Some(pipe) = &door.pipe {
-        return piped::<T>(conn, door, pipe);
-    }
-
     let id = subs::next_id();
     let Ok(write_half) = conn.try_clone() else {
         return;
@@ -473,14 +465,47 @@ fn session<T: Mcp>(conn: UnixStream, door: &'static Door) {
     let mut heartbeat_tx = None;
     let mut opened = false;
     let inflight = Arc::new(AtomicUsize::new(0));
-    let mut lines = Lines::on(conn);
+    let mut reader = BufReader::new(conn);
     let session = Session {
         door,
         id,
         tx: tx.clone(),
     };
 
-    while let Some(text) = lines.next(T::NAME) {
+    // One buffer for the whole connection, so an ordinary request allocates nothing after the first.
+    // A request near MAX_LINE would otherwise leave that capacity on an idle connection for as long as
+    // it lives, so anything past KEEP is released instead of kept.
+    let mut buf = Vec::new();
+    loop {
+        match buf.capacity() > KEEP {
+            true => buf = Vec::new(),
+            false => buf.clear(),
+        }
+        match reader.by_ref().take(MAX_LINE).read_until(b'\n', &mut buf) {
+            // End of input: the reader's half closed. Finish the owed replies, then close.
+            Ok(0) => break,
+            // No newline: the message is longer than the limit, or the input ended mid-message. The
+            // two need different journal messages, so they are told apart.
+            Ok(n) if !buf.ends_with(b"\n") => {
+                match n as u64 >= MAX_LINE {
+                    true => eprintln!("{}: a message exceeded {MAX_LINE} bytes; closing", T::NAME),
+                    false => eprintln!(
+                        "{}: the input ended in the middle of a message ({n} bytes, no newline); \
+                         closing",
+                        T::NAME
+                    ),
+                }
+                break;
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+
+        let text = buf.trim_ascii();
+        if text.is_empty() {
+            continue;
+        }
+
         let req: Value = match serde_json::from_slice(text) {
             Ok(req) => req,
             Err(e) => {
@@ -511,7 +536,7 @@ fn session<T: Mcp>(conn: UnixStream, door: &'static Door) {
                 break;
             }
             opened = true;
-            match lines.stream() {
+            match reader.get_ref().try_clone() {
                 Ok(socket) => {
                     heartbeat_tx = Some(heartbeat(
                         socket,
@@ -567,185 +592,6 @@ fn session<T: Mcp>(conn: UnixStream, door: &'static Door) {
         eprintln!("{}: connection close callback panicked", T::NAME);
     }
     drop(session);
-    drop(tx);
-}
-
-/// Newline-delimited lines off one connection, read the way every loop in this file reads them.
-///
-/// Both connection loops - a door that serves features and a door that pipes - want the same two
-/// things, and this is the one place they get them: a byte budget, so a runaway line cannot grow
-/// into an out-of-memory, and a buffer kept between lines, so an ordinary message allocates
-/// nothing after the first. A line near the budget would otherwise leave that capacity on an idle
-/// connection for as long as it lives, so anything past `KEEP` is released instead of kept.
-struct Lines {
-    reader: BufReader<UnixStream>,
-    buf: Vec<u8>,
-}
-
-impl Lines {
-    fn on(conn: UnixStream) -> Lines {
-        Lines {
-            reader: BufReader::new(conn),
-            buf: Vec::new(),
-        }
-    }
-
-    /// Another handle to the same connection, for a loop that needs one beside the reader.
-    fn stream(&mut self) -> std::io::Result<UnixStream> {
-        self.reader.get_ref().try_clone()
-    }
-
-    /// The next line, without its newline and surrounding space.
-    ///
-    /// `None` means end of input, or a fault that must close the connection: a message over the
-    /// budget, one that ended mid-message, a read error. The journal lines for those belong here,
-    /// where the two loops would otherwise say the same thing twice. End of input means the peer
-    /// will send nothing more; it does not mean the peer has gone, and the caller keeps answering
-    /// what it owes.
-    fn next(&mut self, name: &str) -> Option<&[u8]> {
-        // The buffer is filled until it holds one whole, non-empty line. The borrow the caller
-        // gets is taken once, after the loop, because a borrow tied to the return cannot live
-        // across the assignments that recycle the buffer.
-        loop {
-            match self.buf.capacity() > KEEP {
-                true => self.buf = Vec::new(),
-                false => self.buf.clear(),
-            }
-            let read = match self
-                .reader
-                .by_ref()
-                .take(MAX_LINE)
-                .read_until(b'\n', &mut self.buf)
-            {
-                Ok(0) => return None,
-                Ok(n) => n,
-                Err(_) => return None,
-            };
-            if !self.buf.ends_with(b"\n") {
-                match read as u64 >= MAX_LINE {
-                    true => eprintln!("{name}: a message exceeded {MAX_LINE} bytes; closing"),
-                    false => eprintln!(
-                        "{name}: the input ended in the middle of a message ({read} bytes, no \
-                         newline); closing"
-                    ),
-                }
-                return None;
-            }
-            if !self.buf.trim_ascii().is_empty() {
-                break;
-            }
-        }
-        Some(self.buf.trim_ascii())
-    }
-}
-
-/// Runs one connection to a door that pipes, to its end.
-///
-/// Nothing here dispatches. Each line is parsed only to tell a request from a notification, so
-/// the one that cannot leave can still be answered, and to keep the in-flight count honest. The
-/// bytes travel unchanged, so the far server's protocol era and its features are exactly what
-/// the client meets. Replies come back through the far end and this connection's writer, in
-/// whatever order the far server produces them, and the client matches them by id.
-fn piped<T: Mcp>(conn: UnixStream, door: &'static Door, pipe: &Pipe) {
-    let id = subs::next_id();
-    let Ok(write_half) = conn.try_clone() else {
-        return;
-    };
-    let (tx, rx) = mpsc::channel::<Vec<u8>>();
-
-    // One writer owns the socket, exactly as on a door that serves features: a POST body's reply
-    // and a server-push message can finish at once, and only this keeps them from interleaving.
-    thread::spawn(move || {
-        let mut out = write_half;
-        for line in rx {
-            if out.write_all(&line).is_err() {
-                break;
-            }
-        }
-    });
-
-    subs::register(id, tx.clone(), door);
-    subs::set_process_id(id, peer_process(&conn));
-
-    // The far end is built before the first line is read. A server that cannot be reached is
-    // known now, and every message on this connection is answered with the same reason below,
-    // rather than each line discovering it afresh.
-    let far: Option<Arc<dyn PipeEnd>> = match (pipe.connect)(door.suffix, crate::Peer { conn: id })
-    {
-        Ok(far) => Some(Arc::from(far)),
-        Err(why) => {
-            eprintln!(
-                "{}: the {} door cannot open its far end: {why}",
-                T::NAME,
-                fd_name(door)
-            );
-            None
-        }
-    };
-
-    let inflight = Arc::new(AtomicUsize::new(0));
-    let mut lines = Lines::on(conn);
-    while let Some(text) = lines.next(T::NAME) {
-        let message: Value = match serde_json::from_slice(text) {
-            Ok(message) => message,
-            Err(e) => {
-                let f = feature::fault(Value::Null, PARSE_ERROR, &format!("invalid JSON: {e}"));
-                let _ = tx.send(line(f));
-                continue;
-            }
-        };
-
-        // Every message travels on its own thread, a notification no less than a request, so a
-        // slow call on the far server cannot hold up the ping behind it. The cap and the BUSY
-        // answer are the same rule as on a door that serves features.
-        if inflight.fetch_add(1, Ordering::Relaxed) >= MAX_INFLIGHT {
-            inflight.fetch_sub(1, Ordering::Relaxed);
-            match message.get("id").is_some() && message.get("method").is_some() {
-                true => {
-                    let rid = message.get("id").cloned().unwrap_or(Value::Null);
-                    let _ = tx.send(line(feature::fault(
-                        rid,
-                        BUSY,
-                        "too many requests in flight",
-                    )));
-                }
-                false => eprintln!("{}: a message arrived with too many in flight", T::NAME),
-            }
-            continue;
-        }
-
-        let far = far.clone();
-        let slot = Slot(Arc::clone(&inflight));
-        let tx = tx.clone();
-        let bytes = text.to_vec();
-        thread::spawn(move || {
-            let _slot = slot;
-            let failed = match &far {
-                Some(far) => far.send(&message, &bytes).err(),
-                None => Some("the far end would not open; see the journal".to_owned()),
-            };
-            // A forward that cannot leave owes a request its answer, or it waits for one that
-            // never comes. A notification or a response is owed nothing, and the journal gets it.
-            if let Some(why) = failed {
-                match message.get("id").is_some() && message.get("method").is_some() {
-                    true => {
-                        let rid = message.get("id").cloned().unwrap_or(Value::Null);
-                        let _ = tx.send(line(feature::fault(rid, FAREND, &why)));
-                    }
-                    false => eprintln!("{}: a message could not be forwarded: {why}", T::NAME),
-                }
-            }
-        });
-    }
-
-    // The far end closes before the registry entry goes, so a push stream still writing is told
-    // to stop rather than failing into a closed channel. Messages already travelling are allowed
-    // to finish: each holds its own clone of `tx`, so the writer outlives this thread until they
-    // do, and a one-shot pipe that closed its write half still receives what it is owed.
-    if let Some(far) = &far {
-        far.close();
-    }
-    subs::forget(id);
     drop(tx);
 }
 

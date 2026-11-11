@@ -1,4 +1,4 @@
-//! The far end of a pipe door: one remote MCP server, reached the way `mcp-remote` reaches it.
+//! The one remote MCP server this process serves, reached the way `mcp-remote` reaches it.
 //!
 //! A remote MCP server is usually one URL that takes a POST per message. The newer Streamable HTTP
 //! transport answers a POST with either a JSON body or a stream of server-sent events, and may also
@@ -7,62 +7,60 @@
 //! message was accepted.
 //!
 //! This module keeps the shape of the connection in [`State`] and does the HTTP in small functions.
-//! Nothing here parses the MCP protocol. A message from the local client is forwarded byte for byte,
-//! and a message from the far server is delivered compacted onto one line. That is what makes the
-//! pipe transparent: the client meets the far server's era, capabilities, and tools, and this daemon
-//! adds only the transport between them.
+//! Nothing here parses the MCP protocol. A message from the agent is forwarded byte for byte, and a
+//! message from the far server is written out compacted onto one line. So the agent meets the far
+//! server's protocol era, capabilities, and tools, and this process adds only the transport.
 //!
 //! Two things are remembered between messages, and both belong to the far server: its session id and
-//! the protocol version it agreed to. They ride on the connection because a connection is the only
-//! thing whose lifetime matches them. A new connection starts with no session, exactly as a new
-//! `mcp-remote` process does.
+//! the protocol version it agreed to. They live as long as this process, as they do in the npm
+//! package, so a new process starts with no session.
 //!
-//! The connection is deliberately not pooled. A fresh [`Client`] per message costs one TLS handshake,
-//! and it buys the property that a stale kept connection can never replay a non-idempotent
-//! `tools/call`: the client can only retry a connection it opened itself, before anything was sent.
+//! The connection is not pooled. A fresh [`Client`] per message costs one TLS handshake, and it means
+//! that a stale kept connection can never send a `tools/call` twice: the client retries only a
+//! connection it opened itself, before anything was sent.
 //!
 //! When a server answers 401, [`oauth::after_refusal`] refreshes the token or, when there is nothing
 //! it can refresh, opens the browser sign-in, as `mcp-remote` does. The message waits for it and is
-//! then sent once more. A sign-in that fails comes back to the client as the answer to its request.
+//! then sent once more. A sign-in that fails comes back to the agent as the answer to its request.
 //!
-//! When the local connection closes, a Streamable HTTP session is ended with a DELETE, which the
+//! When the agent closes its input, a Streamable HTTP session is ended with a DELETE, which the
 //! specification asks of a client that no longer needs one.
 
 use std::net::{Shutdown, TcpStream};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use mcp::{Peer, PipeEnd, Value};
+use mcp::Value;
 use net::http::{Client, Streamed, Url};
 
-use crate::config::{self, Server, Transport};
+use crate::Out;
 use crate::oauth;
+use crate::target::{Target, Transport};
 
 /// How long one message may wait for the far server's answer.
 ///
 /// A tool call can legitimately run for minutes, and `mcp-remote` puts no deadline on it at all. This
-/// is long enough for real work and short enough that a hung server releases the pipe's in-flight
-/// slot eventually.
+/// is long enough for real work and short enough that a hung server releases its thread eventually.
 const ANSWER: Duration = Duration::from_secs(600);
 /// How long the far server has to begin answering a request for a stream. Once bytes arrive, the
 /// stream itself has no deadline: a quiet stream is not a broken one.
 const OPEN: Duration = Duration::from_secs(60);
-/// How long the DELETE that ends a session may take. Nobody waits for it, so it only bounds a thread.
-const END: Duration = Duration::from_secs(10);
+/// How long the DELETE that ends a session may take. The process waits for it before it exits.
+const END: Duration = Duration::from_secs(5);
 /// How many times in a row the push stream is reopened before it is left alone.
 const PUSH_TRIES: u32 = 5;
 
-/// Which of the two transports this connection settled on.
+/// Which of the two transports this process settled on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     Http,
     Sse,
 }
 
-/// What one pipe connection remembers about its far server.
+/// What this process remembers about its far server.
 #[derive(Default)]
 struct State {
-    /// How this connection reaches the server. `None` means `auto` has not decided yet.
+    /// How this process reaches the server. `None` means a `-first` strategy has not decided yet.
     mode: Option<Mode>,
     /// The session id the far server issued, sent back on every request after the handshake.
     session: Option<String>,
@@ -70,22 +68,22 @@ struct State {
     version: Option<String>,
     /// Where a legacy SSE connection posts its messages.
     endpoint: Option<Url>,
-    /// The socket under a stream, so [`close`](Inner::close) can wake a blocked read.
+    /// The socket under a stream, so [`close`](Remote::close) can wake a blocked read.
     push: Option<TcpStream>,
     events: Option<TcpStream>,
     /// The last event id seen on the push stream, so a reconnect can resume where it stopped.
     last_event: Option<String>,
-    /// Whether the push stream has already been started for this connection.
+    /// Whether the push stream has already been started.
     pushing: bool,
     /// Why the legacy stream can carry no more replies, once it has ended.
     sse_dead: Option<String>,
-    /// Set by [`close`](Inner::close), so a reconnecting loop stops promptly.
+    /// Set by [`close`](Remote::close), so a reconnecting loop stops promptly.
     closed: bool,
 }
 
 /// Why a message did not leave a reply.
 enum Refusal {
-    /// The server answered 404 or 405 to a POST: it may be one of the older SSE servers.
+    /// The server answered 404 or 405: it does not speak the transport that was tried.
     NotImplemented(String),
     Failed(String),
 }
@@ -104,67 +102,42 @@ impl From<Refusal> for String {
     }
 }
 
-struct Inner {
-    server: Server,
+impl From<String> for Refusal {
+    fn from(why: String) -> Refusal {
+        Refusal::Failed(why)
+    }
+}
+
+/// The far server, shared by the threads of the messages in flight.
+pub struct Remote {
+    target: Target,
     url: Url,
-    peer: Peer,
+    out: Out,
     state: Mutex<State>,
     /// Held while the legacy event stream is being opened, so two messages that arrive together
     /// cannot open two of them and leave one reader with no way to be stopped.
     opening: Mutex<()>,
 }
 
-/// The far end a pipe door builds. The connection loop shares it between the threads of the messages
-/// it is carrying, so the state is behind an `Arc` and a mutex.
-pub struct Remote {
-    inner: Arc<Inner>,
-}
-
-impl PipeEnd for Remote {
-    fn send(&self, message: &Value, line: &[u8]) -> Result<(), String> {
-        self.inner.send(message, line)
-    }
-
-    fn close(&self) {
-        self.inner.close();
-    }
-}
-
-/// Build one far end for one connection to a server door.
-pub fn connect(door: Option<&'static str>, peer: Peer) -> Result<Box<dyn PipeEnd>, String> {
-    let name = door.ok_or("a pipe door needs a server name")?;
-    let setup = config::setup()?;
-    let server = setup
-        .servers
-        .into_iter()
-        .find(|server| server.name == name)
-        .ok_or_else(|| {
-            format!(
-                "no remote server named `{name}` is configured; add it on the admin door and run \
-                 `cargo xtask install remote`"
-            )
-        })?;
-    let url = server.parsed()?;
-    let mode = match server.transport {
-        Transport::Auto => None,
-        Transport::Http => Some(Mode::Http),
-        Transport::Sse => Some(Mode::Sse),
-    };
-    Ok(Box::new(Remote {
-        inner: Arc::new(Inner {
-            server,
-            url,
-            peer,
+impl Remote {
+    pub fn new(target: Target, out: Out) -> Arc<Remote> {
+        let mode = match target.transport {
+            Transport::HttpOnly => Some(Mode::Http),
+            Transport::SseOnly => Some(Mode::Sse),
+            Transport::HttpFirst | Transport::SseFirst => None,
+        };
+        Arc::new(Remote {
+            url: target.url.clone(),
+            target,
+            out,
             state: Mutex::new(State {
                 mode,
                 ..State::default()
             }),
             opening: Mutex::new(()),
-        }),
-    }))
-}
+        })
+    }
 
-impl Inner {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state
             .lock()
@@ -172,14 +145,14 @@ impl Inner {
     }
 
     /// Get a token to send again after a 401, refreshed or from a new sign-in. The sign-in stops
-    /// waiting when the local client leaves.
+    /// waiting when the agent stops reading.
     fn reauthorize(&self, used: Option<&str>, challenge: Option<&str>) -> Result<(), String> {
-        let stop = || !self.peer.alive();
-        oauth::after_refusal(&self.server, used, challenge, &stop).map(|_| ())
+        let stop = || !self.out.alive();
+        oauth::after_refusal(&self.target, used, challenge, &stop).map(|_| ())
     }
 
-    /// Forward one message, choosing the transport on the first one when the server is on `auto`.
-    fn send(self: &Arc<Self>, message: &Value, line: &[u8]) -> Result<(), String> {
+    /// Forward one message, choosing the transport on the first one under a `-first` strategy.
+    pub fn send(self: &Arc<Self>, message: &Value, line: &[u8]) -> Result<(), String> {
         let method = message.get("method").and_then(Value::as_str).unwrap_or("");
         // A handshake starts a fresh session. The old id must not travel with it, or a server that
         // kept the old one would answer for a conversation the client has just restarted.
@@ -195,9 +168,9 @@ impl Inner {
                 .post_http(message, line, false)
                 .map_err(Refusal::message)?,
             Some(Mode::Sse) => {
-                // A server set to `sse` has no stream yet on its first message. `open_sse` returns
-                // at once when the stream is already open.
-                self.open_sse()?;
+                // The stream is opened by the first message. `open_sse` returns at once when it is
+                // already open.
+                self.open_sse().map_err(Refusal::message)?;
                 self.post_sse(line, false)?
             }
             None => self.first(message, line)?,
@@ -209,31 +182,46 @@ impl Inner {
         Ok(())
     }
 
-    /// The first message on an `auto` server: try the newer transport, and fall back when the server
-    /// says it does not take a POST here.
+    /// The first message under a `-first` strategy: try one transport, and fall back to the other
+    /// when the server answers 404 or 405, which is the check the npm package makes.
     fn first(self: &Arc<Self>, message: &Value, line: &[u8]) -> Result<(), String> {
-        match self.post_http(message, line, false) {
-            Ok(()) => {
-                self.lock().mode = Some(Mode::Http);
-                Ok(())
-            }
-            Err(Refusal::NotImplemented(why)) => {
-                // mcp-remote calls this `http-first`, and it is the same check: a server that answers
-                // 404 or 405 to the POST is one that only speaks the older pair.
-                match self.open_sse() {
-                    Ok(()) => {
-                        self.lock().mode = Some(Mode::Sse);
-                        self.post_sse(line, false)
-                    }
-                    Err(sse) => Err(format!(
-                        "`{}` answered a POST with 404 or 405 ({why}), and the SSE fallback failed: \
-                         {sse}",
-                        self.server.name
-                    )),
-                }
-            }
-            Err(failure) => Err(failure.message()),
-        }
+        let sse_first = self.target.transport == Transport::SseFirst;
+        let tried = match sse_first {
+            true => self.via_sse(line),
+            false => self.via_http(message, line),
+        };
+        let why = match tried {
+            Err(Refusal::NotImplemented(why)) => why,
+            other => return other.map_err(Refusal::message),
+        };
+        let fallback = match sse_first {
+            true => self.via_http(message, line),
+            false => self.via_sse(line),
+        };
+        let (one, two) = match sse_first {
+            true => ("SSE", "Streamable HTTP"),
+            false => ("Streamable HTTP", "SSE"),
+        };
+        fallback.map_err(|e| {
+            format!(
+                "`{}` does not speak {one} ({why}), and {two} failed too: {}",
+                self.target.name,
+                e.message()
+            )
+        })
+    }
+
+    fn via_http(&self, message: &Value, line: &[u8]) -> Result<(), Refusal> {
+        self.post_http(message, line, false)?;
+        self.lock().mode = Some(Mode::Http);
+        Ok(())
+    }
+
+    fn via_sse(self: &Arc<Self>, line: &[u8]) -> Result<(), Refusal> {
+        self.open_sse()?;
+        self.lock().mode = Some(Mode::Sse);
+        self.post_sse(line, false)?;
+        Ok(())
     }
 
     // ---- Streamable HTTP --------------------------------------------------------------------------
@@ -248,15 +236,13 @@ impl Inner {
             Some("initialize") => None,
             _ => session,
         };
-        let token = oauth::access(&self.server.name).map_err(Refusal::Failed)?;
-        let mut headers = self
-            .headers(
-                "application/json, text/event-stream",
-                token.as_deref(),
-                session.as_deref(),
-                version.as_deref(),
-            )
-            .map_err(Refusal::Failed)?;
+        let token = oauth::access(&self.target).map_err(Refusal::Failed)?;
+        let mut headers = self.headers(
+            "application/json, text/event-stream",
+            token.as_deref(),
+            session.as_deref(),
+            version.as_deref(),
+        );
         headers.push(("Content-Type".to_owned(), "application/json".to_owned()));
 
         let mut client = Client::bare(&self.url).patient(ANSWER);
@@ -265,7 +251,7 @@ impl Inner {
             Err(e) => {
                 return Err(Refusal::Failed(format!(
                     "cannot send a message to `{}`: {e}",
-                    self.server.name
+                    self.target.name
                 )));
             }
         };
@@ -288,7 +274,7 @@ impl Inner {
             self.lock().session = None;
             return Err(Refusal::Failed(format!(
                 "`{}` no longer knows this session; reconnect so it can start a new one",
-                self.server.name
+                self.target.name
             )));
         }
         if matches!(status, 404 | 405) {
@@ -301,12 +287,12 @@ impl Inner {
             let body = stream.read().map_err(|e| {
                 Refusal::Failed(format!(
                     "cannot read the answer from `{}`: {e}",
-                    self.server.name
+                    self.target.name
                 ))
             })?;
             return Err(Refusal::Failed(format!(
                 "`{}` answered {status}: {}",
-                self.server.name,
+                self.target.name,
                 snippet(&body.body)
             )));
         }
@@ -319,7 +305,7 @@ impl Inner {
 
         let has_request = message.get("id").is_some() && message.get("method").is_some();
         // An accepted notification, or an accepted request with no body, says nothing to deliver.
-        // Dropping the stream closes the connection, which is how this daemon avoids holding a kept
+        // Dropping the stream closes the connection, which is how this process avoids holding a kept
         // connection it will never reuse.
         if !has_request || matches!(status, 202 | 204) {
             return Ok(());
@@ -332,7 +318,7 @@ impl Inner {
         let response = stream.read().map_err(|e| {
             Refusal::Failed(format!(
                 "cannot read the answer from `{}`: {e}",
-                self.server.name
+                self.target.name
             ))
         })?;
         let kind = response
@@ -342,7 +328,7 @@ impl Inner {
         self.deliver_body(&response.body).map_err(|why| {
             Refusal::Failed(format!(
                 "`{}` answered a {status} with `{kind}`, and {why}",
-                self.server.name
+                self.target.name
             ))
         })
     }
@@ -359,7 +345,7 @@ impl Inner {
         if retried {
             return Err(Refusal::Failed(format!(
                 "`{}` refused the new token as well",
-                self.server.name
+                self.target.name
             )));
         }
         self.reauthorize(used, challenge).map_err(Refusal::Failed)?;
@@ -379,7 +365,7 @@ impl Inner {
                 Err(e) => {
                     return Err(Refusal::Failed(format!(
                         "the event stream from `{}`: {e}",
-                        self.server.name
+                        self.target.name
                     )));
                 }
             }
@@ -389,7 +375,7 @@ impl Inner {
     // ---- the older SSE pair -----------------------------------------------------------------------
 
     /// Open the event stream and wait for the endpoint it names.
-    fn open_sse(self: &Arc<Self>) -> Result<(), String> {
+    fn open_sse(self: &Arc<Self>) -> Result<(), Refusal> {
         // One opener at a time, so two messages that start together cannot open two streams. The
         // state lock is not held across the network: `connect_sse` reads the version, which takes
         // the same lock, and the messages that arrive after the stream opens need it too.
@@ -400,7 +386,7 @@ impl Inner {
         {
             let state = self.lock();
             if let Some(why) = &state.sse_dead {
-                return Err(why.clone());
+                return Err(Refusal::Failed(why.clone()));
             }
             if state.endpoint.is_some() {
                 return Ok(());
@@ -409,7 +395,7 @@ impl Inner {
         let (stream, endpoint, early) = self.connect_sse()?;
         let handle = stream
             .handle()
-            .map_err(|e| format!("the event stream from `{}`: {e}", self.server.name))?;
+            .map_err(|e| format!("the event stream from `{}`: {e}", self.target.name))?;
         {
             let mut state = self.lock();
             state.endpoint = Some(endpoint);
@@ -428,48 +414,57 @@ impl Inner {
     ///
     /// Messages that arrive before the endpoint are returned rather than delivered, because the caller
     /// holds the connection's state lock and delivering one would ask for it again.
-    fn connect_sse(&self) -> Result<(Streamed, Url, Vec<String>), String> {
+    ///
+    /// A 404 or 405 is [`Refusal::NotImplemented`], so `sse-first` can fall back to Streamable HTTP.
+    fn connect_sse(&self) -> Result<(Streamed, Url, Vec<String>), Refusal> {
         let mut retried = false;
         loop {
-            let token = oauth::access(&self.server.name)?;
+            let token = oauth::access(&self.target)?;
             let headers = self.headers(
                 "text/event-stream",
                 token.as_deref(),
                 None,
                 self.lock().version.as_deref(),
-            )?;
+            );
             let mut client = Client::bare(&self.url).patient(OPEN);
             let mut stream = client
                 .stream("GET", &self.url, &borrowed(&headers), None)
                 .map_err(|e| {
-                    format!("cannot open an event stream to `{}`: {e}", self.server.name)
+                    format!("cannot open an event stream to `{}`: {e}", self.target.name)
                 })?;
             let status = stream.status();
             if status == 401 {
                 let challenge = stream.header("www-authenticate").map(str::to_owned);
                 drop(stream);
                 if retried {
-                    return Err(format!(
-                        "`{}` refused the new token as well",
-                        self.server.name
-                    ));
+                    return Err(
+                        format!("`{}` refused the new token as well", self.target.name).into(),
+                    );
                 }
                 self.reauthorize(token.as_deref(), challenge.as_deref())?;
                 retried = true;
                 continue;
             }
+            if matches!(status, 404 | 405) {
+                return Err(Refusal::NotImplemented(format!(
+                    "the server answered {status} to a GET at {}",
+                    self.url.text()
+                )));
+            }
             if !(200..300).contains(&status) {
                 return Err(format!(
                     "`{}` answered {status} to the event-stream request",
-                    self.server.name
-                ));
+                    self.target.name
+                )
+                .into());
             }
             if !stream.events() {
                 return Err(format!(
                     "`{}` answered the event-stream request with `{}`, not `text/event-stream`",
-                    self.server.name,
+                    self.target.name,
                     stream.header("content-type").unwrap_or("no content type")
-                ));
+                )
+                .into());
             }
 
             let mut early = Vec::new();
@@ -481,9 +476,10 @@ impl Inner {
                             if endpoint.origin() != self.url.origin() {
                                 return Err(format!(
                                     "`{}` named a message endpoint at {}, which is another server",
-                                    self.server.name,
+                                    self.target.name,
                                     endpoint.origin()
-                                ));
+                                )
+                                .into());
                             }
                             stream.quiet()?;
                             return Ok((stream, endpoint, early));
@@ -496,11 +492,14 @@ impl Inner {
                     Ok(None) => {
                         return Err(format!(
                             "the event stream from `{}` ended before it named a message endpoint",
-                            self.server.name
-                        ));
+                            self.target.name
+                        )
+                        .into());
                     }
                     Err(e) => {
-                        return Err(format!("the event stream from `{}`: {e}", self.server.name));
+                        return Err(
+                            format!("the event stream from `{}`: {e}", self.target.name).into()
+                        );
                     }
                 }
             }
@@ -518,7 +517,10 @@ impl Inner {
                 }
                 Ok(None) => break,
                 Err(e) => {
-                    eprintln!("remote: the event stream from `{}`: {e}", self.server.name);
+                    eprintln!(
+                        "mcp-remote: the event stream from `{}`: {e}",
+                        self.target.name
+                    );
                     break;
                 }
             }
@@ -529,7 +531,7 @@ impl Inner {
             state.endpoint = None;
             state.sse_dead = Some(format!(
                 "the event stream from `{}` has ended; reconnect so it can be opened again",
-                self.server.name
+                self.target.name
             ));
         }
     }
@@ -544,27 +546,27 @@ impl Inner {
             let endpoint = state
                 .endpoint
                 .clone()
-                .ok_or_else(|| format!("`{}`: the event stream is not open", self.server.name))?;
+                .ok_or_else(|| format!("`{}`: the event stream is not open", self.target.name))?;
             (endpoint, state.version.clone())
         };
-        let token = oauth::access(&self.server.name)?;
+        let token = oauth::access(&self.target)?;
         let mut headers = self.headers(
             "application/json",
             token.as_deref(),
             None,
             version.as_deref(),
-        )?;
+        );
         headers.push(("Content-Type".to_owned(), "application/json".to_owned()));
 
         let mut client = Client::bare(&endpoint).patient(ANSWER);
         let response = client
             .request_bytes("POST", &endpoint, &borrowed(&headers), Some(line))
-            .map_err(|e| format!("cannot send a message to `{}`: {e}", self.server.name))?;
+            .map_err(|e| format!("cannot send a message to `{}`: {e}", self.target.name))?;
         if response.status == 401 {
             if retried {
                 return Err(format!(
                     "`{}` refused the new token as well",
-                    self.server.name
+                    self.target.name
                 ));
             }
             self.reauthorize(token.as_deref(), response.header("www-authenticate"))?;
@@ -573,7 +575,7 @@ impl Inner {
         if !response.ok() {
             return Err(format!(
                 "`{}` answered {}: {}",
-                self.server.name,
+                self.target.name,
                 response.status,
                 snippet(&response.body)
             ));
@@ -605,7 +607,7 @@ impl Inner {
         let mut failures = 0u32;
         let mut wait = 1u64;
         loop {
-            if self.lock().closed || !self.peer.alive() {
+            if self.lock().closed || !self.out.alive() {
                 self.lock().pushing = false;
                 return;
             }
@@ -635,7 +637,7 @@ impl Inner {
             }
             let until = Instant::now() + Duration::from_secs(wait);
             while Instant::now() < until {
-                if self.lock().closed || !self.peer.alive() {
+                if self.lock().closed || !self.out.alive() {
                     self.lock().pushing = false;
                     return;
                 }
@@ -654,20 +656,16 @@ impl Inner {
                 state.last_event.clone(),
             )
         };
-        let token = match oauth::access(&self.server.name) {
+        let token = match oauth::access(&self.target) {
             Ok(token) => token,
             Err(e) => return Push::Failed(e),
         };
-        let headers = match self.headers(
+        let mut headers = self.headers(
             "text/event-stream",
             token.as_deref(),
             session.as_deref(),
             version.as_deref(),
-        ) {
-            Ok(headers) => headers,
-            Err(e) => return Push::Failed(e),
-        };
-        let mut headers = headers;
+        );
         if let Some(id) = &last_event {
             headers.push(("Last-Event-ID".to_owned(), id.clone()));
         }
@@ -678,7 +676,7 @@ impl Inner {
             Err(e) => {
                 return Push::Failed(format!(
                     "cannot open the push stream from `{}`: {e}",
-                    self.server.name
+                    self.target.name
                 ));
             }
         };
@@ -689,21 +687,21 @@ impl Inner {
             401 => {
                 return Push::Auth(format!(
                     "`{}` refused the push-stream request with 401",
-                    self.server.name
+                    self.target.name
                 ));
             }
             405 => return Push::Unsupported,
             status => {
                 return Push::Failed(format!(
                     "`{}` answered {status} to the push-stream request",
-                    self.server.name
+                    self.target.name
                 ));
             }
         }
         if !stream.events() {
             return Push::Failed(format!(
                 "`{}` answered the push-stream request with `{}`, not `text/event-stream`",
-                self.server.name,
+                self.target.name,
                 stream.header("content-type").unwrap_or("no content type")
             ));
         }
@@ -713,7 +711,7 @@ impl Inner {
         match stream.handle() {
             Ok(handle) => self.lock().push = Some(handle),
             Err(e) => {
-                return Push::Failed(format!("the push stream from `{}`: {e}", self.server.name));
+                return Push::Failed(format!("the push stream from `{}`: {e}", self.target.name));
             }
         }
 
@@ -736,7 +734,7 @@ impl Inner {
                     self.lock().push = None;
                     return Push::Failed(format!(
                         "the push stream from `{}`: {e}",
-                        self.server.name
+                        self.target.name
                     ));
                 }
             }
@@ -745,9 +743,9 @@ impl Inner {
 
     // ---- what every path shares -------------------------------------------------------------------
 
-    /// The headers one request carries: the person's own, then the ones this daemon owns.
+    /// The headers one request carries: the ones on the command line, then the ones this process owns.
     ///
-    /// A token replaces an `Authorization` the person set, which is also the order `mcp-remote` uses:
+    /// A token replaces an `Authorization` from the command line, which is also the order `mcp-remote` uses:
     /// the grant the server issued is the one that belongs on the wire.
     fn headers(
         &self,
@@ -755,8 +753,8 @@ impl Inner {
         token: Option<&str>,
         session: Option<&str>,
         version: Option<&str>,
-    ) -> Result<Vec<(String, String)>, String> {
-        let mut headers = config::headers_for(&self.server.name)?;
+    ) -> Vec<(String, String)> {
+        let mut headers = self.target.headers.clone();
         if let Some(token) = token {
             headers.retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
             headers.push(("Authorization".to_owned(), format!("Bearer {token}")));
@@ -768,7 +766,7 @@ impl Inner {
         if let Some(version) = version {
             headers.push(("MCP-Protocol-Version".to_owned(), version.to_owned()));
         }
-        Ok(headers)
+        headers
     }
 
     /// Deliver a JSON body, which is one message or a batch. `Err` is for a body that is not JSON at
@@ -794,16 +792,16 @@ impl Inner {
             Err(e) => {
                 eprintln!(
                     "remote: `{}` sent an event that is not JSON: {e}",
-                    self.server.name
+                    self.target.name
                 );
-                self.peer.alive()
+                self.out.alive()
             }
         }
     }
 
     fn deliver_value(&self, value: &Value) -> bool {
         self.watch(value);
-        self.peer.deliver(value.to_string().as_bytes())
+        self.out.deliver(value.to_string().as_bytes())
     }
 
     /// Keep the protocol version the far server agreed to, so later requests can name it.
@@ -818,17 +816,20 @@ impl Inner {
         self.lock().version = Some(version.to_owned());
     }
 
-    /// Write a problem with the push stream to the journal.
+    /// Write a problem with the push stream to standard error, which the agent keeps in its log.
     ///
-    /// Only the journal: on a pipe, the client's log level goes to the far server, so this daemon has
-    /// no level to send a log message under, and a message of its own would not be the far server's.
+    /// Not to the agent itself: the agent's log level goes to the far server, so this process has no
+    /// level to send a log message under, and a message of its own would not be the far server's.
     fn note(&self, text: &str) {
-        eprintln!("remote: `{}`: {text}", self.server.name);
+        eprintln!("mcp-remote: `{}`: {text}", self.target.name);
     }
 
-    /// The local connection has closed. Wake every blocked read, so no thread stays behind, and end
-    /// the far server's session.
-    fn close(self: &Arc<Self>) {
+    /// The agent has closed its input, and every message in flight has been answered. Wake every
+    /// blocked read, so no thread stays behind, and end the far server's session.
+    ///
+    /// The DELETE is sent before this returns, because the process exits next and a thread would not
+    /// outlive it. A server may answer 405, which means it ends sessions itself.
+    pub fn close(&self) {
         let session = {
             let mut state = self.lock();
             state.closed = true;
@@ -843,28 +844,22 @@ impl Inner {
                 _ => None,
             }
         };
-        // The DELETE runs on its own thread, so a slow server cannot hold up the connection loop.
-        // A server may answer 405, which means it ends sessions itself; nothing waits for the answer.
-        if let Some((id, version)) = session {
-            let inner = Arc::clone(self);
-            std::thread::spawn(move || {
-                let token = oauth::access(&inner.server.name).ok().flatten();
-                let Ok(headers) = inner.headers(
-                    "application/json",
-                    token.as_deref(),
-                    Some(&id),
-                    version.as_deref(),
-                ) else {
-                    return;
-                };
-                let _ = Client::bare(&inner.url).patient(END).request_bytes(
-                    "DELETE",
-                    &inner.url,
-                    &borrowed(&headers),
-                    None,
-                );
-            });
-        }
+        let Some((id, version)) = session else {
+            return;
+        };
+        let token = oauth::access(&self.target).ok().flatten();
+        let headers = self.headers(
+            "application/json",
+            token.as_deref(),
+            Some(&id),
+            version.as_deref(),
+        );
+        let _ = Client::bare(&self.url).patient(END).request_bytes(
+            "DELETE",
+            &self.url,
+            &borrowed(&headers),
+            None,
+        );
     }
 }
 

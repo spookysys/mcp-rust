@@ -1,0 +1,14 @@
+[package]
+name = "mcp-remote"
+description = "Connect an agent that speaks only stdio to a remote MCP server: a port of the mcp-remote npm package."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+# `mcp` for the keyring and the lock helpers, not for its protocol: the messages pass through unread.
+mcp = { workspace = true }
+# `tls` because the servers this reaches are on the internet.
+net = { workspace = true, features = ["tls"] }
+serde_json = { workspace = true }
