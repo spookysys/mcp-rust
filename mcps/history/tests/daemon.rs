@@ -81,8 +81,11 @@ fn spawn(wipe: bool, before: impl FnOnce()) -> Alone {
     let bin = root.join("bin");
     std::fs::create_dir_all(&bin).expect("a bin directory");
     let stand_in = bin.join("opencode");
-    std::fs::write(&stand_in, "#!/bin/sh\necho \"$@\" >> \"$HOME/opencode-calls\"\n")
-        .expect("the stand-in");
+    std::fs::write(
+        &stand_in,
+        "#!/bin/sh\necho \"$@\" >> \"$HOME/opencode-calls\"\n",
+    )
+    .expect("the stand-in");
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755))
         .expect("the stand-in");
@@ -568,7 +571,11 @@ fn nothing_to_read() {
     }
     let dir = scratch().join("config/mcp-history");
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("clients.json"), json!({ "clients": clients }).to_string()).unwrap();
+    std::fs::write(
+        dir.join("clients.json"),
+        json!({ "clients": clients }).to_string(),
+    )
+    .unwrap();
 }
 
 /// A search reads what the index has not caught up with, so an index with nothing in it is no
@@ -1150,7 +1157,10 @@ fn an_older_index_is_moved_and_kept() {
     indexed(&mut conn);
 
     assert!(data.is_file(), "the index is in the data directory");
-    assert!(!cache.exists(), "the old index is still in the cache directory");
+    assert!(
+        !cache.exists(),
+        "the old index is still in the cache directory"
+    );
     let kept = hits(&mut conn, "nebulaharbor", json!({}));
     assert_eq!(kept.len(), 1, "{kept:#?}");
     assert_eq!(kept[0]["files"], "gone", "{kept:#?}");
@@ -1641,7 +1651,9 @@ fn searches_read_latest_source_while_a_refresh_write_is_blocked() {
     let mut conn = alone.connect();
     conn.open();
     indexed(&mut conn);
-    let db = rusqlite::Connection::open(scratch().join("home/.local/share/mcp-history/index.sqlite")).unwrap();
+    let db =
+        rusqlite::Connection::open(scratch().join("home/.local/share/mcp-history/index.sqlite"))
+            .unwrap();
     let mode: String = db
         .query_row("pragma journal_mode", [], |row| row.get(0))
         .unwrap();

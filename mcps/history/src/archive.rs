@@ -43,7 +43,7 @@ use mcp::{Value, json};
 
 use crate::index;
 use crate::settings;
-use crate::source::{Client, Found, files_of, file_stamp, opencode};
+use crate::source::{Client, Found, file_stamp, files_of, opencode};
 
 /// The settings file, in the settings directory beside `clients.json`.
 const FILE: &str = "archive.json";
@@ -572,7 +572,9 @@ pub fn run(report: &mut dyn FnMut(&str), cancelled: &dyn Fn() -> bool) -> Tally 
                 remember(&tally, "Stopped at your request.");
                 return tally;
             }
-            if client == Client::Agy && open.contains(&due.store.join(format!("{}.db", due.found.id))) {
+            if client == Client::Agy
+                && open.contains(&due.store.join(format!("{}.db", due.found.id)))
+            {
                 continue;
             }
             match move_one(&settings, &due) {
@@ -635,8 +637,11 @@ fn move_one(settings: &Settings, due: &Due) -> Result<bool, String> {
             return Ok(false);
         }
         remove(client, &unit)?;
-        let keys: Vec<(String, String)> =
-            unit.ids.iter().map(|id| (client.name().to_owned(), id.clone())).collect();
+        let keys: Vec<(String, String)> = unit
+            .ids
+            .iter()
+            .map(|id| (client.name().to_owned(), id.clone()))
+            .collect();
         index::set_gone(&keys, index::now())?;
         Ok(true)
     })();
@@ -661,7 +666,14 @@ fn copy_checked(from: &Path, to: &str, files: &[String]) -> Result<(), String> {
     let list = list_file(files)?;
     let from = from.to_string_lossy().into_owned();
     let listed = list.path().to_string_lossy().into_owned();
-    rclone(&["copy", &from, to, "--files-from-raw", &listed, "--no-traverse"])?;
+    rclone(&[
+        "copy",
+        &from,
+        to,
+        "--files-from-raw",
+        &listed,
+        "--no-traverse",
+    ])?;
     rclone(&["check", &from, to, "--one-way", "--files-from-raw", &listed])
         .map_err(|why| format!("the copy does not match: {why}"))?;
     Ok(())
@@ -727,9 +739,10 @@ fn recover(
             // A client with nothing archived yet has no folder, and that is not a fault.
             Err(why) if why.contains("directory not found") => continue,
             Err(why) => {
-                tally
-                    .trouble
-                    .push(format!("{}: the archive cannot be listed: {why}", client.label()));
+                tally.trouble.push(format!(
+                    "{}: the archive cannot be listed: {why}",
+                    client.label()
+                ));
                 continue;
             }
         };
@@ -766,9 +779,10 @@ fn recover(
                 }
                 tally.recovered += count;
             }
-            Err(why) => tally
-                .trouble
-                .push(format!("{}: the archive cannot be read back: {why}", client.label())),
+            Err(why) => tally.trouble.push(format!(
+                "{}: the archive cannot be read back: {why}",
+                client.label()
+            )),
         }
     }
 }
@@ -780,7 +794,9 @@ fn read_back(
     missing: &[String],
     local: &HashSet<String>,
 ) -> Result<usize, String> {
-    let incoming = mcp::xdg::cache("history")?.join("incoming").join(client.name());
+    let incoming = mcp::xdg::cache("history")?
+        .join("incoming")
+        .join(client.name());
     let _ = std::fs::remove_dir_all(&incoming);
     std::fs::create_dir_all(&incoming)
         .map_err(|e| format!("cannot make {}: {e}", incoming.display()))?;
@@ -822,7 +838,11 @@ fn read_back(
                 };
                 let read = client.messages(&store, &session)?;
                 index::put(client, &session, &read)?;
-                index::mark_archived(client.name(), std::slice::from_ref(&session.id), &files.join("\n"))?;
+                index::mark_archived(
+                    client.name(),
+                    std::slice::from_ref(&session.id),
+                    &files.join("\n"),
+                )?;
                 count += 1;
             }
         }
@@ -831,7 +851,6 @@ fn read_back(
     let _ = std::fs::remove_dir_all(&incoming);
     outcome
 }
-
 
 // ---- restoring -------------------------------------------------------------------------------------
 
@@ -873,9 +892,23 @@ pub fn restore(client: Client, id: &str) -> Result<String, String> {
     let folder = folder(&settings, client);
     let root_text = root.to_string_lossy().into_owned();
     let listed = list.path().to_string_lossy().into_owned();
-    rclone(&["copy", &folder, &root_text, "--files-from-raw", &listed, "--no-traverse"])?;
-    rclone(&["check", &folder, &root_text, "--one-way", "--files-from-raw", &listed])
-        .map_err(|why| format!("the restored copy does not match: {why}"))?;
+    rclone(&[
+        "copy",
+        &folder,
+        &root_text,
+        "--files-from-raw",
+        &listed,
+        "--no-traverse",
+    ])?;
+    rclone(&[
+        "check",
+        &folder,
+        &root_text,
+        "--one-way",
+        "--files-from-raw",
+        &listed,
+    ])
+    .map_err(|why| format!("the restored copy does not match: {why}"))?;
     index::mark_restored(client.name(), id)?;
     index::set_gone(&[(client.name().to_owned(), id.to_owned())], 0)?;
     Ok(format!(
@@ -976,8 +1009,18 @@ fn bounded(mut command: Command, limit: Duration) -> Result<String, String> {
             text
         })
     };
-    let out = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
-    let err = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let out = drain(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let err = drain(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
     let deadline = Instant::now() + limit;
     let status = loop {
         match child.try_wait() {
@@ -986,7 +1029,10 @@ fn bounded(mut command: Command, limit: Duration) -> Result<String, String> {
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("{name} took longer than {} seconds and was stopped", limit.as_secs()));
+                return Err(format!(
+                    "{name} took longer than {} seconds and was stopped",
+                    limit.as_secs()
+                ));
             }
             Err(e) => return Err(format!("cannot wait for {name}: {e}")),
         }

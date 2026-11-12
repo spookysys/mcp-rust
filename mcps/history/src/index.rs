@@ -246,8 +246,10 @@ fn connect(at: &Path) -> Result<Connection, String> {
     }
     for (column, definition) in ADDED {
         if !have.contains(*column) {
-            conn.execute_batch(&format!("alter table session add column {column} {definition}"))
-                .map_err(|e| format!("cannot add {column} to {}: {e}", at.display()))?;
+            conn.execute_batch(&format!(
+                "alter table session add column {column} {definition}"
+            ))
+            .map_err(|e| format!("cannot add {column} to {}: {e}", at.display()))?;
         }
     }
     conn.execute_batch(&format!("pragma user_version = {VERSION}"))
@@ -492,8 +494,10 @@ fn snapshot_on(at: &Path) -> Result<Connection, String> {
 fn known_on(conn: &Connection) -> Result<HashMap<(String, String), Known>, String> {
     {
         let mut query = conn
-            .prepare("select client, id, stamp, cursor, turns, title, updated, sub, restored, gone \
-             from session")
+            .prepare(
+                "select client, id, stamp, cursor, turns, title, updated, sub, restored, gone \
+             from session",
+            )
             .map_err(|e| e.to_string())?;
         let rows = query
             .query_map([], |row| {
@@ -737,7 +741,12 @@ fn keep_earlier(
     }
     let at = now();
     let earlier = format!("{id}@{at}");
-    let first = lost.iter().map(|turn| turn.1).filter(|t| *t > 0).min().unwrap_or(at);
+    let first = lost
+        .iter()
+        .map(|turn| turn.1)
+        .filter(|t| *t > 0)
+        .min()
+        .unwrap_or(at);
     let last = lost.iter().map(|turn| turn.1).max().unwrap_or(at);
     tx.execute(
         "insert or ignore into session
@@ -757,7 +766,15 @@ fn keep_earlier(
         .map_err(|e| e.to_string())?;
     for (ordinal, (role, at, sub, text)) in lost.iter().enumerate() {
         insert
-            .execute(params![text, client, earlier, ordinal as i64, role, at, sub])
+            .execute(params![
+                text,
+                client,
+                earlier,
+                ordinal as i64,
+                role,
+                at,
+                sub
+            ])
             .map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -1175,7 +1192,7 @@ fn search_expression(
     // A conversation read from a cursor and its index rows can overlap on a turn that was written
     // while the index was being read. What was just read is what is on disk, so it wins.
     let mut seen = HashSet::new();
-    hits.retain(|hit| seen.insert((hit.client.clone(), hit.session.clone(), hit.ordinal.clone())));
+    hits.retain(|hit| seen.insert((hit.client.clone(), hit.session.clone(), hit.ordinal)));
     if wanted.limit > 0 {
         hits.truncate(wanted.limit);
     }
