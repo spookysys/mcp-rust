@@ -1910,6 +1910,44 @@ fn opencode_conversations_leave_through_opencode_itself() {
     assert_eq!(rows, "Socket tuning");
 }
 
+/// Agy writes the zero time, year 1, as the last change of some conversations. That is no time, and
+/// the file's own time stands in for it, so the archive does not take a new conversation for an
+/// ancient one.
+#[test]
+fn a_zero_time_from_agy_does_not_make_a_conversation_due() {
+    let alone = daemon();
+    let mut conn = alone.connect();
+    conn.open();
+    let mut admin = alone.door("admin");
+    admin.open();
+    indexed(&mut conn);
+    let summaries = alone
+        .stores
+        .agy_dir()
+        .parent()
+        .unwrap()
+        .join("conversation_summaries.db");
+    rusqlite::Connection::open(&summaries)
+        .unwrap()
+        .execute(
+            "update conversation_summaries set last_modified_time = '0001-01-01 00:00:00+00:00'",
+            [],
+        )
+        .unwrap();
+    indexed(&mut conn);
+    archive_settings(&mut admin, &alone, json!({}));
+
+    let plan = data(&admin.tool("plan_archive", json!({})));
+    let agy = plan["clients"]
+        .as_array()
+        .expect("clients")
+        .iter()
+        .find(|client| client["client"] == "agy")
+        .expect("agy")
+        .clone();
+    assert_eq!(agy["due"], 0, "{plan:#}");
+}
+
 /// A conversation that changed in the last week stays, whatever the limits say.
 #[test]
 fn a_recent_conversation_stays_local() {

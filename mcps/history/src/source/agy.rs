@@ -81,11 +81,15 @@ pub(super) fn sessions(dir: &Path) -> Result<Vec<Found>, String> {
                 continue;
             }
             let transcript = dir.join(format!("{id}.db"));
-            match std::fs::metadata(&transcript) {
-                Ok(_) => {}
+            let file_time = match std::fs::metadata(&transcript) {
+                Ok(meta) => file_time_of(&meta),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(format!("cannot read {}: {e}", transcript.display())),
-            }
+            };
+            // Agy writes the zero time, `0001-01-01 00:00:00+00:00`, for some conversations. That is
+            // no time at all, and read as one it would make a conversation look two thousand years
+            // old to every sort and to the archive. The file's own time stands in for it.
+            let when = unix_at(&modified).filter(|t| *t > 0).unwrap_or(file_time);
             let changed = format!(
                 "{modified}:{}",
                 database_stamp(&dir.join(format!("{id}.db")))
@@ -101,8 +105,8 @@ pub(super) fn sessions(dir: &Path) -> Result<Vec<Found>, String> {
                 },
                 dir: workspace(&uris),
                 sub: !parent.is_empty() || depth > 0,
-                started: unix_at(&modified).unwrap_or(0),
-                updated: unix_at(&modified).unwrap_or(0),
+                started: when,
+                updated: when,
                 stamp: format!("{changed}:{parent}:{depth}"),
                 key: String::new(),
             });
@@ -127,10 +131,7 @@ pub(super) fn sessions(dir: &Path) -> Result<Vec<Found>, String> {
             continue;
         }
         let when = std::fs::metadata(&path)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64)
+            .map(|meta| file_time_of(&meta))
             .unwrap_or(0);
         found.push(Found {
             id: id.to_owned(),
@@ -144,6 +145,15 @@ pub(super) fn sessions(dir: &Path) -> Result<Vec<Found>, String> {
         });
     }
     Ok(found)
+}
+
+/// When a file last changed, in seconds since the epoch, or 0 when the filesystem cannot say.
+fn file_time_of(meta: &std::fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 /// The directory out of the index's `workspace_uris`, which is a JSON list of `file://` URIs.
