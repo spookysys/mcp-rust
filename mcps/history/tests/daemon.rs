@@ -1769,9 +1769,21 @@ fn an_archived_conversation_is_found_and_read_without_its_local_copy() {
     let mut admin = alone.door("admin");
     admin.open();
     indexed(&mut conn);
+    // Agy keeps a folder per conversation beside `conversations/`, with empty folders in it.
+    let brain = alone
+        .stores
+        .agy_dir()
+        .parent()
+        .expect("the Agy directory")
+        .join("brain/agy-fixture");
+    std::fs::create_dir_all(brain.join("scratch")).expect("an empty folder");
+    std::fs::create_dir_all(brain.join("logs")).expect("a folder");
+    std::fs::write(brain.join("logs/transcript.jsonl"), "{}\n").expect("a file");
+    age(&alone.stores.root);
     archive_settings(&mut admin, &alone, json!({ "on": true }));
     indexed(&mut conn);
 
+    assert!(!brain.exists(), "the conversation's folder is still there");
     let local = alone
         .stores
         .claude_dir()

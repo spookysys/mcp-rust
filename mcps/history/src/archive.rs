@@ -319,10 +319,24 @@ fn remove(client: Client, unit: &Unit) -> Result<(), String> {
     // The deepest first, so a parent is empty by the time it is tried.
     dirs.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
     for dir in dirs {
-        // A directory that still holds something is somebody else's, and stays.
-        let _ = std::fs::remove_dir(&dir);
+        remove_empty(&dir);
     }
     Ok(())
+}
+
+/// Remove `dir` when it holds only empty directories. Agy keeps empty folders such as `scratch/`
+/// in a conversation's `brain/<id>/`. No file names them, so they would stay behind and keep the
+/// conversation's folder. A directory that still holds a file is somebody else's, and stays.
+fn remove_empty(dir: &Path) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            // `file_type` does not follow a link, so a link to a directory stays.
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                remove_empty(&entry.path());
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
 }
 
 /// The Agy databases that some process holds open now. Agy keeps a conversation's database open
