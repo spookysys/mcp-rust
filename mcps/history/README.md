@@ -221,6 +221,25 @@ OpenCode's database file does not shrink when rows are deleted. SQLite reuses th
 file stops growing. History counts an OpenCode conversation by the bytes of its rows, and it never
 vacuums OpenCode's database.
 
+### Measured on Google Drive
+
+Measured on 2026-11-20 with the destination `gdrive:Backups/agent-transcripts`, on one laptop.
+
+| Move | Time | For each conversation |
+|---|---|---|
+| 33 Codex conversations, 26 MB | 8 min 40 s | 16 s |
+| 13 OpenCode conversations, 3 MB | 2 min 17 s | 10 s |
+| 30 Claude Code conversations and 1 Agy conversation, 132 MB | 11 min 40 s | 22 s |
+
+The time depends on the number of conversations, not on their size, because each move starts `rclone` twice.
+Bringing one Codex file back took 9 seconds, and one Agy conversation with 55 files took 39 seconds.
+A call can take 30 minutes before History stops it (`RCLONE_LIMIT` in `archive.rs`). That limit only ends a
+call that hangs, so the measured times do not change it.
+
+`codex exec resume <id>` resumed a restored conversation with Codex 0.167.0. The restored file was a
+compressed `rollout-*.jsonl.zst`. Agy 1.5.7 found and resumed a restored conversation with
+`agy --conversation <id>`.
+
 [ISSUES.md](ISSUES.md) lists what is not verified yet.
 
 ## Reader limits
