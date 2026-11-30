@@ -5,7 +5,7 @@
 Agy keeps a row for each conversation in its own `conversation_summaries.db`, which History does not archive.
 So Agy can list a conversation whose database left.
 
-Evidence: Agy 1.5.7 resumes a restored conversation (see "Measured on Google Drive" in `README.md`).
+Evidence: Agy 1.5.7 resumes a restored conversation (see "Measured on Google Drive" in `DESIGN.md`).
 Nobody has looked at the list in Agy's own interface while the conversation was away.
 
 To resolve this issue, open Agy while a conversation is in the archive. Check what the list shows for it,
@@ -24,7 +24,7 @@ Then test the read back with both files there.
 
 ## OpenCode can now import a conversation
 
-`README.md` and `archive::restore` say that OpenCode has no import command.
+`README.md`, `DESIGN.md`, and `archive::restore` say that OpenCode has no import command.
 OpenCode 2.2.5 has `opencode session export` and `opencode session import`, which read and write JSON.
 
 Unknown: whether `import` restores a conversation with its children, and whether `opencode --session <id>`

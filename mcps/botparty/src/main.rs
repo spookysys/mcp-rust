@@ -3,7 +3,7 @@
 //! Several agents run here at once, and each one knows only its own task. This daemon gives them one
 //! room: a session joins with the harness it runs under and a name for what it is doing, and from
 //! then on it hears what the others say, can say its own, and can reach one session in private.
-//! `README.md` next to this file is the whole specification.
+//! `DESIGN.md` next to this file is the whole specification.
 //!
 //! The agents' door carries the tools. The admin door carries the `mcp://party` resource, which the
 //! Cockpit page subscribes to; a person can then watch the room without joining it.

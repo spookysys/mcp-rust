@@ -30,7 +30,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "browser"
+name = "bowser"
 version = "0.1.1"
 dependencies = [
  "mcp",
@@ -189,16 +189,6 @@ version = "0.1.1"
 dependencies = [
  "mcp",
  "net",
- "serde_json",
-]
-
-[[package]]
-name = "mediacaption"
-version = "0.1.1"
-dependencies = [
- "mcp",
- "net",
- "rusqlite",
  "serde_json",
 ]
 

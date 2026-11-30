@@ -1,7 +1,12 @@
 # A remote bridge for these daemons
 
 This is a design, not a program. It describes a layer that lets an agent on another machine reach the
-daemons here over the internet, and it says what that layer must not become.
+daemons here over the internet, and it says what that layer must not become. No code for it exists
+in this repository.
+
+Do not confuse it with the `mcp-remote` crate, which exists and works. `mcp-remote` goes the other
+way: it connects an agent on this machine to an MCP server on another machine. The
+[README](README.md#mcp-remote) describes it. The bridge in this file is called `bridged` below.
 
 ## What it is for
 
@@ -74,23 +79,28 @@ endpoints off by a setting, and that is the default for an agent-facing deployme
 
 ## The transport on the wire
 
-MCP `2026-07-28` defines Streamable HTTP, and that is what the bridge presents:
+The bridge presents Streamable HTTP, the standard HTTP transport of MCP:
 
 - A client `POST`s one JSON-RPC message to the door's endpoint. The bridge writes it as one line to the
   socket and reads the reply line, which it returns as the HTTP response.
-- A client that wants the server's notifications (a subscription, a log record, progress) opens the
-  same endpoint with `GET`. The bridge holds that response open and streams the notifications the
-  daemon sends, as Server-Sent Events.
-- A session is a `Mcp-Session-Id` the bridge mints on the first request. It maps a session to one open
-  socket, so the daemon's notifications reach the right client. The daemon itself is stateless; the
-  session lives only in the bridge, and losing it costs a reconnect.
+- A reply that comes with notifications (a subscription, a log record, progress) is streamed on that
+  response as Server-Sent Events.
 
-The older era's transport (HTTP with an SSE stream) is a second face on the same relay. Both eras carry
-the same JSON-RPC, so the bridge does not care which daemon build is behind a socket; it only has to
-speak the transport the connecting client expects. The first version serves Streamable HTTP, which is
-what a current client uses.
+How the bridge connects a client to a socket depends on the protocol that the daemon behind the
+door was built for. We checked the two cases against the official MCP changelog on 2026-11-30.
 
-A daemon exits when idle and systemd starts it again on the next connection. The bridge treats a socket
+- **MCP `2026-07-28`** (the `--modern` build) has no `initialize` handshake, no `Mcp-Session-Id`
+  header, and no session in the protocol. Each request names its own version. The bridge mints
+  nothing: it opens a socket for a request, and keeps it open while the response streams.
+- **The `initialize` era** (the default build, `2025-11-25`) has sessions. The bridge mints a
+  `Mcp-Session-Id` on the `initialize` request and maps it to one open socket, so the daemon's
+  notifications reach the right client. A client can open the endpoint with `GET` to receive them.
+  The session lives only in the bridge, and losing it costs a reconnect.
+
+The older HTTP transport with a separate SSE endpoint is deprecated in `2026-07-28`, so the bridge
+does not serve it. The details of this section are a design and are not tested against a client.
+
+A daemon can stop, and systemd starts it again on the next connection. The bridge treats a socket
 that will not open as that: it opens a fresh connection, which activates the daemon, and retries once.
 A door whose backend is not installed answers `503`, naming the backend, rather than hanging.
 
@@ -154,7 +164,7 @@ trade `net::http` already makes on the client side. It is the first thing to bui
 
 - **The daemon is not installed.** The endpoint answers `503` and names the backend, so the client can
   say which server is missing rather than reporting a dead connection.
-- **The daemon exits between requests.** The next request opens the socket again; systemd starts the
+- **The daemon stops between requests.** The next request opens the socket again; systemd starts the
   daemon. Nothing is lost, because nothing was held.
 - **The socket drops mid-subscription.** The bridge ends the SSE stream. The client reconnects, and the
   subscription is re-opened by the client, as it would be against any server.

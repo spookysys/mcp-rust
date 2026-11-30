@@ -1,7 +1,6 @@
-//! The hash a file is addressed by.
+//! SHA-256, written as 64 lowercase hex digits, which is what `sha256sum` prints.
 //!
-//! `mcps/mediacaption` keys its table on the SHA-256 of a file's bytes, written as 64 lowercase hex
-//! digits, which is what `sha256sum` prints. The digest comes from the `ring` this crate already
+//! `mcp-remote` uses it for its OAuth sign-in. The digest comes from the `ring` this crate already
 //! builds for `rustls`, so hashing adds no dependency. It sits here because `ring` does.
 
 use std::io::Read;

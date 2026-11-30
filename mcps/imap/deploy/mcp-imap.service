@@ -18,5 +18,5 @@ Restart=on-failure
 RestartSec=2
 
 # No [Install] here on purpose: the sockets are the enabled units, not the service. The first
-# connection starts the daemon, and it may exit when idle with nothing lost. This backend does not
+# connection starts the daemon, and it then runs until it is stopped. This backend does not
 # need to keep running: it fetches when asked and receives nothing on its own.

@@ -15,7 +15,7 @@ license.workspace = true
 # settings a backend keeps between runs, and JSON is what the rest of this workspace speaks.
 serde_json = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
-# Named directly for `hash`: the SHA-256 a file is addressed by. `rustls` already builds it, so this
+# Named directly for `hash`, which is SHA-256. `rustls` already builds it, so this
 # line adds no crate to a build that has TLS, and it comes and goes with TLS.
 ring = { version = "0.17", optional = true }
 
@@ -23,7 +23,7 @@ ring = { version = "0.17", optional = true }
 default = ["tls"]
 # `http`, `hash` and `tls` are one feature, because the request writer works over `Stream`, `Stream` is
 # where the TLS is, and the hash comes from the `ring` that TLS builds. Turning it off leaves the parts
-# that reach nobody: base64, the date spellings, the zones. `mcps/browser` is the caller that wants
+# that reach nobody: base64, the date spellings, the zones. `mcps/bowser` is the caller that wants
 # those and no TLS stack: it speaks to Chrome on this machine, and building rustls for a base64
 # encoder would be a megabyte for twenty lines.
 tls = ["dep:rustls", "dep:ring"]

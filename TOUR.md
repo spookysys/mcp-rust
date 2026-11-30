@@ -19,7 +19,10 @@ Systemd starts it on the first connection. The runtime has no idle-exit timer.
 The pieces:
 
 - `mcps/libs/` (the `mcp` crate): the runtime every backend is built on.
-- `mcps/<backend>/`: the installed backends, listed in the [README](README.md#the-mcp-servers).
+- `mcps/<backend>/`: the installed backends, listed in the [README](README.md). Each
+  has a `README.md` of its own.
+- `mcp-remote/`: a stdio program that connects an agent to an MCP server on another machine. It is
+  not a daemon.
 - `net/`: TLS, HTTP/1.1, and the date and zone code the backends share. It knows nothing of MCP.
 - `mcps/examples/demo/`: the backend to copy when you want an example of every feature.
 - `mcps/examples/hello/`: the backend to copy when tools are all you need.
@@ -227,10 +230,19 @@ call.
 MCP `2026-07-28` removed the handshake. Each request now names its own version in `_meta`,
 `server/discover` reports what the server speaks, and a subscription is a request that stays open.
 
-The daemon builds either way, and you install one. We default to the older protocol because it is the
-one every client we tested can use unaided: OpenCode pins `2025-11-25`, and Claude Code 2.1.238 sends
-`initialize` unless `MCP_PROTOCOL_NEGOTIATION=auto` is set. `cargo xtask verify` re-checks that
-against the clients you have installed, which a sentence in this file cannot.
+The daemon builds either way, and you install one:
+
+```sh
+cargo xtask install            # the initialize era - every client we tested can use this
+cargo xtask install --modern   # MCP 2026-07-28
+```
+
+We default to the older protocol because it is the
+one every client we tested can use unaided. As tested on 2026-08-21, OpenCode pinned `2025-11-25`,
+and Claude Code sent `initialize` unless `MCP_PROTOCOL_NEGOTIATION=auto` was set;
+[AGENTS.md](AGENTS.md#two-protocols-two-build-targets-one-installed) has the versions.
+`cargo xtask verify` re-checks that against the clients you have installed, which a sentence in
+this file cannot.
 
 Two files, never both compiled: `rpc.rs` is the new protocol and `rpc_legacy.rs` the old one, chosen
 by the `modern` feature. Neither asks which protocol a request is using, because the build already
@@ -268,6 +280,17 @@ here and write none of our own.
   limit. Never give it `--no-shutdown`: the daemon then never sees the end, and the client waits.
 - If the daemon dies mid-call, the socket ends, `ncat` exits, stdout closes, and the client fails its
   pending calls.
+
+`ncat` is also the debug client. Everything you pipe in reaches the daemon, and everything it
+answers comes back out:
+
+```sh
+echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | ncat -U $XDG_RUNTIME_DIR/mcp-imap.sock
+```
+
+If you use `socat` for this, give it `-t60`: without it, `socat` closes the connection 0.5 seconds
+after the input ends, and a tool that takes longer loses its result. Section 13 explains why such a
+one-shot call can read `"connections": 0`.
 
 We had our own relay, `mcpcat`, for its size: 0.5 MB PSS per open connection, against 2.9 MB for
 `ncat`. We removed it, because a few megabytes cost less than a program to keep. `socat -t60` is
@@ -394,7 +417,7 @@ cargo test --workspace --features modern
 
 `cargo test` drives the daemon with a client of ours, so it cannot see what a third-party client makes
 of the bytes. The faults we have actually shipped were of that kind, and `cargo xtask verify` is what
-checks this boundary. A failed or omitted client check remains unverified; see the [current result](README.md#managing-an-installation).
+checks this boundary. A failed or omitted client check remains unverified. The check of OpenCode 2 does not work yet; [mcps/botparty/ISSUES.md](mcps/botparty/ISSUES.md) has the evidence and the steps to resolve it. Claude registrations use a temporary project and are removed afterwards, and OpenCode receives a temporary configuration file.
 
 ---
 
@@ -426,10 +449,9 @@ checks this boundary. A failed or omitted client check remains unverified; see t
 | `mcps/imap/` | mail: `imap.rs` and `smtp.rs` speak the protocols, `mail.rs` and `mime.rs` read messages, `tools.rs` and `admin.rs` are the two doors |
 | `mcps/caldav/` | calendar: `dav.rs` speaks CalDAV, `ical.rs` reads and writes iCalendar, `tools.rs` is both doors |
 | `mcps/gdrive/` | Google Drive and Sheets: `api.rs` is the nine requests, `tools.rs` is both doors |
-| `mcps/browser/` | Chrome and the apps built on it: `chrome.rs` starts and stops a program, `cdp.rs` and `ws.rs` speak the DevTools Protocol, `snapshot.rs` writes a page out, `act.rs` clicks and types, `config.rs` holds the programs and their tabs |
+| `mcps/bowser/` | Chrome and the apps built on it: `chrome.rs` starts and stops a program, `cdp.rs` and `ws.rs` speak the DevTools Protocol, `snapshot.rs` writes a page out, `act.rs` clicks and types, `config.rs` holds the programs and their tabs |
 | `mcps/botparty/` | local agent chat, connection-bound seats, and retained room events |
-| `mcps/history/` | read-only client history readers and a searchable SQLite index that keeps every conversation it read |
-| `mcps/mediacaption/` | media preparation, provider requests, and stored captions |
+| `mcps/history/` | client history readers, a searchable SQLite index that keeps every conversation it read, and the optional archive |
 | `mcps/teamup/` | Teamup calendar requests and settings |
 | `mcp-remote/` | the stdio port of the npm `mcp-remote`: `target.rs` reads the command line, `remote.rs` speaks both transports, `oauth.rs` signs in |
 | `net/src/` | `tls.rs`, `http.rs`, `date.rs`, `tz.rs`: the network and the clock, with no MCP in them |

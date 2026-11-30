@@ -19,4 +19,4 @@ Restart=on-failure
 RestartSec=2
 
 # No [Install] here on purpose: the sockets are the enabled units, not the service. The first
-# connection starts the daemon, and it may exit when idle with nothing lost.
+# connection starts the daemon, and it then runs until it is stopped.

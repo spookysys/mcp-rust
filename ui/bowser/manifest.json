@@ -1,0 +1,11 @@
+{
+  "version": "0.1.0",
+  "dashboard": {
+    "index": {
+      "label": "Bowser",
+      "order": 46,
+      "path": "index.html",
+      "keywords": [{ "matches": ["mcp", "bowser", "browser", "chrome", "web", "playwright"] }]
+    }
+  }
+}

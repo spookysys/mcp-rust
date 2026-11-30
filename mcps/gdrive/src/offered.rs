@@ -1,9 +1,9 @@
 //! The switches for the Drive tools that change something.
 //!
-//! Each switch has three positions. `off` removes its tool from the drive door: a call then answers
-//! `no such tool`, the same as for a tool that never existed. `ask` offers the tool and marks it
+//! Each switch has three positions. `hidden` removes its tool from the drive door: a call then answers
+//! `no such tool`, the same as for a tool that never existed. `enforced` offers the tool and marks it
 //! `anthropic/requiresUserInteraction`, so the client must put every call to the person; Claude Code
-//! enforces that, and other clients ignore it today. `on` offers the tool with no forced question.
+//! enforces that, and other clients ignore it today. `soft` offers the tool with no forced question.
 //! One value per action, so there is no impossible combination to guard against.
 //!
 //! The switches are settings, so they live in the config directory through [`mcp::store`]. The admin
@@ -13,16 +13,16 @@
 //!
 //! They do not start at the same position, and that is on purpose.
 //!
-//! `organising` and `trashing` start at `off`, so those tools are not on the door at all until
+//! `organising` and `trashing` start at `hidden`, so those tools are not on the door at all until
 //! somebody puts them there. Moving a file or binning it is not undone by knowing it happened: the
 //! file is fine, and the person who goes looking where they left it is not. An agent that cannot see
 //! the tool cannot reach for it, which is a better default than one that asks.
 //!
-//! `writing` starts at `ask` because it replaces a spreadsheet cell that this daemon cannot put back,
-//! but reading and writing cells is what a person sets this up for. `downloading` starts at `on` because
+//! `writing` starts at `enforced` because it replaces a spreadsheet cell that this daemon cannot put back,
+//! but reading and writing cells is what a person sets this up for. `downloading` starts at `soft` because
 //! it writes a file into a folder on this machine, never over another file, and reaches nobody; a
 //! question in front of every download is the kind people learn to click past, and that habit gets
-//! paid for at the one that matters. `uploading` starts at `ask` because it goes the other way: a file
+//! paid for at the one that matters. `uploading` starts at `enforced` because it goes the other way: a file
 //! leaves this machine and lands where the person's Drive may already be shared with others.
 
 use std::sync::Mutex;

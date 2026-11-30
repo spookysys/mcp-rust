@@ -18,7 +18,7 @@ Restart=on-failure
 RestartSec=2
 
 # No [Install] here on purpose: the sockets are the enabled units, not the service. The first
-# connection starts the daemon, and it may exit when idle with nothing lost. A backend that must keep
+# connection starts the daemon, and it then runs until it is stopped. A backend that must keep
 # running to receive, such as Signal, adds WantedBy=default.target here.
 #
 # That line is not enough on its own. `systemd --user` runs only while you have a session, so an enabled

@@ -1,13 +1,13 @@
 //! The switches for the mail tools that send mail and that move it about.
 //!
-//! Each switch has three positions. `off` removes its tools from the mail door: a call then answers
-//! `no such tool`, the same as for a tool that never existed. `ask` offers the tools and marks each
+//! Each switch has three positions. `hidden` removes its tools from the mail door: a call then answers
+//! `no such tool`, the same as for a tool that never existed. `enforced` offers the tools and marks each
 //! one `anthropic/requiresUserInteraction`, so the client must put every call to the person; Claude
-//! Code enforces that, and other clients ignore it today. `on` offers the tools with no forced
+//! Code enforces that, and other clients ignore it today. `soft` offers the tools with no forced
 //! question. One value per action, so there is no impossible combination to guard against.
 //!
 //! The switches are settings, so they live in the config directory through [`mcp::store`]. They
-//! start at `ask`. The admin door's `offer_tools` changes them, and the status card reports them
+//! start at `enforced`. The admin door's `offer_tools` changes them, and the status card reports them
 //! under the same names, so the Cockpit page shows three dropdowns with no page code.
 
 use std::sync::Mutex;

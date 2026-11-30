@@ -421,8 +421,9 @@ fn refusal(said: &Value, status: u16) -> String {
              call `test_connection` on the admin door to see."
         ),
         403 => format!(
-            "Google refused: {message}. This is usually the scope: the account was authorised for \
-             reading Drive and for Sheets, so writing a file it did not make is not allowed."
+            "Google refused: {message}. The account was authorised for Drive and for Sheets, so \
+             this is usually the file: your account does not have the permission that this \
+             action needs on it."
         ),
         404 => format!(
             "Google found nothing: {message}. A file id comes from `search_files`, and a file shared \

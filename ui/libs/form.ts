@@ -21,18 +21,9 @@ export interface Under {
     /** The one line under the panel's buttons where a button's answer goes. */
     answer: HTMLElement;
     /**
-     * The picked records do not all have the same fields, such as one kind's settings against
-     * another's: a field absent from the picked record does not apply to it, and is left out of the
-     * form. Off by default, because most panels report every field on every record, set or not - an
-     * account with no `sent_folder` still has one to fill in, and hiding it would make that
-     * permanent. A required field and a password always show, since their absence never means that.
-     */
-    sparse?: boolean;
-    /**
-     * Re-read the picked record after one of its own tools succeeds, such as `reset_kind` handing a
-     * kind back its shipped settings. A kind picked before and after a reset is the same kind, so the
-     * picker never fires its own `change`, and without this the form would go on showing what a
-     * person typed rather than what the reset just put there.
+     * Re-read the picked record after one of its own tools succeeds. The record picked before and
+     * after is the same record, so the picker never fires its own `change`, and without this the
+     * form would go on showing what a person typed rather than what the tool just put there.
      */
     refresh?: () => void;
 }
@@ -45,11 +36,6 @@ export type Shape = "folded" | "open" | "button";
  * name. Under a picker, the picker's argument is not a field: it is read from the picker on submit,
  * and the other fields start from the picked record, again on every pick. `label` is the button's
  * text when the tool's title would read wrong on a button.
- *
- * `also`, on a folded or open form, is a second tool with no field of its own beyond the picker's
- * argument, run from a plain button beside the first - `reset_kind` beside `update_kind`'s Apply,
- * because resetting is another ending for that same form, not an act on the whole record the way a
- * panel's own action buttons are.
  */
 export function toolForm(
     mcp: Mcp,
@@ -58,7 +44,6 @@ export function toolForm(
     shape: Shape = "folded",
     under?: Under,
     label?: string,
-    also?: { tool: Tool; label: string },
 ): HTMLElement {
     // A button under a panel answers on the panel's line, so the buttons' row keeps its shape.
     const answer = shape === "button" && under ? under.answer : el("p", { class: "answer" });
@@ -70,7 +55,6 @@ export function toolForm(
     const compact = shape === "button";
     const fields = el("div", compact ? { class: "inline" } : {});
     let initial: Record<string, unknown> = {};
-    // Recomputed on every pick, because `sparse` makes which fields apply depend on the record.
     let properties: [string, Schema][] = [];
     let schemas: Record<string, Schema> = {};
     const render = () => {
@@ -78,19 +62,11 @@ export function toolForm(
         // A schema arrives in name order, so it cannot say which field comes first on its own. The
         // required ones do, because a person cannot skip them; a field's own `order` decides the
         // rest where a backend cared to say.
-        properties = all
-            .filter(
-                ([name, schema]) =>
-                    !under?.sparse ||
-                    required.has(name) ||
-                    schema.format === "password" ||
-                    name in preset,
-            )
-            .sort(
-                ([a, one], [b, two]) =>
-                    Number(required.has(b)) - Number(required.has(a)) ||
-                    (one.order ?? 0) - (two.order ?? 0),
-            );
+        properties = [...all].sort(
+            ([a, one], [b, two]) =>
+                Number(required.has(b)) - Number(required.has(a)) ||
+                (one.order ?? 0) - (two.order ?? 0),
+        );
         schemas = Object.fromEntries(properties);
         initial = Object.fromEntries(
             properties.map(([name, schema]) => [name, start(schema, preset[name])]),
@@ -133,8 +109,8 @@ export function toolForm(
             mcp.call(tool.name, args)
                 .then(({ text, failed }) => {
                     say(answer, text, failed);
-                    // The picked record is the same record before and after, such as a kind before
-                    // and after `reset_kind`, so the picker fires no `change` of its own. Without
+                    // The picked record is the same record before and after, so the picker fires no
+                    // `change` of its own. Without
                     // this the form would go on showing what a person typed, not what just landed.
                     if (!failed) under?.refresh?.();
                 })
@@ -175,21 +151,6 @@ export function toolForm(
         fill(form, properties.length ? fields : null, button, under ? null : answer);
         return el("div", { class: "action", title: tool.description ?? "" }, form);
     }
-    const secondary = also
-        ? el("button", {
-              type: "button",
-              onclick: () => {
-                  const args = under ? { [under.key]: under.select.value } : {};
-                  say(answer, `${progressing(also.label)}...`, false, true);
-                  mcp.call(also.tool.name, args)
-                      .then(({ text, failed }) => {
-                          say(answer, text, failed);
-                          if (!failed) under?.refresh?.();
-                      })
-                      .catch((e) => say(answer, String(e), true));
-              },
-          }, also.label)
-        : null;
     fill(
         form,
         tool.description ? el("p", { class: "hint" }, tool.description) : null,
@@ -202,7 +163,6 @@ export function toolForm(
                 { type: "submit", class: "primary" },
                 label ?? (properties.length ? "Apply" : "Run"),
             ),
-            secondary,
         ),
         answer,
     );

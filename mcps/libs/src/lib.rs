@@ -48,7 +48,6 @@
 //! A backend reads none of this and writes the same source either way.
 
 mod feature;
-pub mod journal;
 // Exactly one dispatcher is compiled. The `modern` feature picks it, and neither dispatcher ever
 // checks the protocol at runtime, because the build has already settled it. `rpc_legacy.rs` records
 // why the older one still exists and when it can be deleted.

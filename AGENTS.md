@@ -90,20 +90,17 @@ connects to a socket directly, with no `ncat`, and by convention to the `admin` 
 - `mcps/teamup/` - calendars on Teamup, addressed by calendar key. Nothing is mirrored either. Teamup
   asks two things of every request: an API key, which is a secret in the keyring, and one calendar key
   per calendar, which is a setting because every tool call is addressed by it.
-- `mcps/browser/` - one Chrome window this machine owns, and beside it the desktop apps that are set
+- `mcps/bowser/` - one Chrome window this machine owns, and beside it the desktop apps that are set
   up, all driven over the DevTools Protocol. It is the one backend here that runs other programs,
   so it also owns their lives: see *A browser is a process* below.
-- `mcps/mediacaption/` - captions for media files: prepared with ffmpeg, asked of a multimodal model
-  at a provider, kept in SQLite by content hash, so a client can delete the file once the daemon
-  holds the caption or the promise of one. Its `README.md` is the specification.
 - `mcps/history/` - reads local agent conversations into a searchable index, which keeps every
   conversation it has read. It never writes to the source stores, except through its archive: when the person turns it on, it moves old conversations
-  to an rclone destination and removes the local copies. Its `README.md` describes supported formats,
+  to an rclone destination and removes the local copies. Its `README.md` and `DESIGN.md` describe supported formats,
   settings, refreshes, the archive, and reader limits.
 - `mcps/botparty/` - a chat room for the agent sessions on this machine: a session joins with its
   harness, its own session id when it knows it, and a name for what it works on, then hears the
   others and can reach one in private. It is the first backend that speaks to a connection outside
-  its own call, through `mcp::Peer`; its `README.md` is the specification.
+  its own call, through `mcp::Peer`; its `DESIGN.md` is the specification.
 - `mcps/<name>/` - `src/`, `deploy/` (the `.service` + `env.example`), `tests/`. Its views live in
   `ui/<name>/`.
 - `ui/` - one Bun source tree, built into one Cockpit package per MCP. A backend under `mcps/` has
@@ -272,7 +269,7 @@ with no shell, so nothing expands `$XDG_RUNTIME_DIR` either. `cargo xtask instal
 
 #### A browser is a process, and the daemon owns its life
 
-`mcps/browser` runs Chrome. `mcps/botparty` runs a native delivery helper. Both own programs that
+`mcps/bowser` runs Chrome. `mcps/botparty` runs a native delivery helper. Both own programs that
 outlive a request. The rules below are about that, and they apply to any backend that starts another
 program.
 
@@ -537,7 +534,8 @@ MCP `2026-07-28` removed the `initialize` handshake. Each request now names its 
 | `--modern` | `mcps/libs/src/rpc.rs` | Claude Code only |
 
 - **The default is the older protocol, because it is the only build a client here reaches unaided.**
-  Checked on 2026-08-21, and every version below is what was current that day.
+  As tested on 2026-08-21; every version below is what was current that day, and the date is part
+  of the evidence.
   OpenCode 1.18.19, the latest release, pins `2025-11-25`: the new protocol ships in the v2 SDK packages,
   and OpenCode uses v1. Claude Code 2.1.238 implements the new protocol, but it sends `initialize` and
   does not probe unless `MCP_PROTOCOL_NEGOTIATION=auto` is set; 2.1.237 probed by default, and the
@@ -554,8 +552,8 @@ MCP `2026-07-28` removed the `initialize` handshake. Each request now names its 
 ### Measured, not guessed
 
 Release build on one laptop, 2026-08-20. The `mcpcat` row was re-measured on 2026-08-21, before we
-removed it, and the binaries row on 2026-08-30, when `mcps/browser` arrived and
-made the TLS in `net` optional. That row is the whole argument for the `tls` feature: `browserd` speaks
+removed it, and the binaries row on 2026-08-30, when `mcps/bowser` arrived and
+made the TLS in `net` optional. That row is the whole argument for the `tls` feature: `bowserd` speaks
 to Chrome on this machine and is 1.3 MB smaller than it would be linking rustls to reach nobody. The perf test in `mcps/examples/demo/tests/daemon.rs` re-measures the round
 trip and fails if it regresses past a millisecond.
 
@@ -566,7 +564,7 @@ trip and fails if it regresses past a millisecond.
 | `ncat -U`, per open connection | **2.9 MB** PSS (7.9 MB RSS), 12 libraries |
 | the same connection through `socat -t60` | 1.3 MB PSS (4.0 MB RSS), 8 libraries |
 | the same connection through our removed `mcpcat` | 0.5 MB PSS (2.2 MB RSS) |
-| binaries | 0.66 MB a backend that reaches nobody, 1.07 MB one that speaks only to this machine, 2.2 to 2.4 MB one with TLS, 4.7 MB with TLS and SQLite compiled in (`mediacaptiond`, measured 2026-08-24) |
+| binaries | 0.66 MB a backend that reaches nobody, 1.07 MB one that speaks only to this machine, 2.2 to 2.4 MB one with TLS |
 | for comparison, an MCP server on Node or Python | 30 to 150 MB |
 
 PSS is the column to read: RSS counts shared library pages, and `ncat` links twelve of them. Those three
@@ -598,11 +596,11 @@ the keyring are in `mcp`, so a backend that talks to nobody gets those without a
 
 **Which backends link it is now written down rather than implied.** `net`'s `tls` feature is off in the
 workspace's dependency line and `mcps/caldav`, `mcps/imap`, `mcps/gdrive`, `mcps/teamup` and
-`mcp-remote` each ask for it, so adding a backend makes you decide. `mcps/browser` does not ask: it speaks to Chrome on this
+`mcp-remote` each ask for it, so adding a backend makes you decide. `mcps/bowser` does not ask: it speaks to Chrome on this
 machine and wants `b64` for the WebSocket handshake and `tz` for the times it reports. Building rustls
 for a base64 encoder would be a megabyte for twenty lines.
 
-`mcps/browser` also reaches two programs outside this workspace, and both are worth naming here. It
+`mcps/bowser` also reaches two programs outside this workspace, and both are worth naming here. It
 runs **Chrome** and speaks its DevTools Protocol, which is the whole point of it. An Electron or CEF
 app speaks it too, so `set_app` names one, an agent starts it beside the browser, and its windows
 become tabs; Firefox and LibreWolf do not, so this backend cannot drive them. And it stops a
@@ -614,20 +612,15 @@ does not build it. That is the same trade `mcp::secret` makes when it reaches th
 own command for that. A machine without it opens nothing, and the sign-in URL is on standard error,
 which the agent keeps in its log.
 
-`mcps/mediacaption` adds **`rusqlite`**, with `bundled`. The caption table is the product there: it
-is queried by state and by batch, several calls write it at once under WAL, and it is the only copy
-once a client deletes its file, so it is a database, not a JSON file rewritten on every caption.
-`bundled` compiles SQLite in, which wants the C compiler the workspace already needs for `ring`,
-keeps the daemon independent of whichever SQLite the distribution ships, and brings no `syn`. `net`
-also names **`ring`** directly, for `hash::sha256`: `rustls` already builds it, so that line adds no
-crate.
+`net` also names **`ring`** directly, for `hash::sha256`, which `mcp-remote` uses for its OAuth
+sign-in: `rustls` already builds it, so that line adds no crate.
 
-`mcps/history` adds **`rusqlite`** for two jobs, and it is the same dependency and the same crate
-version as the one above, so it adds no build. Two of the four histories it reads are SQLite files
-that belong to another program, and the search index is an FTS5 table: term lookup, bm25 ranking and
-snippets come with FTS5, and `bundled` is what builds a SQLite that has it. Writing those three by
-hand would be a worse idea than taking SQLite's word for them. Neither this daemon nor the other reads
-a table the other owns.
+`mcps/history` adds **`rusqlite`**, with `bundled`, for two jobs. Two of the four histories it reads
+are SQLite files that belong to another program, and the search index is an FTS5 table: term lookup,
+bm25 ranking and snippets come with FTS5, and `bundled` is what builds a SQLite that has it. Writing
+those three by hand would be a worse idea than taking SQLite's word for them. `bundled` compiles
+SQLite in, which wants the C compiler the workspace already needs for `ring`, keeps the daemon
+independent of whichever SQLite the distribution ships, and brings no `syn`.
 
 `mcps/history` adds **`ruzstd`** to read the Codex conversations that Codex compresses to
 `.jsonl.zst`. It is a zstd decoder written in Rust, and with `default-features = false` and `std` it

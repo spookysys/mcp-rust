@@ -24,7 +24,8 @@ usage: cargo xtask <task> [backend...] [--not backend]...
 
   install     [--no-ui] [--modern] [backend...]
                                        build, place everything, enable the sockets
-  uninstall            [backend...]    reverse it, naming every file
+  uninstall            [backend...]    reverse it, naming every file; a named backend
+                                       need not be in the tree any more
   status                               what is installed, enabled and running
   verify               [backend...]    install each build in turn and ask the real clients
 
@@ -69,7 +70,10 @@ fn main() -> ExitCode {
 
     let result = match task {
         "install" => install(&pick(named, left_out), ui, modern),
-        "uninstall" => uninstall(&pick(named, left_out)),
+        "uninstall" => match pick_installed(named, left_out) {
+            Ok(chosen) => uninstall(&chosen),
+            Err(why) => Err(why),
+        },
         // A report, so it covers the examples too when nothing is named.
         "status" => status(&if named.is_empty() {
             every_backend()
@@ -219,6 +223,32 @@ fn pick(named: &[String], left_out: &[String]) -> Vec<String> {
         .into_iter()
         .filter(|name| !left_out.contains(name))
         .collect()
+}
+
+/// The backends an uninstall acts on. A name on the command line need not be in the tree: a backend
+/// that was removed or renamed in the code can still be installed, and uninstall finds its files by
+/// the naming rule and the marker, not by its crate. The name must still be one word, because a name
+/// with a dash reads as a door of another backend and one with a slash is a path.
+fn pick_installed(named: &[String], left_out: &[String]) -> Result<Vec<String>, String> {
+    if named.is_empty() {
+        return Ok(pick(named, left_out));
+    }
+    for name in named {
+        let word = !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+        if !word {
+            return Err(format!(
+                "`{name}` is not a backend name: use lowercase letters, digits, and `_`"
+            ));
+        }
+    }
+    Ok(named
+        .iter()
+        .filter(|name| !left_out.contains(name))
+        .cloned()
+        .collect())
 }
 
 /// Which protocol a build serves. `verify` installs each in turn.
@@ -385,8 +415,8 @@ fn install(chosen: &[String], ui: bool, modern: bool) -> Result<(), String> {
         }
     }
     for name in chosen {
-        // Enable the sockets, not the service: the first connection starts the daemon, and it may exit
-        // when idle with nothing lost.
+        // Enable the sockets, not the service: the first connection starts the daemon, and it then
+        // runs until it is stopped.
         let mut args = vec!["--user".to_owned(), "enable".to_owned(), "--now".to_owned()];
         args.extend(
             serving
@@ -1486,6 +1516,21 @@ demo-admin: /usr/bin/ncat -U /run/user/1000/mcp-demo-admin.sock - ✘ Failed to 
         assert!(!check("refuses, naming our version", "refused - nope").ok());
         assert!(!check("refuses, naming our version", "connected").ok());
     }
+
+    /// A backend that left the tree can still be installed, so uninstall must take its name. The
+    /// shape check keeps a door name or a path from being read as a backend.
+    #[test]
+    fn uninstall_takes_a_backend_that_is_no_longer_in_the_tree() {
+        let named = vec!["gone_from_the_tree".to_owned(), "imap".to_owned()];
+        assert_eq!(
+            pick_installed(&named, &["imap".to_owned()]),
+            Ok(vec!["gone_from_the_tree".to_owned()])
+        );
+        for bad in ["imap-admin", "../imap", "", "Imap"] {
+            assert!(pick_installed(&[bad.to_owned()], &[]).is_err(), "{bad}");
+        }
+    }
+
     /// A backend that the workspace does not list is a backend nothing builds. The members are named
     /// one by one, because a `mcps/*` glob would try to read `mcps/examples` as a crate, and
     /// excluding that directory would take the examples inside it along. So this is the check that

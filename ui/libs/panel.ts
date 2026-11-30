@@ -34,16 +34,6 @@ export interface Records {
     update?: string;
     /** A tool for the picked record, as a button beside the picker. */
     actions?: string[];
-    /**
-     * The tool that resets the picked record to its shipped default, run from a button beside the
-     * update form's own submit button rather than up with `actions` - it is another ending for that
-     * form, not an act on the whole record the way Remove is.
-     */
-    reset?: string;
-    /** The update form hides a field the picked record does not carry; see `Under.sparse`. */
-    sparse?: boolean;
-    /** A record field shown as a one-line caption under the picker, such as what a kind takes. */
-    hint?: string;
 }
 
 /** Draw one panel. `tools` is the door's listing, and `status` what `mcp://status` reported. */
@@ -103,32 +93,14 @@ export function recordPanel(
         select,
         record: picked,
         answer,
-        sparse: spec.sparse,
         refresh,
     };
 
-    // What the picked record means, such as what a kind takes, right under the picker.
-    const hint = spec.hint ? el("p", { class: "hint" }) : null;
-    const showHint = () => {
-        if (hint) fill(hint, String(picked()[spec.hint!] ?? ""));
-    };
-    select.addEventListener("change", showHint);
-    showHint();
-
     const add = named(spec.add);
     const update = named(spec.update);
-    const reset = named(spec.reset);
     const adding = add ? toolForm(mcp, add, status, "open", undefined, `Add ${spec.key}`) : null;
     const editing = update
-        ? toolForm(
-              mcp,
-              update,
-              status,
-              "open",
-              under,
-              "Save changes",
-              reset ? { tool: reset, label: capital(reset.name.split("_")[0]) } : undefined,
-          )
+        ? toolForm(mcp, update, status, "open", under, "Save changes")
         : null;
     const buttons = el(
         "div",
@@ -157,7 +129,6 @@ export function recordPanel(
         { class: "card" },
         el("h2", {}, spec.title),
         el("div", { class: "pick" }, select, buttons),
-        hint,
         answer,
         adding,
         editing,
@@ -182,7 +153,7 @@ export function recordPanel(
 /** Every tool a panel names, which is what `page()` takes as `own`. */
 export function owned(...specs: Records[]): string[] {
     return specs.flatMap((spec) =>
-        [spec.add, spec.update, spec.reset, ...(spec.actions ?? [])].filter(
+        [spec.add, spec.update, ...(spec.actions ?? [])].filter(
             (name): name is string => !!name,
         ),
     );
