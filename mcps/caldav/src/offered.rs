@@ -14,8 +14,9 @@
 //! Cockpit page shows a dropdown each with no page code. `mcps/imap` does the same, and the two are
 //! deliberately alike: a person who has learned one has learned the other.
 //!
-//! `writing` starts at `free`, because an entry in the person's own calendar reaches nobody and can
-//! be changed back. `deleting` starts at `enforced`, because a removed entry is gone from the server.
+//! `writing` starts at `soft`: an entry in the person's own calendar reaches nobody and can be
+//! changed back, but an agent that fills a calendar without a word surprises the person. `deleting`
+//! starts at `enforced`, because a removed entry is gone from the server.
 //!
 //! `tasks` is a different kind of choice: whether this daemon serves tasks at all, for somebody who
 //! keeps a calendar here and their tasks elsewhere. It lives in the same file because forgetting the
@@ -119,7 +120,7 @@ fn from_saved(saved: &Value) -> Offered {
     };
     Offered {
         tasks: saved.get("tasks").and_then(Value::as_bool).unwrap_or(true),
-        writing: position("writing", Switch::Free),
+        writing: position("writing", Switch::Soft),
         deleting: position("deleting", Switch::Enforced),
     }
 }

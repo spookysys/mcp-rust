@@ -61,7 +61,8 @@ Without Cockpit, an agent on the admin door can call `set_server`, `set_password
 The daemon serves one account, because a person usually has one calendar server.
 
 `offer_tools` has two switches. `writing` covers the tools that add or change an entry, and it
-starts at no consent, because an entry in your own calendar reaches nobody. `deleting` covers the
+starts at soft consent. Set it to no consent if your agent may write without a question: an entry
+in your own calendar reaches nobody. `deleting` covers the
 tools that remove an entry, and it starts at enforced consent. The [main README](../../README.md#safety) explains the four positions.
 
 `offer_tasks` is on by default. Set it to off if you keep your tasks in a different place.

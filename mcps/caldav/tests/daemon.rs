@@ -133,13 +133,13 @@ fn every_tool_that_writes_to_the_server_or_destroys_asks_first_in_its_own_words(
     }
     switches.text(
         "offer_tools",
-        json!({ "writing": "free", "deleting": "enforced" }),
+        json!({ "writing": "soft", "deleting": "enforced" }),
     );
 }
 
-/// The consent wording follows the switches. A fresh daemon leaves a write free: its description and
-/// the door's instructions ask for no yes, and it carries no marker. A delete still asks. A client
-/// reads the instructions when it connects, so each position is read on a new connection.
+/// The consent wording follows the switches. A fresh daemon asks before a write, in words and with no
+/// marker, and before a delete. In `free` neither the description nor the door's instructions ask. A
+/// client reads the instructions when it connects, so each position is read on a new connection.
 #[test]
 fn the_consent_wording_is_there_only_while_the_switch_asks() {
     let daemon = daemon();
@@ -163,9 +163,9 @@ fn the_consent_wording_is_there_only_while_the_switch_asks() {
             .contains("said yes to this exact action")
     };
 
-    // The start: writing is free, deleting asks.
+    // The start: writing asks in words, with no marker, and deleting asks.
     let (create, instructions) = listed("create_event");
-    assert!(!asks(&create), "{create}");
+    assert!(asks(&create), "{create}");
     assert!(
         create["_meta"]
             .get("anthropic/requiresUserInteraction")
@@ -174,15 +174,15 @@ fn the_consent_wording_is_there_only_while_the_switch_asks() {
     );
     assert!(asks(&listed("delete_event").0));
     assert!(
-        instructions.contains("Every tool that removes something needs the person to say yes"),
+        instructions.contains("Every tool that adds, changes or removes something"),
         "{instructions}"
     );
 
-    admin.text("offer_tools", json!({ "writing": "soft" }));
+    admin.text("offer_tools", json!({ "writing": "free" }));
     let (create, instructions) = listed("create_event");
-    assert!(asks(&create), "{create}");
+    assert!(!asks(&create), "{create}");
     assert!(
-        instructions.contains("Every tool that adds, changes or removes something"),
+        instructions.contains("Every tool that removes something needs the person to say yes"),
         "{instructions}"
     );
 
@@ -215,7 +215,7 @@ fn the_consent_wording_is_there_only_while_the_switch_asks() {
 
     admin.text(
         "offer_tools",
-        json!({ "writing": "free", "deleting": "enforced" }),
+        json!({ "writing": "soft", "deleting": "enforced" }),
     );
 }
 
@@ -563,7 +563,7 @@ fn the_consent_switches_hide_the_changing_tools_or_mark_them_to_ask() {
     };
 
     let status = admin.resource(mcp::STATUS);
-    assert_eq!(status["writing"], "free", "{status}");
+    assert_eq!(status["writing"], "soft", "{status}");
     assert_eq!(status["deleting"], "enforced", "{status}");
     for asks in ["delete_event", "delete_todo"] {
         assert!(confirming(&mut calendar, asks), "{asks} does not ask");
@@ -597,7 +597,7 @@ fn the_consent_switches_hide_the_changing_tools_or_mark_them_to_ask() {
 
     admin.text(
         "offer_tools",
-        json!({ "writing": "free", "deleting": "enforced" }),
+        json!({ "writing": "soft", "deleting": "enforced" }),
     );
     assert_eq!(tool_names(&mut calendar).len(), 10);
     assert!(
