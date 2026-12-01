@@ -453,6 +453,14 @@ pub fn test_connection(_: &Ctx) -> Result<Out, String> {
     })
 }
 
+/// Change the switches for the tools that change something. The lib announces the changed tool list
+/// to the calendar door's connections on its own.
+pub fn offer_tools(ctx: &Ctx) -> Result<Out, String> {
+    let now = crate::offered::set(ctx.args)?;
+    mcp::changed(mcp::STATUS);
+    Ok(crate::offered::describe(now).into())
+}
+
 /// Forget the keys and the API secret.
 pub fn forget(_: &Ctx) -> Result<Out, String> {
     config::forget()?;

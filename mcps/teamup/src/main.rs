@@ -24,6 +24,7 @@
 
 mod api;
 mod config;
+mod offered;
 mod tools;
 
 use mcp::{Door, Hints, Mcp, Tool, Value, json};
@@ -46,21 +47,37 @@ fn uid_arg() -> Value {
     })
 }
 
-/// The rule a tool that removes something carries, as the last paragraph of its description.
+/// The rule a tool that changes a calendar carries, as the last paragraph of its description.
 ///
 /// It goes with the tool because a client puts the description in front of the model on every
 /// `tools/list`. The model meets the rule at each listing, so a long conversation cannot drift away
-/// from it. The calendar door says it again in `instructing`.
+/// from it. The calendar door says it again in its instructions. On the calendar door, both appear
+/// only while the tool's switch is `soft` or `enforced`.
 ///
-/// One yes, and only before a removal. An added or changed event reaches nobody and can be changed
-/// back: this backend writes events to the person's own calendars, it sends no invitation, and
-/// Teamup tells nobody else about a change by itself. A removed event does not go to a bin.
+/// One yes. Nothing here reaches another person: this backend writes events to the person's own
+/// calendars, it sends no invitation, and Teamup tells nobody else about a change by itself.
 const ASK_FIRST: &str = "Do not call this until the person has said yes to this exact action. Tell \
     them what it changes and how much of it, then wait for a clear yes. \"ok\" or no objection is \
     not a yes. If they say no, do not rephrase it and ask again.";
 
-/// The calendar door: reads first, then the writes, then the one that removes. A door is sorted by what
-/// each tool does to the world, and this list has nothing behind a switch, so it is fixed.
+/// One switch of `offer_tools`: a position, with the person-facing name of each beside its value.
+fn switch_arg(order: u32, description: &str) -> Value {
+    json!({
+        "type": "string",
+        "description": description,
+        "order": order,
+        "oneOf": [
+            { "const": "hidden", "title": "Disabled" },
+            { "const": "free", "title": "Enabled, no consent" },
+            { "const": "soft", "title": "Enabled, soft consent" },
+            { "const": "enforced", "title": "Enabled, enforced consent" },
+        ],
+    })
+}
+
+/// Every tool the calendar door can offer: reads first, then the writes, then the one that removes.
+/// A door is sorted by what each tool does to the world. `calendar_tools` decides which of these
+/// the door serves.
 const CALENDAR_TOOLS: &[Tool] = &[
     Tool::new(
         "list_calendars",
@@ -113,6 +130,7 @@ const CALENDAR_TOOLS: &[Tool] = &[
         },
         tools::create_event,
     )
+    .consenting(ASK_FIRST)
     .titled("Add an event")
     .doing(Hints::WRITES.networked()),
     Tool::new(
@@ -139,6 +157,7 @@ const CALENDAR_TOOLS: &[Tool] = &[
         },
         tools::update_event,
     )
+    .consenting(ASK_FIRST)
     .titled("Change an event")
     .doing(Hints::WRITES.networked()),
     Tool::new(
@@ -158,6 +177,36 @@ const CALENDAR_TOOLS: &[Tool] = &[
     .titled("Remove an event")
     .doing(Hints::DESTROYS.networked()),
 ];
+
+/// What the calendar door serves right now: the tools, minus the ones a consent switch hid. A tool
+/// carries the consent marker when its switch says `enforced`, and its consent paragraph when its
+/// switch says `soft` or `enforced`.
+///
+/// Asked for on each request, so a switch takes effect at once. Nothing here announces the change:
+/// the lib asks this again after every tool call and tells the calendar door's clients when the
+/// answer moves.
+fn calendar_tools() -> Vec<Tool> {
+    let offered = offered::offered();
+    CALENDAR_TOOLS
+        .iter()
+        .filter_map(|tool| {
+            let switch = match tool.name {
+                "create_event" | "update_event" => offered.writing,
+                "delete_event" => offered.deleting,
+                _ => offered::Switch::Soft,
+            };
+            if switch == offered::Switch::Hidden {
+                return None;
+            }
+            let mut tool = tool.clone();
+            tool.confirm = switch == offered::Switch::Enforced;
+            if !switch.asks() {
+                tool.consent = None;
+            }
+            Some(tool)
+        })
+        .collect()
+}
 
 const ADMIN_TOOLS: &[Tool] = &[
     Tool::new(
@@ -233,6 +282,35 @@ const ADMIN_TOOLS: &[Tool] = &[
     .titled("Test the connection")
     .doing(Hints::READS.networked()),
     Tool::new(
+        "offer_tools",
+        "Which of the calendar tools that change something an agent gets. `writing` covers the tools \
+         that add an event or change one. `deleting` covers the tool that removes one. Each takes \
+         one of four values.\n\n\
+         `hidden` hides the tools. An agent does not see them, and a call to one fails.\n\n\
+         `free` is no consent. The agent gets the tools, and nothing tells it to ask the person \
+         first.\n\n\
+         `soft` is soft consent. The agent gets the tools, and each tool's own description tells it \
+         to show the person what it will do and to wait for a yes. Agents usually obey that. \
+         Nothing makes them.\n\n\
+         `enforced` is enforced consent. The agent gets the tools, and each one is marked so that \
+         the client must put every call to the person, whatever the agent decides. Claude Code \
+         obeys the mark today; other clients ignore it.\n\n\
+         This tool changes only the values you give it. The tools that only read are always offered.",
+        || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "writing": switch_arg(1, "`create_event` and `update_event`. An event lands in your own calendar, and this daemon sends no invitation."),
+                    "deleting": switch_arg(2, "`delete_event`. A removed event is gone from Teamup."),
+                },
+            })
+        },
+        tools::offer_tools,
+    )
+    .titled("Active consent")
+    .doing(Hints::WRITES)
+    .grouped("Active consent"),
+    Tool::new(
         "forget",
         "Remove the calendar keys from the settings and delete the API key from the keyring. \
          Nothing on Teamup changes; this daemon simply stops knowing about the calendars. The \
@@ -246,28 +324,47 @@ const ADMIN_TOOLS: &[Tool] = &[
     .confirming(),
 ];
 
-// `described` is the line systemd shows; `instructing` is what the model is told on connecting. They
-// are different audiences, and each door says its own, because a client that arrived at the admin door
-// should not be told to begin by listing calendars it cannot reach from there.
-const DOORS: &[Door] = &[
-    Door::new(None, CALENDAR_TOOLS)
-        .described("teamup MCP - calendars on Teamup, for an agent")
-        .instructing(
-            "Calendars on Teamup, read live rather than from a local copy. Call `list_calendars` \
-             first: every other tool needs a calendar key from it, and it also reports this machine's \
-             clock and zone. Times come back as the local wall clock with its offset, such as \
-             2026-08-21T16:30:00+02:00. Write one the same way, or with a Z, or with no zone at all, \
-             which is read as local. A whole-day event has bare dates instead, such as 2026-08-21, and \
-             `end` is its last day, included: a one-day event on the 21st has `end` the same as \
-             `start`. A repeating event comes back as its instances, each id shaped \
-             `<event>-rid-<seconds>`, and one instance is changed or removed by passing that id back. \
-             `delete_event` needs the person to say yes to that exact removal first: name the event, \
-             and wait. Adding or changing an event needs no yes, because nothing on this door \
-             reaches another person. If the person says no to a call, do \
-             not rephrase it and ask again; ask them what they want instead. Do not reach this daemon \
-             by any other route, such as a script on its socket: that is the same act without the \
-             person's yes.",
+/// What a client that connects to the calendar door is told. The sentence about a yes names only
+/// the kinds of change whose switch is `soft` or `enforced`, and it is absent when neither is.
+fn calendar_instructions() -> String {
+    let offered = offered::offered();
+    let changes = match (offered.writing.asks(), offered.deleting.asks()) {
+        (true, true) => Some("adds, changes or removes"),
+        (true, false) => Some("adds or changes"),
+        (false, true) => Some("removes"),
+        (false, false) => None,
+    };
+    let consent = match changes {
+        Some(changes) => format!(
+            "Every tool that {changes} something needs the person to say yes to that exact action \
+             first: name what you are about to do, and wait. One yes is enough here, because \
+             nothing on this door reaches another person. "
         ),
+        None => String::new(),
+    };
+    format!(
+        "Calendars on Teamup, read live rather than from a local copy. Call `list_calendars` \
+         first: every other tool needs a calendar key from it, and it also reports this machine's \
+         clock and zone. Times come back as the local wall clock with its offset, such as \
+         2026-08-21T16:30:00+02:00. Write one the same way, or with a Z, or with no zone at all, \
+         which is read as local. A whole-day event has bare dates instead, such as 2026-08-21, and \
+         `end` is its last day, included: a one-day event on the 21st has `end` the same as \
+         `start`. A repeating event comes back as its instances, each id shaped \
+         `<event>-rid-<seconds>`, and one instance is changed or removed by passing that id back. \
+         {consent}If the person says no to a call, do not rephrase it and ask again; ask them what \
+         they want instead. Do not reach this daemon by any other route, such as a script on its \
+         socket: that is the same act without the person's yes."
+    )
+}
+
+// `described` is the line systemd shows; `instructing` and `asking_instructions` give what the model
+// is told on connecting. They are different audiences, and each door says its own, because a client
+// that arrived at the admin door should not be told to begin by listing calendars it cannot reach
+// from there.
+const DOORS: &[Door] = &[
+    Door::asking(None, calendar_tools)
+        .described("teamup MCP - calendars on Teamup, for an agent")
+        .asking_instructions(calendar_instructions),
     Door::new(Some("admin"), ADMIN_TOOLS)
         .described("teamup MCP - the admin door, where a person sets the API key and the calendar keys")
         .instructing(
@@ -292,7 +389,14 @@ impl Mcp for TeamupMcp {
     /// Settings only, and never a request to Teamup. A page reads this on every load and subscribes to
     /// it, so a status that connected would make an unreachable server into a page that hangs.
     fn status() -> Value {
-        config::status()
+        let mut out = config::status();
+        // Under the names `offer_tools` takes, so the Cockpit form's switches start at the truth.
+        if let Some(switches) = offered::describe(offered::offered()).as_object() {
+            for (key, value) in switches {
+                out[key] = value.clone();
+            }
+        }
+        out
     }
 }
 

@@ -21,6 +21,7 @@ The admin door, `mcp-teamup-admin.sock`, is for you and the Teamup page in Cockp
 | `set_api_key` | Store the API key in the login keyring |
 | `add_calendar`, `remove_calendar` | Add or remove one calendar key |
 | `test_connection` | Ask Teamup for the name and sub-calendars of each calendar |
+| `offer_tools` | Select which writing and deleting tools an agent gets |
 | `forget` | Remove the calendar keys and delete the API key |
 
 ## The two keys
@@ -69,6 +70,7 @@ door with your agent. The install command prints the line.
 | Data | Place |
 |---|---|
 | Calendar keys | `~/.config/mcp-teamup/setup.json` |
+| Switches | `~/.config/mcp-teamup/tools.json` |
 | API key | The login keyring, service `mcp-teamup` |
 
 A calendar key is in the settings file and not in the keyring, because each tool call uses it as the
@@ -77,9 +79,16 @@ address of the calendar. The settings directory has mode `0700`.
 An agent on the calendar door can reach only the calendars that you added. A key that arrives in a
 mail does not become usable.
 
-`delete_event` tells the agent to get one yes from you first, because Teamup has no bin. The tools
-that add or change an event do not ask. These tools have no consent switches. `forget` is marked so
-that Claude Code asks you before each call.
+`offer_tools` has two switches. `writing` covers `create_event` and `update_event`, and it starts
+at soft consent. Set it to no consent if your agent may write without a question. `deleting` covers
+`delete_event`, and it starts at enforced consent, because Teamup has no bin. The
+[main README](../../README.md#safety) explains the four positions.
+
+A tool at soft consent or enforced consent tells the agent to get one yes from you first. One yes is
+sufficient, because this server sends no invitation and Teamup tells no other person about a change.
+
+`forget` has no switch. It always tells the agent to get a yes, and it is always marked so that
+Claude Code asks you before each call.
 
 For a whole-day event, `end` is the last day, included. This is different from the `caldav` server,
 which follows iCalendar and ends on the day after.

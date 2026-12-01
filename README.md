@@ -178,8 +178,8 @@ one time. A tool that sends or deletes tells your agent, in its description, to 
 about to do and to wait for your yes. That is words, and a model can ignore words, so there are
 switches and guards enforced in code:
 
-- `imap`, `caldav`, `gdrive`, and `bowser` have an "Active consent" card on their Cockpit page,
-  with one switch for each group of tools. Each switch has four positions. **Disabled** hides those
+- `imap`, `caldav`, `gdrive`, `teamup`, and `bowser` have an "Active consent" card on their Cockpit
+  page, with one switch for each group of tools. Each switch has four positions. **Disabled** hides those
   tools from your agent. **Enabled, no consent** gives your agent the tools, and nothing tells it to
   ask you first. **Enabled, soft consent** gives your agent the tools, and each tool's
   description tells it to show you what it will do and wait for your yes; agents usually obey that,
