@@ -42,6 +42,14 @@ This installs the servers on Fedora and sets up the first one, `imap`.
 
    You also need Rust, for example from [rustup](https://rustup.rs).
 
+   What each one is for:
+
+   - `gcc` gives Rust the linker that it needs to build the servers.
+   - `nmap-ncat` is `ncat`, the relay between your agent and the socket of a server.
+   - `libsecret` is `secret-tool`, which stores your passwords in the login keyring.
+   - `cockpit` shows the settings pages.
+   - `bun` builds the settings pages from TypeScript. The servers do not use it when they run.
+
 2. Get the code and install the servers:
 
    ```sh
