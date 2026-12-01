@@ -1,4 +1,4 @@
-//! The switches for the mail tools that send mail and that move it about.
+//! The switches for the mail tools that send mail, that move it, and that delete it.
 //!
 //! Each switch has four positions. `hidden` removes its tools from the mail door: a call then answers
 //! `no such tool`, the same as for a tool that never existed. `free` offers the tools, and nothing
@@ -8,8 +8,10 @@
 //! Code enforces that, and other clients ignore it today. One value per action, so there is no
 //! impossible combination to guard against.
 //!
-//! The switches are settings, so they live in the config directory through [`mcp::store`]. They
-//! start at `enforced`, because a sent mail reaches another person and a delete removes something.
+//! The switches are settings, so they live in the config directory through [`mcp::store`].
+//! `sending` and `deleting` start at `enforced`, because a sent mail cannot be recalled and a delete
+//! removes something. `filing` starts at `soft`, because a moved message is still there, but a
+//! person who looks for it where they left it does not find it.
 //! The admin door's `offer_tools` changes them, and the status card reports them under the same
 //! names, so the Cockpit page shows a dropdown each with no page code.
 
@@ -72,9 +74,10 @@ impl Switch {
 pub struct Offered {
     /// `send`, `reply`, and `forward`. `save_draft` is always offered: it sends nothing.
     pub sending: Switch,
-    /// `delete` and `move`. One switch, because both take a message out of the folder a person
-    /// expects it in, and the trash is where `delete` puts it.
+    /// `move`. The message stays on the server, in a different folder.
     pub filing: Switch,
+    /// `delete`. It is a switch of its own, because a delete removes something and a move does not.
+    pub deleting: Switch,
 }
 
 /// The switches, once read. `None` means the file has not been read yet.
@@ -98,20 +101,24 @@ pub fn offered() -> Offered {
     read
 }
 
-/// The switches a saved value names. A key the file does not carry answers with `enforced`, because
-/// losing tools over a broken file would be a worse failure than offering them with the question
-/// forced.
+/// The switches a saved value names. A key the file does not carry answers with its default, because
+/// losing tools over a broken file would be a worse failure than offering them.
+///
+/// `deleting` was part of `filing` once. A file from that time names `filing` and not `deleting`,
+/// and its `filing` value is then the person's choice for both.
 fn from_saved(saved: &Value) -> Offered {
-    let position = |key: &str| {
+    let named = |key: &str| {
         saved
             .get(key)
             .and_then(Value::as_str)
             .and_then(|text| Switch::parse(text).ok())
-            .unwrap_or(Switch::Enforced)
     };
     Offered {
-        sending: position("sending"),
-        filing: position("filing"),
+        sending: named("sending").unwrap_or(Switch::Enforced),
+        filing: named("filing").unwrap_or(Switch::Soft),
+        deleting: named("deleting")
+            .or_else(|| named("filing"))
+            .unwrap_or(Switch::Enforced),
     }
 }
 
@@ -125,6 +132,7 @@ pub fn set(wanted: &Value) -> Result<Offered, String> {
         };
         was.sending = pick("sending", was.sending)?;
         was.filing = pick("filing", was.filing)?;
+        was.deleting = pick("deleting", was.deleting)?;
         Ok(*was)
     })
 }
@@ -149,5 +157,6 @@ pub fn describe(offered: Offered) -> Value {
     json!({
         "sending": offered.sending.name(),
         "filing": offered.filing.name(),
+        "deleting": offered.deleting.name(),
     })
 }

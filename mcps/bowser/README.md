@@ -133,7 +133,7 @@ buys, or deletes, and to get one yes from you first. An action that reaches nobo
 You can tell the agent to act without showing. The agent then keeps to the scope that you named
 and reports what it did.
 
-`offer_tools` has two switches. `acting` starts at soft consent. `scripting` starts at enforced
+`offer_tools` has two switches. `acting` starts at no consent. `scripting` starts at soft
 consent, because `evaluate` can do everything that the page can do. Set `acting` to disabled to give
 an agent a browser that it can read and not touch. The [main README](../../README.md#safety) explains the four positions.
 

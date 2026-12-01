@@ -14,11 +14,11 @@ state and answers tool calls against it.
 
 We run a daemon per user, rather than a server per agent session, because of what the state is. A mail
 account belongs to one person, and so does a calendar. Agent sessions share the same daemon.
-Systemd starts it on the first connection. The runtime has no idle-exit timer.
+Systemd starts it on the first connection. The framework has no idle-exit timer.
 
 The pieces:
 
-- `mcps/libs/` (the `mcp` crate): the runtime every backend is built on.
+- `mcps/libs/` (the `mcp` crate): the framework every backend is built on.
 - `mcps/<backend>/`: the installed backends, listed in the [README](README.md). Each
   has a `README.md` of its own.
 - `mcp-remote/`: a stdio program that connects an agent to an MCP server on another machine. It is
@@ -117,16 +117,16 @@ Two decisions shape the design:
 - **A door is not a boundary.** Everything in one uid is one user, so we never treat a door as a
   container, or as protection of the user from themselves. A door shapes what an agent is offered.
 
-The runtime has no idea what "admin" means. `Door` is a suffix and a few slices. That a door named
+The framework has no idea what "admin" means. `Door` is a suffix and a few slices. That a door named
 `admin` is where a person configures a backend is a convention, held by the backends and by
 `ui/libs/transport.ts`, and nowhere else.
 
 ---
 
-## 6. The runtime: `mcps/libs` (the `mcp` crate)
+## 6. The framework: `mcps/libs` (the `mcp` crate)
 
 The contract: a backend implements `Mcp`, declares its `Door`s, and calls `run`; everything else is
-here. When writing a backend needs more than a literal and a function, we extend the runtime rather
+here. When writing a backend needs more than a literal and a function, we extend the framework rather
 than the backend.
 
 ### The trait (`lib.rs`)
@@ -249,7 +249,7 @@ by the `modern` feature. Neither asks which protocol a request is using, because
 decided. No backend source differs between them, and the test suite passes both ways, which is the
 check. `rpc_legacy.rs` records the condition for deleting itself.
 
-### 6b. What the runtime serves
+### 6b. What the framework serves
 
 Every MCP feature both Claude Code and OpenCode act on, and nothing else: `ping`; tools, with titles,
 structured output, resource links, and behaviour hints; resources; resource templates;
@@ -262,7 +262,7 @@ them by different mechanisms, so a backend that used them could not stay identic
 builds. We also left out icons, which are in both clients' schemas and rendered by neither.
 
 A door's tools, resources and prompts may be a `const` slice or asked for on each request -
-`Door::asking` and its two partners take a function instead. The runtime asks those functions again
+`Door::asking` and its two partners take a function instead. The framework asks those functions again
 after every tool call and sends `list_changed` itself, so a backend does not have to remember to
 announce a change. Templates have no such partner because the protocol has no
 `templates/list_changed`: a template list that changed would have no way to say so.
@@ -301,7 +301,7 @@ client can open a Unix socket, the relay goes away.
 
 ## 8. The examples: `demo` and `hello`
 
-`mcps/examples/demo/src/main.rs` is one minimal example of every feature the runtime serves. Its state is a
+`mcps/examples/demo/src/main.rs` is one minimal example of every feature the framework serves. Its state is a
 notebook, a `Mutex<Vec<String>>`, kept trivial so the storage does not distract from the features.
 What each part shows:
 
@@ -321,7 +321,7 @@ What each part shows:
 feature. `greet` and `uptime` are on the bare door, `set_greeting` on the admin door. The two doors
 share one daemon and one `Mutex<String>`, so what a person sets on `mcp-hello-admin.sock` is what an
 agent on `mcp-hello.sock` reads next. `hello` declares no resource, template, prompt, `status` field,
-or instructions, because the runtime has a default for each. `mcp://status` is served anyway, because
+or instructions, because the framework has a default for each. `mcp://status` is served anyway, because
 every door gets it. Its tests assert exactly that: the lists a client asks for come back empty, not as
 an error.
 

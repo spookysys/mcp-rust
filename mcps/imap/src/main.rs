@@ -133,8 +133,8 @@ const ASK_BEFORE_SENDING: &str = "STOP. This leaves the machine and cannot be re
 /// The rule every tool that deletes or files mail carries. One yes, to this exact action.
 ///
 /// It is shorter than [`ASK_BEFORE_SENDING`] because nothing leaves the machine and the trash
-/// usually holds what went. On the mail door it appears only while the `filing` switch is `soft` or
-/// `enforced`. The sweeps on the admin door always carry it.
+/// usually holds what went. On the mail door it appears only while the tool's switch, `filing` or
+/// `deleting`, is `soft` or `enforced`. The sweeps on the admin door always carry it.
 const ASK_FIRST: &str = "Do not call this until the person has said yes to this exact action. Tell \
     them what it changes and how much of it, then wait for a clear yes. \"ok\" or no objection is \
     not a yes. If they say no, do not rephrase it and ask again.";
@@ -620,7 +620,8 @@ const ADMIN_TOOLS: &[Tool] = &[
     Tool::new(
         "offer_tools",
         "Which mail tools an agent gets. `sending` covers the tools that send mail. `filing` covers \
-         the tools that delete a message or move it. Each takes one of four values.\n\n\
+         the tool that moves a message. `deleting` covers the tool that deletes one. Each takes \
+         one of four values.\n\n\
          `hidden` hides the tools. An agent does not see them, and a call to one fails.\n\n\
          `free` is no consent. The agent gets the tools, and nothing tells it to ask the person \
          first.\n\n\
@@ -636,7 +637,8 @@ const ADMIN_TOOLS: &[Tool] = &[
                 "type": "object",
                 "properties": {
                     "sending": switch_arg(1, "`send`, `reply`, and `forward`. A sent mail cannot be recalled. `save_draft` is always available, because it sends nothing."),
-                    "filing": switch_arg(2, "`delete` and `move`. A delete goes to the trash where the server has one."),
+                    "filing": switch_arg(2, "`move`. The message stays on the server, in a different folder."),
+                    "deleting": switch_arg(3, "`delete`. A delete goes to the trash where the server has one."),
                 },
             })
         },
@@ -775,7 +777,8 @@ fn mail_tools() -> Vec<Tool> {
         .filter_map(|tool| {
             let switch = match tool.name {
                 "send" | "reply" | "forward" => offered.sending,
-                "delete" | "move" => offered.filing,
+                "move" => offered.filing,
+                "delete" => offered.deleting,
                 _ => offered::Switch::Soft,
             };
             if switch == offered::Switch::Hidden {

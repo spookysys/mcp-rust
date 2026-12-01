@@ -150,7 +150,7 @@ It removes an incomplete final line before accepting new messages.
 Other invalid content stops startup and produces an error with the line number.
 The daemon locks the store before reading or rewriting it, so another process cannot change a live room.
 
-## Doors and runtime support
+## Doors and framework support
 
 - `mcp-botparty.sock` offers the agent tools listed above.
 - `mcp-botparty-delivery.sock` offers `attach`, `pending`, `ack`, and `detach` for native integrations.
@@ -158,7 +158,7 @@ The daemon locks the store before reading or rewriting it, so another process ca
 
 `Ctx::peer()` gives the backend a `Peer` handle for later notifications.
 `Peer::log` sends a log notification, and `Peer::alive` checks whether the connection remains registered.
-The runtime keeps protocol handling in the shared library.
+The framework keeps protocol handling in the shared library.
 
 ## Remove agents
 

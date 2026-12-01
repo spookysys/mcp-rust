@@ -76,7 +76,8 @@ fn failure(reply: &mcp::Value) -> String {
 /// The drive door serves the file and spreadsheet tools, reads before writes, and `authorise` last.
 ///
 /// The order is the requirement, not decoration: a door is sorted by what each tool does to the world,
-/// so the reads come first, the two transfers next, and the write that changes a spreadsheet last.
+/// so the reads come first, the two transfers next, then the write that changes a spreadsheet, then
+/// the tools that organise files and the two for the bin.
 /// `authorise` ends the list because a token that has lapsed stops everything above it, and the agent
 /// holding that failure is the one who can open the address.
 #[test]
@@ -94,6 +95,11 @@ fn the_drive_door_lists_its_tools_with_the_reads_before_the_writes() {
             "download_file",
             "upload_file",
             "update_cell",
+            "create_folder",
+            "rename_file",
+            "move_file",
+            "restore_file",
+            "trash_file",
             "authorise"
         ]
     );
@@ -165,11 +171,11 @@ fn the_tools_that_change_something_can_be_hidden_forced_or_offered_plainly() {
             .map(|tool| tool["_meta"]["anthropic/requiresUserInteraction"].clone())
     };
 
-    // The defaults, which differ on purpose: writing a cell cannot be undone and an upload leaves this
-    // machine, so both ask; a download reaches nobody, so it does not.
+    // The defaults, which differ on purpose: writing a cell cannot be undone, so the client must ask.
+    // An upload and a download ask in words only.
     assert_eq!(marked(&mut drive, "update_cell"), Some(json!(true)));
     assert_eq!(marked(&mut drive, "download_file"), Some(mcp::Value::Null));
-    assert_eq!(marked(&mut drive, "upload_file"), Some(json!(true)));
+    assert_eq!(marked(&mut drive, "upload_file"), Some(mcp::Value::Null));
 
     // Off takes the tool away entirely, so an agent does not see it and cannot call it.
     admin.tool(
@@ -217,17 +223,16 @@ fn the_tools_that_change_something_can_be_hidden_forced_or_offered_plainly() {
 
     admin.tool(
         "offer_tools",
-        json!({ "writing": "enforced", "downloading": "free" }),
+        json!({ "writing": "enforced", "downloading": "soft" }),
     );
 }
 
 /// The tools that move or bin a file are not on the door until somebody puts them there.
 ///
-/// Off rather than ask, because moving a file or binning it is not undone by knowing it happened:
-/// the file is fine, and the person who goes looking where they left it is not. A tool an agent
-/// cannot see is one it cannot reach for.
+/// Moving and binning are offered from the start, and a person can take them off the door. A tool an
+/// agent cannot see is one it cannot reach for.
 #[test]
-fn moving_and_binning_are_not_offered_until_they_are_switched_on() {
+fn moving_and_binning_can_be_taken_off_the_door_and_put_back() {
     let daemon = daemon();
     let mut drive = daemon.connect();
     drive.open();
@@ -242,18 +247,8 @@ fn moving_and_binning_are_not_offered_until_they_are_switched_on() {
             .collect()
     };
 
+    // Every tool is there from the start.
     let start = offered(&mut drive);
-    for hidden in [
-        "trash_file",
-        "restore_file",
-        "move_file",
-        "rename_file",
-        "create_folder",
-    ] {
-        assert!(!start.contains(&hidden.to_owned()), "{hidden}: {start:?}");
-    }
-    // The reads, the three tools a person sets this up for, and the way back from a lapsed token are
-    // there from the start.
     for there in [
         "search_files",
         "read_file",
@@ -261,8 +256,28 @@ fn moving_and_binning_are_not_offered_until_they_are_switched_on() {
         "upload_file",
         "update_cell",
         "authorise",
+        "trash_file",
+        "restore_file",
+        "move_file",
+        "rename_file",
+        "create_folder",
     ] {
         assert!(start.contains(&there.to_owned()), "{there}: {start:?}");
+    }
+
+    admin.tool(
+        "offer_tools",
+        json!({ "trashing": "hidden", "organising": "hidden" }),
+    );
+    let left = offered(&mut drive);
+    for hidden in [
+        "trash_file",
+        "restore_file",
+        "move_file",
+        "rename_file",
+        "create_folder",
+    ] {
+        assert!(!left.contains(&hidden.to_owned()), "{hidden}: {left:?}");
     }
     assert_eq!(
         drive.tool("trash_file", json!({ "file_id": "x" }))["error"]["message"],
@@ -288,8 +303,8 @@ fn moving_and_binning_are_not_offered_until_they_are_switched_on() {
         assert!(now.contains(&there.to_owned()), "{there}: {now:?}");
     }
 
-    // Binning went on at `ask`, so the client must put every call to the person; organising went on
-    // plainly, so it is offered with the question left to the tool's own description.
+    // Binning is at `enforced`, so the client must put every call to the person. Organising is at
+    // `soft`, so it is offered with the question left to the tool's own description.
     let marked = |conn: &mut Conn, name: &str| {
         conn.list_all("tools/list", "tools")
             .iter()
@@ -298,11 +313,6 @@ fn moving_and_binning_are_not_offered_until_they_are_switched_on() {
     };
     assert_eq!(marked(&mut drive, "trash_file"), Some(json!(true)));
     assert_eq!(marked(&mut drive, "move_file"), Some(mcp::Value::Null));
-
-    admin.tool(
-        "offer_tools",
-        json!({ "trashing": "hidden", "organising": "hidden" }),
-    );
 }
 
 /// Every tool behind an Active consent switch carries the consent rule in its own description.
@@ -389,7 +399,7 @@ fn every_tool_behind_a_consent_switch_says_to_ask_first() {
 
     admin.tool(
         "offer_tools",
-        json!({ "trashing": "hidden", "organising": "hidden", "downloading": "free", "writing": "enforced", "uploading": "enforced" }),
+        json!({ "trashing": "enforced", "organising": "soft", "downloading": "soft", "writing": "enforced", "uploading": "soft" }),
     );
 }
 

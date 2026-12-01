@@ -15,15 +15,16 @@
 //!
 //! They do not start at the same position, and that is on purpose.
 //!
-//! `organising` and `trashing` start at `hidden`, so those tools are not on the door at all until
-//! somebody puts them there. Moving a file or binning it is not undone by knowing it happened: the
-//! file is fine, and the person who goes looking where they left it is not. An agent that cannot see
-//! the tool cannot reach for it, which is a better default than one that asks.
+//! The rule: a tool that removes something starts at `enforced`, and a tool that other people may
+//! see, or that can make a mess in the person's files, starts at `soft`. In doubt, `enforced`.
 //!
-//! `writing` starts at `enforced` because it replaces a spreadsheet cell that this daemon cannot put back,
-//! but reading and writing cells is what a person sets this up for. `downloading` starts at `free` because
-//! it writes a file into a folder on this machine, never over another file, and reaches nobody. `uploading` starts at `enforced` because it goes the other way: a file
-//! leaves this machine and lands where the person's Drive may already be shared with others.
+//! `trashing` starts at `enforced`, because it takes a file away. `writing` starts at `enforced`,
+//! because it replaces a spreadsheet cell and this daemon cannot put the old value back.
+//!
+//! `organising` starts at `soft`. Moving or renaming a file harms nothing, but the person who goes
+//! looking where they left it does not find it. `uploading` starts at `soft`, because a file leaves
+//! this machine and lands where the person's Drive may already be shared with others. `downloading`
+//! starts at `soft` too: it writes a file into a folder on this machine, never over another file.
 
 use std::sync::Mutex;
 
@@ -129,10 +130,10 @@ fn from_saved(saved: &Value) -> Offered {
     };
     Offered {
         writing: position("writing", Switch::Enforced),
-        organising: position("organising", Switch::Hidden),
-        trashing: position("trashing", Switch::Hidden),
-        downloading: position("downloading", Switch::Free),
-        uploading: position("uploading", Switch::Enforced),
+        organising: position("organising", Switch::Soft),
+        trashing: position("trashing", Switch::Enforced),
+        downloading: position("downloading", Switch::Soft),
+        uploading: position("uploading", Switch::Soft),
     }
 }
 

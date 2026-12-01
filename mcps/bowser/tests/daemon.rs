@@ -218,7 +218,7 @@ fn the_acting_tools_can_be_taken_off_the_page_door_and_put_back() {
 
     admin.text(
         "offer_tools",
-        json!({ "acting": "soft", "scripting": "enforced" }),
+        json!({ "acting": "free", "scripting": "soft" }),
     );
     assert_eq!(tool_names(&mut page).len(), all);
 }
@@ -233,8 +233,8 @@ fn the_status_card_answers_without_starting_a_browser() {
 
     let status = admin.resource(mcp::STATUS);
     assert_eq!(status["running"], false, "{status}");
-    assert_eq!(status["acting"], "soft", "{status}");
-    assert_eq!(status["scripting"], "enforced", "{status}");
+    assert_eq!(status["acting"], "free", "{status}");
+    assert_eq!(status["scripting"], "soft", "{status}");
     assert_eq!(status["width"], 1280, "{status}");
 }
 
@@ -293,7 +293,11 @@ fn the_tools_that_can_reach_somebody_carry_the_consent_rule_while_the_switch_ask
         "console_messages",
     ];
 
-    // A fresh daemon: `acting` is `soft` and `scripting` is `enforced`, so both ask.
+    // Both switches ask: `acting` at `soft` and `scripting` at `enforced`.
+    admin.text(
+        "offer_tools",
+        json!({ "acting": "soft", "scripting": "enforced" }),
+    );
     let (tools, instructions) = listed();
     for name in reaching {
         let text = described(&tools, name);
@@ -354,13 +358,13 @@ fn the_tools_that_can_reach_somebody_carry_the_consent_rule_while_the_switch_ask
 
     admin.text(
         "offer_tools",
-        json!({ "acting": "soft", "scripting": "enforced" }),
+        json!({ "acting": "free", "scripting": "soft" }),
     );
 }
 
-/// `evaluate` runs whatever it is given as the signed-in person, so a fresh daemon tells the client to
-/// put every call to them. A click is marked in its description and not here, because a browser where
-/// every click needs a dialog is a browser nobody drives. The switches on the admin door move both:
+/// A fresh daemon marks no tool, because a browser where every call needs a dialog is a browser nobody
+/// drives. `evaluate` runs whatever it is given as the signed-in person, so a careful person sets
+/// `scripting` to `enforced`, and the client then puts every call to them. The switches move both:
 /// `Tool::confirming` is the half a client enforces, where the description is the half a model reads.
 #[test]
 fn the_consent_switches_put_the_ask_marker_on_and_take_it_off() {
@@ -377,6 +381,14 @@ fn the_consent_switches_put_the_ask_marker_on_and_take_it_off() {
             .get("anthropic/requiresUserInteraction")
             .cloned()
     };
+    // A fresh daemon marks nothing: `acting` is `free` and `scripting` is `soft`.
+    assert_eq!(marked(&mut page, "evaluate"), None);
+    assert_eq!(marked(&mut page, "click"), None);
+
+    admin.text(
+        "offer_tools",
+        json!({ "acting": "soft", "scripting": "enforced" }),
+    );
     assert_eq!(marked(&mut page, "evaluate"), Some(json!(true)));
     assert_eq!(marked(&mut page, "click"), None);
     assert_eq!(marked(&mut page, "snapshot"), None);
@@ -391,9 +403,9 @@ fn the_consent_switches_put_the_ask_marker_on_and_take_it_off() {
 
     admin.text(
         "offer_tools",
-        json!({ "acting": "soft", "scripting": "enforced" }),
+        json!({ "acting": "free", "scripting": "soft" }),
     );
-    assert_eq!(marked(&mut page, "evaluate"), Some(json!(true)));
+    assert_eq!(marked(&mut page, "evaluate"), None);
     assert_eq!(marked(&mut page, "click"), None);
 }
 

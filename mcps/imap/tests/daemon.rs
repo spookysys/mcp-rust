@@ -128,7 +128,8 @@ fn a_switch_takes_the_risky_tools_off_the_mail_door_and_puts_them_back() {
     for gone in ["send", "reply", "forward"] {
         assert!(!left.contains(&gone.to_owned()), "`{gone}` is still listed");
     }
-    // `filing` was not given, so its tools stay, and a draft sends nothing, so it always stays.
+    // `filing` and `deleting` were not given, so their tools stay, and a draft sends nothing, so it
+    // always stays.
     for kept in ["delete", "move", "save_draft"] {
         assert!(
             left.contains(&kept.to_owned()),
@@ -145,7 +146,8 @@ fn a_switch_takes_the_risky_tools_off_the_mail_door_and_puts_them_back() {
     assert_eq!(mail.seen("notifications/tools/list_changed").len(), 1);
     let status = admin.resource(mcp::STATUS);
     assert_eq!(status["sending"], "hidden", "{status}");
-    assert_eq!(status["filing"], "enforced", "{status}");
+    assert_eq!(status["filing"], "soft", "{status}");
+    assert_eq!(status["deleting"], "enforced", "{status}");
 
     // A value that is not a position changes nothing, and the answer names the field.
     let refused = admin.text("offer_tools", json!({ "sending": "maybe" }));
@@ -173,11 +175,12 @@ fn the_consent_switch_puts_the_ask_marker_on_and_takes_it_off() {
             .unwrap_or_else(|| panic!("{name} is not listed"))["_meta"]["anthropic/requiresUserInteraction"]
             == true
     };
-    // A fresh daemon asks for everything risky, and for nothing that only reads or drafts.
-    for asks in ["send", "reply", "forward", "delete", "move"] {
+    // A fresh daemon marks what sends or deletes. A move asks in words only, and nothing that only
+    // reads or drafts is marked.
+    for asks in ["send", "reply", "forward", "delete"] {
         assert!(confirming(&mut mail, asks), "{asks} does not ask");
     }
-    for free in ["read", "search", "save_draft"] {
+    for free in ["move", "read", "search", "save_draft"] {
         assert!(!confirming(&mut mail, free), "{free} asks");
     }
 
@@ -214,7 +217,7 @@ fn the_consent_wording_is_there_only_while_the_switch_asks() {
     for asking in ["soft", "enforced"] {
         admin.text(
             "offer_tools",
-            json!({ "sending": asking, "filing": asking }),
+            json!({ "sending": asking, "filing": asking, "deleting": asking }),
         );
         for sending in ["send", "reply", "forward"] {
             let (tool, _) = listed(sending);
@@ -240,7 +243,7 @@ fn the_consent_wording_is_there_only_while_the_switch_asks() {
 
     admin.text(
         "offer_tools",
-        json!({ "sending": "free", "filing": "free" }),
+        json!({ "sending": "free", "filing": "free", "deleting": "free" }),
     );
     assert_eq!(admin.resource(mcp::STATUS)["sending"], "free");
     for free in ["send", "reply", "forward", "delete", "move"] {
@@ -286,7 +289,7 @@ fn the_consent_wording_is_there_only_while_the_switch_asks() {
     }
     admin.text(
         "offer_tools",
-        json!({ "sending": "enforced", "filing": "enforced" }),
+        json!({ "sending": "enforced", "filing": "soft", "deleting": "enforced" }),
     );
 }
 

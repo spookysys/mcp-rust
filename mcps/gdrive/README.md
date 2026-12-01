@@ -18,11 +18,11 @@ The drive door, `mcp-gdrive.sock`:
 | `search_files` | Find files by name and by the text in them | Always offered |
 | `read_file` | Read a file as text: a Doc as Markdown, a Sheet as CSV, slides as plain text | Always offered |
 | `read_sheet` | Read the cells of one sheet as rows | Always offered |
-| `download_file` | Copy a file to this machine and return the path | No consent |
-| `upload_file` | Copy a file from this machine to Drive | Enforced consent |
+| `download_file` | Copy a file to this machine and return the path | Soft consent |
+| `upload_file` | Copy a file from this machine to Drive | Soft consent |
 | `update_cell` | Write one cell of a spreadsheet | Enforced consent |
-| `create_folder`, `rename_file`, `move_file` | Organise files | Disabled |
-| `trash_file`, `restore_file` | Put a file in the bin of Drive, and take it back | Disabled |
+| `create_folder`, `rename_file`, `move_file` | Organise files | Soft consent |
+| `trash_file`, `restore_file` | Put a file in the bin of Drive, and take it back | Enforced consent |
 | `authorise` | Start the sign-in with Google again | Always offered |
 
 The admin door, `mcp-gdrive-admin.sock`, is for you and the Drive/Google page in Cockpit:

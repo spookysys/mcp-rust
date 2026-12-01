@@ -186,7 +186,7 @@ with no shell, so nothing expands `$XDG_RUNTIME_DIR` either. `cargo xtask instal
   and the function behind it, and a backend writes nothing else. If it ever needs more, the gap is in the
   lib (`mcps/libs`, packaged `mcp`), and the lib is what we fix, not the backend. A backend never writes a
   handshake or a `tools/list`, never paginates, never asks which protocol it serves, and never asks at
-  runtime which door it was called through.
+  framework which door it was called through.
 - **Each door is its own MCP, not a permission level.** A backend declares `Door`s - a socket suffix and
   the tools on it - and each is its own MCP with a socket of its own. Doors do not nest, and none is a
   superset of another: an agent registers against the door it should have, and one that needs two

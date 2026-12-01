@@ -34,7 +34,7 @@ The admin door, `mcp-imap-admin.sock`, is for you and the Mail page in Cockpit:
 | Tool | Use |
 |---|---|
 | `add_account`, `update_account`, `remove_account`, `test_account`, `list_accounts` | Manage the accounts |
-| `offer_tools` | Select which sending and filing tools an agent gets |
+| `offer_tools` | Select which sending, filing, and deleting tools an agent gets |
 | `spam_lists`, `edit_spam_list` | Keep your own lists of spam domains and allowed domains |
 | `delete_spam`, `delete_by_domain`, `delete_by_search` | Delete in bulk, after a preview |
 
@@ -71,10 +71,10 @@ Without Cockpit, an agent on the admin door can call `add_account` and `test_acc
 | `sent_folder` | The folder that the server marks as `\Sent` |
 | `bcc` | Empty. These addresses get a copy of each message that the account sends. |
 
-The **Active consent** card has one switch for sending (`send`, `reply`, `forward`) and one for
-filing (`delete`, `move`). Each switch is disabled, no consent, soft consent, or enforced consent. The
-[main README](../../README.md#safety) explains the four positions. The two switches start at
-enforced consent.
+The **Active consent** card has three switches: sending (`send`, `reply`, `forward`), filing
+(`move`), and deleting (`delete`). Each switch is disabled, no consent, soft consent, or enforced
+consent. The [main README](../../README.md#safety) explains the four positions. Sending and
+deleting start at enforced consent. Filing starts at soft consent.
 
 The daemon keeps its files in these places:
 

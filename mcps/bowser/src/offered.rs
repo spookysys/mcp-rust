@@ -15,14 +15,15 @@
 //!
 //! They do not start at the same position, and that is on purpose.
 //!
-//! `acting` starts at `soft`. Driving a page is a snapshot, a click, a snapshot, a click, and a dialog
-//! in front of each of those is a dialog people learn to click past. The description of each tool
-//! that can send, post, buy, or delete asks for one yes before such an action, and that is where the
-//! rule is met on every listing.
+//! `acting` starts at `free`. Driving a page is a snapshot, a click, a snapshot, a click, and a
+//! question in front of each of those is a question people learn to click past. The door's
+//! instructions still carry the rule for an action that sends, posts, buys, or deletes, while
+//! `scripting` asks.
 //!
-//! `scripting` starts at `enforced`, because `evaluate` runs whatever it is given as the signed-in
-//! person: it can read a form's contents and do anything a click could do. That is the one tool here
-//! that can do anything, so every call to it goes to the person unless they say otherwise.
+//! `scripting` starts at `soft`, because `evaluate` runs whatever it is given as the signed-in
+//! person: it can read a form's contents and do anything a click could do. Most calls only read the
+//! page, so a forced question on every call is too much, and the tool's description asks for one yes
+//! before a script that sends, posts, buys, or deletes.
 
 use std::sync::Mutex;
 
@@ -118,8 +119,8 @@ fn from_saved(saved: &Value) -> Offered {
             .unwrap_or(fallback)
     };
     Offered {
-        acting: position("acting", Switch::Soft),
-        scripting: position("scripting", Switch::Enforced),
+        acting: position("acting", Switch::Free),
+        scripting: position("scripting", Switch::Soft),
     }
 }
 
