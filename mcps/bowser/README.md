@@ -1,7 +1,7 @@
 # Bowser
 
-Bowser is browser automation for agents, as an MCP server. It works the same in every agent that
-speaks MCP, whether or not that agent has a browser tool of its own.
+Bowser is browser automation for agents. It works the same in every agent that speaks MCP,
+whether or not that agent has a browser tool of its own.
 
 It also controls desktop apps that are built on Chromium, such as Spotify. Each app appears as one
 more tab.

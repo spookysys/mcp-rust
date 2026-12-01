@@ -1,31 +1,28 @@
 # mcp-rust
 
-MCP servers that run on your own Linux computer, and the small Rust runtime that they are built on.
+A small Rust framework for lean MCP servers on Linux, and seven servers that are built on it.
 
-Each server gives your AI agent one useful thing: your mail, your calendar, your files on Google
-Drive, a browser window, a chat room with your other agents, or a search across their saved
-conversations. It runs as a small program under your user. Your passwords stay in your login
-keyring, and no tool returns them.
+**The framework.** You write a list of tools and one function for each tool. The framework gives
+you the rest: the MCP protocol, a daemon that systemd starts on the first call and that all your
+agent sessions share, a settings page in Cockpit that is generated from your declarations, and the
+installer. A server is 1 to 4 MB on disk and uses a few MB of memory. No Node.js, no web view, no
+HTTP server. The smallest example is about 100 lines; see
+[Writing your own server](#writing-your-own-server).
+
+**The servers.** They work the same in every agent that speaks MCP. The tools that send or delete
+ask for your yes, and you can switch them off.
 
 | Server | What your agent gets |
 |---|---|
-| [`imap`](mcps/imap/README.md) | Mail on any IMAP server, for several accounts: read, search, file, reply, forward, send, and spam checks |
-| [`caldav`](mcps/caldav/README.md) | Appointments and tasks on any CalDAV server |
+| [`imap`](mcps/imap/README.md) | Mail with any provider, through the open standard IMAP, for several accounts. Not only Gmail. |
+| [`caldav`](mcps/caldav/README.md) | Appointments and tasks with any provider, through the open standard CalDAV |
+| [`bowser`](mcps/bowser/README.md) | Browser automation that works the same in every agent, and control of desktop apps that are built on Chromium, such as Spotify |
+| [`botparty`](mcps/botparty/README.md) | A chat room where agents of different vendors talk and coordinate their work |
+| [`history`](mcps/history/README.md) | Search and read the saved conversations of all your agents, and resume one |
 | [`gdrive`](mcps/gdrive/README.md) | Files on Google Drive, and the cells in a Google spreadsheet |
 | [`teamup`](mcps/teamup/README.md) | Calendars on Teamup |
-| [`bowser`](mcps/bowser/README.md) | A Chrome browser window, and the desktop apps that are built on Chromium |
-| [`botparty`](mcps/botparty/README.md) | A chat room where agents of different systems talk and coordinate their tasks |
-| [`history`](mcps/history/README.md) | Search and read the saved conversations of all your agents, and resume one |
 
 Each server has a README of its own, with its tools, its setup, and its limits.
-
-- `imap` and `caldav` use the open standards IMAP and CalDAV, so you are not tied to one provider
-  such as Gmail.
-- `botparty` and `history` connect agents of different systems. With `botparty`, Claude Code,
-  Codex, OpenCode, and Agy (the command-line agent of Google Antigravity) can chat and coordinate
-  work. With `history`, each agent can search and read the transcripts of the others, and its own.
-- `bowser` is browser automation that works the same in every agent. It also controls desktop apps
-  that are built on Chromium, such as Spotify.
 
 It is for Linux with systemd, and I test it on Fedora 44. Claude Code, OpenCode, and Codex are the
 agents that it is tested with. I wrote these servers for my own machine and share them in case they
@@ -68,10 +65,10 @@ other servers.
 
 ## Why it is built this way
 
-1. **A small, uniform runtime.** Each server is one native Rust program that runs in the
+1. **A small, uniform framework.** Each server is one native Rust program that runs in the
    background, a daemon, one for each user. systemd starts it when the first connection arrives.
    All your agent sessions share it through a Unix socket that carries newline-delimited JSON-RPC.
-   A new server on this runtime is a list of tools and one function for each tool; see
+   A new server on this framework is a list of tools and one function for each tool; see
    [Writing your own server](#writing-your-own-server).
 2. **One way to configure every server.** A server offers its tools on doors. A door is a socket
    with a tool list of its own. Your agent uses the main door, `mcp-<name>.sock`, which has the
@@ -99,7 +96,7 @@ other servers.
    each open connection.
 
    I measured the numbers on 2026-11-30 on the seven installed daemons (`ps -o rss` for the
-   memory); [AGENTS.md](AGENTS.md#measured-not-guessed) has the measurements of the runtime and
+   memory); [AGENTS.md](AGENTS.md#measured-not-guessed) has the measurements of the framework and
    the relay. So the servers are suitable for a small computer, for example a jailbroken
    Chromebook: I run them on an ASUS Chromebook (board "Marasov", Intel Core i3-1215U) with
    Fedora 44.
@@ -130,7 +127,7 @@ the admin door, `mcp-imap-admin.sock`, where the settings tools live. Both reach
 - The daemon runs once per user. Every agent session on your machine talks to the same process, so
   your mail account is connected once, however many chats you have open.
 - systemd starts the daemon when the first connection arrives. The daemon then runs until you stop
-  it or restart it. The runtime has no timer that stops an idle daemon.
+  it or restart it. The framework has no timer that stops an idle daemon.
 - The connection is a Unix socket, so there is no port, no token and no URL to configure.
   `$XDG_RUNTIME_DIR` belongs to your user alone, so the kernel already keeps the socket private.
 - An agent on a different machine cannot reach a daemon. A bridge for that is designed in
@@ -177,6 +174,7 @@ guards enforced in code:
   clients ignore it today. For OpenCode, `cargo xtask install` prints one rule per server that puts
   every tool on ask, and names the marked tools to leave there.
 - Each server README lists its switches and where they start.
+- Your passwords stay in your login keyring, and no tool returns them.
 - A bulk delete of mail only shows what it would delete until you call it again with the preview
   off.
 
@@ -342,7 +340,7 @@ Two examples exist to be copied:
 
 - `mcps/examples/hello/` is tools and nothing else, which is all that many MCP servers need: two tools
   on the bare door, one on the admin door, a little over 100 lines.
-- `mcps/examples/demo/` shows every feature the runtime serves: resources, templates, prompts,
+- `mcps/examples/demo/` shows every feature the framework serves: resources, templates, prompts,
   subscriptions, progress, cancellation.
 
 To read on:
