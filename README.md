@@ -24,9 +24,9 @@ ask for your yes, and you can switch them off.
 
 Each server has a README of its own, with its tools, its setup, and its limits.
 
-It is for Linux with systemd, and I test it on Fedora 44. Claude Code, OpenCode, and Codex are the
-agents that it is tested with. I wrote these servers for my own machine and share them in case they
-help you.
+It is for Linux with systemd, and I test it on Fedora 44. Claude Code, OpenCode, Codex, and Agy
+(the command-line agent of Google Antigravity) are the agents that it is tested with. I wrote these
+servers for my own machine and share them in case they help you.
 
 ## Quick start
 
