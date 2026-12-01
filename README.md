@@ -29,8 +29,8 @@ It is for Linux with systemd, and I test it on Fedora 44. Claude Code, OpenCode,
 
 ## Quick start
 
-This installs one server, `imap`, on Fedora. [Setting up](#setting-up) has the details and the
-other servers.
+This installs the servers on Fedora and sets up the first one, `imap`.
+[Setting up](#setting-up) has the details.
 
 1. Install the packages:
 
@@ -42,19 +42,20 @@ other servers.
 
    You also need Rust, for example from [rustup](https://rustup.rs).
 
-2. Get the code and install the server:
+2. Get the code and install the servers:
 
    ```sh
    git clone https://github.com/spookysys/mcp-rust
    cd mcp-rust
-   cargo xtask install imap
+   cargo xtask install                # all servers
+   cargo xtask install imap caldav    # or only the servers that you name
    ```
 
 3. Open `https://localhost:9090` in your browser and log in with your ordinary user and password.
    That is Cockpit. Open **Mail** under **Apps**, add your mail account, and select **Test**.
 
-4. Give the server to your agent. The install command printed a line for this, with the paths of
-   your machine. For Claude Code it looks like this:
+4. Give the server to your agent. The install command printed a line for each server, with the
+   paths of your machine. For Claude Code it looks like this:
 
    ```sh
    claude mcp add imap -- /usr/bin/ncat -U /run/user/<uid>/mcp-imap.sock
