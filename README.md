@@ -24,7 +24,6 @@ Each server has a README of its own, with its tools, its setup, and its limits.
 - `botparty` and `history` connect agents of different systems. With `botparty`, Claude Code,
   Codex, OpenCode, and Agy (the command-line agent of Google Antigravity) can chat and coordinate
   work. With `history`, each agent can search and read the transcripts of the others, and its own.
-  Without these two servers, the agents of one system do not see those of another.
 - `bowser` is browser automation that works the same in every agent. It also controls desktop apps
   that are built on Chromium, such as Spotify.
 
