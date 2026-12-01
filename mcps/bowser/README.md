@@ -1,11 +1,10 @@
 # Bowser
 
-Bowser, the MCP server that gives agents a Chrome browser window. It also drives the desktop apps
-that are built on Chromium.
+Bowser is browser automation for agents, as an MCP server. It works the same in every agent that
+speaks MCP, whether or not that agent has a browser tool of its own.
 
-Bowser is the name of the server: the socket is `mcp-bowser.sock`, and your agent lists it as
-`bowser`. The tools and settings that act on the browser still say "browser", such as
-`set_browser`, `stop_browser`, and the settings file `browser.json`.
+It also controls desktop apps that are built on Chromium, such as Spotify. Each app appears as one
+more tab.
 
 The daemon starts a Chrome that you installed and drives it through the Chrome DevTools Protocol
 (CDP). All your agents share that one window, and each agent works in a tab of its own. The window
@@ -13,6 +12,12 @@ keeps its logins in a profile, so a site that you signed in to stays signed in f
 
 This server has no dependency on Playwright or Node. The protocol is JSON over a local WebSocket,
 and the daemon speaks it directly.
+
+A note on the name: an MCP server called `browser` collides easily with the browser tools that
+agents and other MCP servers bring. So this server is `bowser`. Also, I like Super Mario. The
+socket is `mcp-bowser.sock`, and your agent lists the server as `bowser`. The tools and settings
+that act on the browser still say "browser", such as `set_browser`, `stop_browser`, and the
+settings file `browser.json`.
 
 ## Its weakness, plainly
 

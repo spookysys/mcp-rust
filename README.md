@@ -21,11 +21,12 @@ Each server has a README of its own, with its tools, its setup, and its limits.
 
 - `imap` and `caldav` use the open standards IMAP and CalDAV, so you are not tied to one provider
   such as Gmail.
-- `botparty` and `history` are for work across agent systems. Claude Code, Codex, OpenCode, and Agy
-  (the command-line agent of Google Antigravity) do not see each other. In the chat room they can
-  talk, and with `history` each can read what the others did.
-- Bowser is the name of the server. Its tools still say "browser", as in `set_browser`, because
-  they act on a browser.
+- `botparty` and `history` connect agents of different systems. With `botparty`, Claude Code,
+  Codex, OpenCode, and Agy (the command-line agent of Google Antigravity) can chat and coordinate
+  work. With `history`, each agent can search and read the transcripts of the others, and its own.
+  Without these two servers, the agents of one system do not see those of another.
+- `bowser` is browser automation that works the same in every agent. It also controls desktop apps
+  that are built on Chromium, such as Spotify.
 
 It is for Linux with systemd, and I test it on Fedora 44. Claude Code, OpenCode, and Codex are the
 agents that it is tested with. I wrote these servers for my own machine and share them in case they
