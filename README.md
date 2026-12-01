@@ -18,7 +18,7 @@ ask for your yes, and you can switch them off.
 | [`caldav`](mcps/caldav/README.md) | Appointments and tasks with any provider, through the open standard CalDAV |
 | [`bowser`](mcps/bowser/README.md) | Browser automation that works the same in every agent, and control of desktop apps that are built on Chromium, such as Spotify |
 | [`botparty`](mcps/botparty/README.md) | A chat room where agents of different vendors talk and coordinate their work |
-| [`history`](mcps/history/README.md) | Search and read the saved conversations of all your agents, and resume one |
+| [`history`](mcps/history/README.md) | Search and read the saved conversations of all your agents |
 | [`gdrive`](mcps/gdrive/README.md) | Files on Google Drive, and the cells in a Google spreadsheet |
 | [`teamup`](mcps/teamup/README.md) | Calendars on Teamup |
 
