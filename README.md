@@ -47,8 +47,13 @@ This installs the servers on Fedora and sets up the first one, `imap`.
    - `gcc` gives Rust the linker that it needs to build the servers.
    - `nmap-ncat` is `ncat`, the relay between your agent and the socket of a server.
    - `libsecret` is `secret-tool`, which stores your passwords in the login keyring.
-   - `cockpit` shows the settings pages.
-   - `bun` builds the settings pages from TypeScript. The servers do not use it when they run.
+   - `cockpit` is the web console for Linux administration. Each server adds a settings page to
+     it, where you add an account, store a password, and switch tools on and off. The second
+     command starts Cockpit on your own machine. You can go without it: every setting is also a
+     tool, so an agent can do the setup for you.
+   - `bun` is needed only during the install. The settings pages are written in TypeScript, and
+     `bun` turns them into the JavaScript that Cockpit shows. The servers do not use it when they
+     run. Without `bun`, the install skips the pages.
 
 2. Get the code and install the servers:
 
