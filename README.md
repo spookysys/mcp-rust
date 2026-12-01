@@ -173,9 +173,9 @@ with an agent and let it call those tools for you.
 
 ### Safety
 
-The servers ask you only when an action reaches another person or destroys something, and they ask
-one time. A tool that sends or deletes tells your agent, in its description, to show you what it is
-about to do and to wait for your yes. That is words, and a model can ignore words, so there are
+A tool that changes something tells your agent, in its description, to show you what it is about to
+do and to wait for your yes. One yes is enough. For a message, the agent shows you the exact final
+text first, also when you dictated it. That is words, and a model can ignore words, so there are
 switches and guards enforced in code:
 
 - `imap`, `caldav`, `gdrive`, `teamup`, and `bowser` have an "Active consent" card on their Cockpit
@@ -188,7 +188,10 @@ switches and guards enforced in code:
   decides: Claude Code obeys the mark in every mode, with no way to allowlist past it, and other
   clients ignore it today. For OpenCode, `cargo xtask install` prints one rule per server that puts
   every tool on ask, and names the marked tools to leave there.
-- Each server README lists its switches and where they start.
+- The switches start by one rule. A tool that removes something, or that sends mail, starts at
+  enforced consent. A tool that other people may see, or that can make a mess in your files, starts
+  at soft consent. Clicking and typing in the browser start at no consent. Each server README lists
+  its switches and where they start.
 - Your passwords stay in your login keyring, and no tool returns them.
 - A bulk delete of mail only shows what it would delete until you call it again with the preview
   off.

@@ -391,13 +391,17 @@ the description when it lists the tool. Each backend writes its sentence in a co
 the file, such as `ASK_FIRST`, so one wording covers every tool of one kind in that backend and a
 reviewer reads it in one place.
 
-**Ask once, and only when the action reaches another person or destroys something.** A tool that
-reaches another person shows the exact final message first, word for word, also when the person
-dictated it, because dictation can change words. It sends after one clear yes to that shown message,
-and the yes does not carry to the next message. The one exception is explicit blanket consent to
-send without showing, and the agent then keeps to the scope the person named and reports what it
-sent. A tool that removes something asks once, to that exact action. A tool that changes only the
-person's own data, in a way they can change back, does not ask.
+**One yes, to what was shown.** A tool that reaches another person shows the exact final message
+first, word for word, also when the person dictated it, because dictation can change words. It sends
+after one clear yes to that shown message, and the yes does not carry to the next message. The one
+exception is explicit blanket consent to send without showing, and the agent then keeps to the scope
+the person named and reports what it sent. Every other tool that asks, asks once, to that exact
+action.
+
+**The defaults follow one rule.** A tool that removes something starts at `enforced`, and so does
+sending mail, which cannot be recalled. A tool that other people may see, or that can make a mess in
+the person's files, starts at `soft`. In doubt, `enforced`. Driving a page with clicks and typing
+starts at `free`, because a question before each click is a question people learn to click past.
 
 **The person decides how much asking there is.** A tool group has a switch with four positions:
 `hidden`, `free`, `soft`, and `enforced`. In `free` the backend takes the consent paragraph off its

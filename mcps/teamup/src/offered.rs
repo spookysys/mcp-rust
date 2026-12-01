@@ -10,8 +10,8 @@
 //!
 //! The switches are settings, so they live in the config directory through [`mcp::store`]. The admin
 //! door's `offer_tools` changes them, and the status card reports them under the same names, so the
-//! Cockpit page shows a dropdown each with no page code. `mcps/caldav` and `mcps/imap` do the same,
-//! and the three are deliberately alike: a person who has learned one has learned the others.
+//! Cockpit page shows a dropdown each with no page code. The other backends with switches do the
+//! same, and they are deliberately alike: a person who has learned one has learned the others.
 //!
 //! `writing` starts at `soft`: an event in the person's own calendar can be changed back, but an
 //! agent that fills a calendar without a word surprises the person. `deleting` starts at `enforced`,
