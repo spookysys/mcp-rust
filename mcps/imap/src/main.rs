@@ -43,6 +43,7 @@ fn switch_arg(order: u32, description: &str) -> Value {
         "order": order,
         "oneOf": [
             { "const": "hidden", "title": "Disabled" },
+            { "const": "free", "title": "Enabled, no consent" },
             { "const": "soft", "title": "Enabled, soft consent" },
             { "const": "enforced", "title": "Enabled, enforced consent" },
         ],
@@ -106,46 +107,37 @@ fn compose_args() -> Value {
     })
 }
 
-/// The rule every tool that sends mail carries, after its own description.
+/// The rule every tool that sends mail carries, as the last paragraph of its description.
 ///
-/// It goes in the description because that is what a client puts in front of the model on every
-/// `tools/list`. The model meets the rule at each listing rather than once when it connected, so a
-/// long conversation cannot drift away from it. The door says it again in `instructing`.
+/// It goes with the tool because a client puts the description in front of the model on every
+/// `tools/list`. The model meets the rule at each listing, so a long conversation cannot drift away
+/// from it. The door says it again in its instructions. Both appear only while the `sending` switch
+/// is `soft` or `enforced`.
 ///
-/// Two separate approvals, because they are two separate decisions. A person who approves the wording
-/// has not yet said to send it, and a person who says "send it" about a text they have not read has
-/// approved nothing. Asking once collapses the two and is how mail goes out that nobody agreed to.
-macro_rules! ask_twice {
-    ($what:literal) => {
-        concat!(
-            $what,
-            "\n\nSTOP. This leaves the machine and cannot be recalled. Do not call it until the \
-             person has said yes twice, separately: once to the exact wording, which you show them \
-             word for word, and once to sending it. A request to write a draft, or to change one, is \
-             never a yes to send. \"ok\", a thumbs up, or no objection is not a yes. If you are not \
-             certain you hold both, ask again. If they say no, do not rephrase it and ask again. While \
-             the wording is still being agreed, use \
-             `save_draft`, which sends nothing; with `reply_to` or `forward` it drafts an answer \
-             or a forward."
-        )
-    };
-}
+/// One yes, to the message as shown. The person must see the final text, because a text that the
+/// agent wrote from dictation can differ from what the person said. A person who wants no question
+/// can say so, and then the agent reports what it sent.
+const ASK_BEFORE_SENDING: &str = "STOP. This leaves the machine and cannot be recalled. First show \
+    the person the exact final message: the wording word for word, the recipients, and the \
+    attachments. Do this also when the person dictated the message, because dictation can change \
+    words. Send only after a clear yes to that shown message. One yes is enough, and it covers only \
+    that message. A request to write a draft, or to change one, is not a yes to send. \"ok\", a \
+    thumbs up, or no objection is not a yes. The exception is explicit blanket consent to send \
+    without showing, such as \"send it without showing it to me\" or \"work autonomously and send \
+    without asking me\". Then keep to the scope the person named, and report afterwards what you \
+    sent, word for word. A general go-ahead such as \"handle my mail\" is not blanket consent. If \
+    they say no, do not rephrase it and ask again. While the wording is still being agreed, use \
+    `save_draft`, which sends nothing; with `reply_to` or `forward` it drafts an answer or a \
+    forward.";
 
 /// The rule every tool that deletes or files mail carries. One yes, to this exact action.
 ///
-/// Weaker than [`ask_twice`] because nothing leaves the machine and the trash usually holds what went.
-/// It is still a yes the person has to give, and it is about this call, not about a plan they agreed
-/// to earlier.
-macro_rules! ask_first {
-    ($what:literal) => {
-        concat!(
-            $what,
-            "\n\nDo not call this until the person has said yes to this exact action. Tell them what \
-             it changes and how much of it, then wait for a clear yes. \"ok\" or no objection is not \
-             a yes. If they say no, do not rephrase it and ask again."
-        )
-    };
-}
+/// It is shorter than [`ASK_BEFORE_SENDING`] because nothing leaves the machine and the trash
+/// usually holds what went. On the mail door it appears only while the `filing` switch is `soft` or
+/// `enforced`. The sweeps on the admin door always carry it.
+const ASK_FIRST: &str = "Do not call this until the person has said yes to this exact action. Tell \
+    them what it changes and how much of it, then wait for a clear yes. \"ok\" or no objection is \
+    not a yes. If they say no, do not rephrase it and ask again.";
 
 const MAIL_TOOLS: &[Tool] = &[
     Tool::new(
@@ -322,7 +314,7 @@ const MAIL_TOOLS: &[Tool] = &[
     .doing(Hints::WRITES.networked()),
     Tool::new(
         "move",
-        ask_first!("File one or many messages into another folder."),
+        "File one or many messages into another folder.",
         || {
             json!({
                 "type": "object",
@@ -338,15 +330,14 @@ const MAIL_TOOLS: &[Tool] = &[
         },
         tools::move_messages,
     )
+    .consenting(ASK_FIRST)
     .titled("File messages away")
     .doing(Hints::WRITES.networked()),
     Tool::new(
         "delete",
-        ask_first!(
-            "Delete one or many messages you have identified. They go to the trash where the server \
-             has one, so this can usually be undone. To remove mail in bulk by a rule, the sweeps on \
-             the admin door preview first."
-        ),
+        "Delete one or many messages you have identified. They go to the trash where the server \
+         has one, so this can usually be undone. To remove mail in bulk by a rule, the sweeps on \
+         the admin door preview first.",
         || {
             json!({
                 "type": "object",
@@ -360,6 +351,7 @@ const MAIL_TOOLS: &[Tool] = &[
         },
         tools::delete,
     )
+    .consenting(ASK_FIRST)
     .titled("Delete messages")
     .doing(Hints::DESTROYS.networked()),
     Tool::new(
@@ -382,10 +374,8 @@ const MAIL_TOOLS: &[Tool] = &[
     .doing(Hints::WRITES.networked()),
     Tool::new(
         "send",
-        ask_twice!(
-            "Send a new message. A copy is filed in the Sent folder unless the account says \
-             otherwise. To answer an existing message use `reply`, which keeps the thread together."
-        ),
+        "Send a new message. A copy is filed in the Sent folder unless the account says \
+         otherwise. To answer an existing message use `reply`, which keeps the thread together.",
         || {
             let mut schema = json!({ "type": "object", "required": ["subject"] });
             schema["properties"] = compose_args();
@@ -394,15 +384,14 @@ const MAIL_TOOLS: &[Tool] = &[
         },
         tools::send,
     )
+    .consenting(ASK_BEFORE_SENDING)
     .titled("Send a message")
     .doing(Hints::WRITES.networked()),
     Tool::new(
         "reply",
-        ask_twice!(
-            "Reply to a message. The subject and the threading headers are taken from the original, \
-             so a mail client shows your answer under it, and so is the recipient unless `to` is \
-             given."
-        ),
+        "Reply to a message. The subject and the threading headers are taken from the original, \
+         so a mail client shows your answer under it, and so is the recipient unless `to` is \
+         given.",
         || {
             let mut schema = json!({ "type": "object", "required": ["uid"] });
             schema["properties"] = compose_args();
@@ -414,13 +403,12 @@ const MAIL_TOOLS: &[Tool] = &[
         },
         tools::reply,
     )
+    .consenting(ASK_BEFORE_SENDING)
     .titled("Reply to a message")
     .doing(Hints::WRITES.networked()),
     Tool::new(
         "forward",
-        ask_twice!(
-            "Pass a message on to somebody else, quoted below whatever you add, with its attachments."
-        ),
+        "Pass a message on to somebody else, quoted below whatever you add, with its attachments.",
         || {
             let mut schema = json!({ "type": "object", "required": ["uid", "to"] });
             schema["properties"] = compose_args();
@@ -431,6 +419,7 @@ const MAIL_TOOLS: &[Tool] = &[
         },
         tools::forward,
     )
+    .consenting(ASK_BEFORE_SENDING)
     .titled("Forward a message")
     .doing(Hints::WRITES.networked()),
     Tool::new(
@@ -598,10 +587,8 @@ const ADMIN_TOOLS: &[Tool] = &[
     .doing(Hints::WRITES),
     Tool::new(
         "remove_account",
-        ask_first!(
-            "Forget an account and delete its password from the keyring. The mail on the server is \
-             untouched."
-        ),
+        "Forget an account and delete its password from the keyring. The mail on the server is \
+         untouched.",
         || {
             json!({
                 "type": "object",
@@ -611,6 +598,7 @@ const ADMIN_TOOLS: &[Tool] = &[
         },
         admin::remove_account,
     )
+    .consenting(ASK_FIRST)
     .titled("Remove an account")
     .doing(Hints::DESTROYS)
     .confirming(),
@@ -632,8 +620,10 @@ const ADMIN_TOOLS: &[Tool] = &[
     Tool::new(
         "offer_tools",
         "Which mail tools an agent gets. `sending` covers the tools that send mail. `filing` covers \
-         the tools that delete a message or move it. Each takes one of three values.\n\n\
+         the tools that delete a message or move it. Each takes one of four values.\n\n\
          `hidden` hides the tools. An agent does not see them, and a call to one fails.\n\n\
+         `free` is no consent. The agent gets the tools, and nothing tells it to ask the person \
+         first.\n\n\
          `soft` is soft consent. The agent gets the tools, and each tool's own description tells it \
          to show the person what it will do and to wait for a yes. Agents usually obey that. \
          Nothing makes them.\n\n\
@@ -690,11 +680,9 @@ const ADMIN_TOOLS: &[Tool] = &[
     .grouped("Spam"),
     Tool::new(
         "delete_spam",
-        ask_first!(
-            "Delete everything the spam checks flag at or above a confidence. Shows what it would \
-             delete and deletes nothing until called again with `preview: false`. Never pass \
-             `preview: false` until the person has read the preview and said yes to it."
-        ),
+        "Delete everything the spam checks flag at or above a confidence. Shows what it would \
+         delete and deletes nothing until called again with `preview: false`. Never pass \
+         `preview: false` until the person has read the preview and said yes to it.",
         || {
             json!({
                 "type": "object",
@@ -709,17 +697,16 @@ const ADMIN_TOOLS: &[Tool] = &[
         },
         admin::delete_spam,
     )
+    .consenting(ASK_FIRST)
     .titled("Delete the spam")
     .doing(Hints::DESTROYS.networked())
     .confirming()
     .grouped("Delete"),
     Tool::new(
         "delete_by_domain",
-        ask_first!(
-            "Delete every message in a folder from one domain. Shows what it would delete and \
-             deletes nothing until called again with `preview: false`. Never pass `preview: false` \
-             until the person has read the preview and said yes to it."
-        ),
+        "Delete every message in a folder from one domain. Shows what it would delete and \
+         deletes nothing until called again with `preview: false`. Never pass `preview: false` \
+         until the person has read the preview and said yes to it.",
         || {
             json!({
                 "type": "object",
@@ -734,18 +721,17 @@ const ADMIN_TOOLS: &[Tool] = &[
         },
         admin::delete_by_domain,
     )
+    .consenting(ASK_FIRST)
     .titled("Delete everything from a domain")
     .doing(Hints::DESTROYS.networked())
     .confirming()
     .grouped("Delete"),
     Tool::new(
         "delete_by_search",
-        ask_first!(
-            "Delete every message matching a rule. At least one of the rules is required: with none \
-             of them this would match the whole folder. Shows what it would delete and deletes \
-             nothing until called again with `preview: false`. Never pass `preview: false` until the \
-             person has read the preview and said yes to it."
-        ),
+        "Delete every message matching a rule. At least one of the rules is required: with none \
+         of them this would match the whole folder. Shows what it would delete and deletes \
+         nothing until called again with `preview: false`. Never pass `preview: false` until the \
+         person has read the preview and said yes to it.",
         || {
             json!({
                 "type": "object",
@@ -763,6 +749,7 @@ const ADMIN_TOOLS: &[Tool] = &[
         },
         admin::delete_by_search,
     )
+    .consenting(ASK_FIRST)
     .titled("Delete by a rule")
     .doing(Hints::DESTROYS.networked())
     .confirming()
@@ -778,8 +765,9 @@ const ADMIN_TOOLS: &[Tool] = &[
     .doing(Hints::READS),
 ];
 
-/// What the mail door offers right now: every mail tool, minus the ones a switch turned off, and
-/// with the consent marker on the ones whose switch says `ask`.
+/// What the mail door offers right now: every mail tool, minus the ones a switch turned off. A tool
+/// carries the consent marker when its switch says `enforced`, and its consent paragraph when its
+/// switch says `soft` or `enforced`.
 fn mail_tools() -> Vec<Tool> {
     let offered = offered::offered();
     MAIL_TOOLS
@@ -795,9 +783,44 @@ fn mail_tools() -> Vec<Tool> {
             }
             let mut tool = tool.clone();
             tool.confirm = switch == offered::Switch::Enforced;
+            if !switch.asks() {
+                tool.consent = None;
+            }
             Some(tool)
         })
         .collect()
+}
+
+/// What a client that connects to the mail door is told. The paragraph about a yes before sending is
+/// there only while the `sending` switch is `soft` or `enforced`, the same as on the tools.
+fn mail_instructions() -> String {
+    let sending = if offered::offered().sending.asks() {
+        "Nothing goes out without the person saying so. Before `send`, `reply` or `forward`, show \
+         the person the exact final message, word for word, with the recipients and the \
+         attachments. Do this also when they dictated it, because dictation can change words. Send \
+         only after a clear yes to that shown message. The yes does not carry over to the next \
+         message. The exception is explicit blanket consent to send without showing, such as \
+         \"send it without showing it to me\": keep to the scope the person named, and report \
+         afterwards what you sent, word for word. A general go-ahead such as \"handle my mail\" is \
+         not blanket consent. "
+    } else {
+        ""
+    };
+    format!(
+        "Mail on an IMAP server, read live rather than from a local copy. Call `list_folders` \
+         first: folder names differ by provider and by language, so match on the `role` field \
+         (\\Sent, \\Trash, \\Junk, \\Archive, \\Drafts) rather than on the name. It also reports \
+         this machine's clock and zone. Reading a message does not mark it read. `read` returns \
+         the body as Markdown by default. `delete` moves messages to the trash where the server \
+         has one. Times come back as the local wall clock with its offset; write one the same \
+         way, or with a Z, or with no zone at all, which is read as local. {sending}`save_draft` \
+         sends nothing, so use it while the wording is still being agreed; with `reply_to` or \
+         `forward` it drafts an answer or a forward. A missing send, delete or move tool means \
+         the person has switched it off on the Mail page; ask them, rather than look for \
+         another way. If the person says no to a call, do not rephrase it and ask again; ask them \
+         what they want instead. Do not reach this daemon by any other route, such as a script on \
+         its socket: that is the same act without the person's yes."
+    )
 }
 
 // ---- the slash commands a person picks -------------------------------------------------------------
@@ -861,30 +884,14 @@ const PROMPTS: &[Prompt] = &[
     .suggesting(prompts::suggest),
 ];
 
-// `described` is the line systemd shows; `instructing` is what the model is told on connecting. They
+// `described` is the line systemd shows; `instructing` and `asking_instructions` give what the model
+// is told on connecting. They
 // are different audiences, and each door says its own: a client that arrived at the admin door has no
 // `search` to be advised about, and one at the mail door cannot set a password.
 const DOORS: &[Door] = &[
     Door::asking(None, mail_tools)
         .described("imap MCP - reading, filing and sending mail, for an agent")
-        .instructing(
-            "Mail on an IMAP server, read live rather than from a local copy. Call `list_folders` \
-             first: folder names differ by provider and by language, so match on the `role` field \
-             (\\Sent, \\Trash, \\Junk, \\Archive, \\Drafts) rather than on the name. It also reports \
-             this machine's clock and zone. Reading a message does not mark it read. `read` returns \
-             the body as Markdown by default. `delete` moves messages to the trash where the server \
-             has one. Times come back as the local wall clock with its offset; write one the same \
-             way, or with a Z, or with no zone at all, which is read as local. Nothing goes out \
-             without the person saying so: `send`, `reply` and `forward` need a yes to the exact \
-             wording, shown word for word, and a second, separate yes to sending it. Neither yes \
-             implies the other, and neither carries over to the next message. `save_draft` sends \
-             nothing, so use it while the wording is still being agreed; with `reply_to` or \
-             `forward` it drafts an answer or a forward. A missing send, delete or move tool means \
-             the person has switched it off on the Mail page; ask them, rather than look for \
-             another way. If the person says no to a call, do not rephrase it and ask again; ask them what they \
-             want instead. Do not reach this daemon by any other route, such as a script on its \
-             socket: that is the same act without the person's yes.",
-        )
+        .asking_instructions(mail_instructions)
         .prompts(PROMPTS),
     Door::new(Some("admin"), ADMIN_TOOLS)
         .described("imap MCP - the admin door, where a person sets up accounts and sweeps mail")

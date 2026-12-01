@@ -72,8 +72,8 @@ Without Cockpit, an agent on the admin door can call `add_account` and `test_acc
 | `bcc` | Empty. These addresses get a copy of each message that the account sends. |
 
 The **Active consent** card has one switch for sending (`send`, `reply`, `forward`) and one for
-filing (`delete`, `move`). Each switch is disabled, soft consent, or enforced consent. The
-[main README](../../README.md#safety) explains the three positions. The two switches start at
+filing (`delete`, `move`). Each switch is disabled, no consent, soft consent, or enforced consent. The
+[main README](../../README.md#safety) explains the four positions. The two switches start at
 enforced consent.
 
 The daemon keeps its files in these places:
@@ -88,9 +88,13 @@ The daemon keeps its files in these places:
 
 ## Consent
 
-Sent mail cannot be recalled. Thus `send`, `reply`, and `forward` tell the agent to get two answers
-from you: a yes to the exact text, and a second yes to send it. `save_draft` sends nothing, so the
-agent can show you a draft while you agree on the text.
+Sent mail cannot be recalled. Thus `send`, `reply`, and `forward` tell the agent to show you the
+final message first: the exact text, the recipients, and the attachments. The agent sends only after
+your yes to that message. One yes is sufficient. The agent also shows you a message that you
+dictated, because dictation can change words. You can tell the agent to send without showing, for
+example "send it without showing it to me". The agent then keeps to the scope that you named and
+reports what it sent. `save_draft` sends nothing, so the agent can show you a draft while you agree
+on the text. With the sending switch at no consent, the tools do not tell the agent to ask.
 
 A bulk delete on the admin door shows what it would delete. It deletes nothing until you call it
 again with `preview: false`. `delete` moves messages to the trash when the server has a trash folder.

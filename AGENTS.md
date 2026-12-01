@@ -384,17 +384,26 @@ the model meets it again at each listing. The door text repeats it, it does not 
 
 **The wording is the backend's own, because only the backend knows what the action costs.** A delete
 with a trash behind it can be undone; a delete straight to the server cannot. A calendar write reaches
-nobody; a sent mail cannot be recalled. There is no one sentence that fits all of them, so this rule
-is not in the lib. The lib is the protocol, and consent is a policy the lib has no notion of, the same
-way it has no notion of "admin". `mcps/imap` and `mcps/caldav` each write their own, in an `ask_first!`
-or `ask_twice!` macro at the top of the file, so one wording covers every tool of one kind in that
-backend and a reviewer reads it in one place.
+nobody; a sent mail cannot be recalled. There is no one sentence that fits all of them, so the
+wording is not in the lib. The lib carries the text and has no notion of what it says:
+`Tool::consenting` holds a backend's sentence as a paragraph of its own, and the lib adds it after
+the description when it lists the tool. Each backend writes its sentence in a constant at the top of
+the file, such as `ASK_FIRST`, so one wording covers every tool of one kind in that backend and a
+reviewer reads it in one place.
 
-**A tool that reaches another person asks twice, and separately.** One yes to the exact wording, shown
-word for word, and a second yes to the act of sending. They are two decisions. Approving a text is not
-saying to send it, and saying "send it" about a text nobody read approves nothing. Neither yes implies
-the other, and neither carries to the next message. A tool that changes only the person's own data asks
-once, to that exact action. A backend unsure which it is asks twice.
+**Ask once, and only when the action reaches another person or destroys something.** A tool that
+reaches another person shows the exact final message first, word for word, also when the person
+dictated it, because dictation can change words. It sends after one clear yes to that shown message,
+and the yes does not carry to the next message. The one exception is explicit blanket consent to
+send without showing, and the agent then keeps to the scope the person named and reports what it
+sent. A tool that removes something asks once, to that exact action. A tool that changes only the
+person's own data, in a way they can change back, does not ask.
+
+**The person decides how much asking there is.** A tool group has a switch with four positions:
+`hidden`, `free`, `soft`, and `enforced`. In `free` the backend takes the consent paragraph off its
+copy of the tool and leaves the sentence out of the door's instructions, which is why the
+instructions of such a door come from a function (`Door::asking_instructions`). In `soft` and
+`enforced` both carry it.
 
 **What is not a yes**: "ok", a thumbs up, silence, or a plan the person agreed to earlier. The daemon
 enforces none of this, because a door is not a boundary and `Hints` is untrusted, so the description is
@@ -407,9 +416,9 @@ same act without the yes. The door text says both, because neither is about one 
 **`Tool::confirming` is the enforced half, where a client honours it.** It sends
 `anthropic/requiresUserInteraction: true` in the tool's `_meta`, and Claude Code then puts every call
 to the person, in every mode, with no way to allowlist past it; other clients ignore the marker today.
-The sends and the destroys carry it, and `mcps/imap` puts its mail-door markers behind the person's
-own switches (`offer_tools`): sending and filing are each `off`, `ask`, or `on`, where `off` takes
-the tools off the door entirely. A tool that is not offered answers `no such tool`, which shapes what
+The sends and the destroys carry it, and each backend puts its markers behind the person's own
+switches (`offer_tools`): only the `enforced` position sets the marker, and `hidden` takes the tools
+off the door entirely. A tool that is not offered answers `no such tool`, which shapes what
 an agent is offered and defends nothing, as ever.
 
 ### Comments and documentation

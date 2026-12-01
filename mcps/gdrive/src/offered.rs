@@ -1,10 +1,12 @@
 //! The switches for the Drive tools that change something.
 //!
-//! Each switch has three positions. `hidden` removes its tool from the drive door: a call then answers
-//! `no such tool`, the same as for a tool that never existed. `enforced` offers the tool and marks it
+//! Each switch has four positions. `hidden` removes its tool from the drive door: a call then answers
+//! `no such tool`, the same as for a tool that never existed. `free` offers the tool, and nothing
+//! tells the agent to ask the person first. `soft` offers the tool, and its description and the
+//! door's instructions tell the agent to get a yes. `enforced` does the same and also marks the tool
 //! `anthropic/requiresUserInteraction`, so the client must put every call to the person; Claude Code
-//! enforces that, and other clients ignore it today. `soft` offers the tool with no forced question.
-//! One value per action, so there is no impossible combination to guard against.
+//! enforces that, and other clients ignore it today. One value per action, so there is no impossible
+//! combination to guard against.
 //!
 //! The switches are settings, so they live in the config directory through [`mcp::store`]. The admin
 //! door's `offer_tools` changes them, and the status card reports them under the same names, so the
@@ -19,10 +21,8 @@
 //! the tool cannot reach for it, which is a better default than one that asks.
 //!
 //! `writing` starts at `enforced` because it replaces a spreadsheet cell that this daemon cannot put back,
-//! but reading and writing cells is what a person sets this up for. `downloading` starts at `soft` because
-//! it writes a file into a folder on this machine, never over another file, and reaches nobody; a
-//! question in front of every download is the kind people learn to click past, and that habit gets
-//! paid for at the one that matters. `uploading` starts at `enforced` because it goes the other way: a file
+//! but reading and writing cells is what a person sets this up for. `downloading` starts at `free` because
+//! it writes a file into a folder on this machine, never over another file, and reaches nobody. `uploading` starts at `enforced` because it goes the other way: a file
 //! leaves this machine and lands where the person's Drive may already be shared with others.
 
 use std::sync::Mutex;
@@ -43,6 +43,8 @@ pub enum Switch {
     Enforced,
     /// The tool is offered, and the asking is left to its own description.
     Soft,
+    /// The tool is offered, and nothing tells the agent to ask the person first.
+    Free,
 }
 
 impl Switch {
@@ -53,8 +55,9 @@ impl Switch {
             "hidden" | "off" => Ok(Switch::Hidden),
             "enforced" | "ask" => Ok(Switch::Enforced),
             "soft" | "on" => Ok(Switch::Soft),
+            "free" => Ok(Switch::Free),
             other => Err(format!(
-                "`{other}` is not a switch position; use hidden, soft, or enforced"
+                "`{other}` is not a switch position; use hidden, free, soft, or enforced"
             )),
         }
     }
@@ -64,7 +67,14 @@ impl Switch {
             Switch::Hidden => "hidden",
             Switch::Enforced => "enforced",
             Switch::Soft => "soft",
+            Switch::Free => "free",
         }
+    }
+
+    /// Whether the agent is told to get a yes from the person. The door uses this to decide if a
+    /// tool's description and the door's instructions carry the consent wording.
+    pub fn asks(self) -> bool {
+        matches!(self, Switch::Soft | Switch::Enforced)
     }
 }
 
@@ -121,7 +131,7 @@ fn from_saved(saved: &Value) -> Offered {
         writing: position("writing", Switch::Enforced),
         organising: position("organising", Switch::Hidden),
         trashing: position("trashing", Switch::Hidden),
-        downloading: position("downloading", Switch::Soft),
+        downloading: position("downloading", Switch::Free),
         uploading: position("uploading", Switch::Enforced),
     }
 }

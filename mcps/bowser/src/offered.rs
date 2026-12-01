@@ -1,11 +1,12 @@
 //! The switches for the page tools that act on a page.
 //!
-//! Each switch has three positions. `hidden` removes its tools from the page door: a call then answers
-//! `no such tool`, the same as for a tool that never existed. `enforced` offers the tools and marks
-//! each one `anthropic/requiresUserInteraction`, so the client must put every call to the person;
-//! Claude Code enforces that, and other clients ignore it today. `soft` offers the tools and leaves
-//! the asking to each tool's own description. One value per action, so there is no impossible
-//! combination to guard against.
+//! Each switch has four positions. `hidden` removes its tools from the page door: a call then answers
+//! `no such tool`, the same as for a tool that never existed. `free` offers the tools, and nothing
+//! tells the agent to ask the person first. `soft` offers the tools, and the descriptions and the
+//! door's instructions tell the agent to get a yes before an action that sends, posts, buys, or
+//! deletes. `enforced` does the same and also marks each tool `anthropic/requiresUserInteraction`,
+//! so the client must put every call to the person; Claude Code enforces that, and other clients
+//! ignore it today. One value per action, so there is no impossible combination to guard against.
 //!
 //! The switches are settings, so they live in the config directory through [`mcp::store`]. The admin
 //! door's `offer_tools` changes them, and the status card reports them under the same names, so the
@@ -15,9 +16,9 @@
 //! They do not start at the same position, and that is on purpose.
 //!
 //! `acting` starts at `soft`. Driving a page is a snapshot, a click, a snapshot, a click, and a dialog
-//! in front of each of those is a dialog people learn to click past. Each tool's own description asks
-//! for a yes before every action, and a second one before anything that sends or buys, and that is
-//! where the rule is met on every listing.
+//! in front of each of those is a dialog people learn to click past. The description of each tool
+//! that can send, post, buy, or delete asks for one yes before such an action, and that is where the
+//! rule is met on every listing.
 //!
 //! `scripting` starts at `enforced`, because `evaluate` runs whatever it is given as the signed-in
 //! person: it can read a form's contents and do anything a click could do. That is the one tool here
@@ -41,6 +42,8 @@ pub enum Switch {
     Enforced,
     /// The tools are offered, and the asking is left to each tool's own description.
     Soft,
+    /// The tools are offered, and nothing tells the agent to ask the person first.
+    Free,
 }
 
 impl Switch {
@@ -49,8 +52,9 @@ impl Switch {
             "hidden" => Ok(Switch::Hidden),
             "enforced" => Ok(Switch::Enforced),
             "soft" => Ok(Switch::Soft),
+            "free" => Ok(Switch::Free),
             other => Err(format!(
-                "`{other}` is not a switch position; use hidden, soft, or enforced"
+                "`{other}` is not a switch position; use hidden, free, soft, or enforced"
             )),
         }
     }
@@ -60,7 +64,14 @@ impl Switch {
             Switch::Hidden => "hidden",
             Switch::Enforced => "enforced",
             Switch::Soft => "soft",
+            Switch::Free => "free",
         }
+    }
+
+    /// Whether the agent is told to get a yes from the person. The door uses this to decide if a
+    /// tool's description and the door's instructions carry the consent wording.
+    pub fn asks(self) -> bool {
+        matches!(self, Switch::Soft | Switch::Enforced)
     }
 }
 

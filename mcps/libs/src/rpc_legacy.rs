@@ -138,7 +138,7 @@ fn initialize<T: Mcp>(door: &Door, params: &Value) -> Value {
         "capabilities": feature::capabilities(door),
         "serverInfo": { "name": T::NAME, "version": T::VERSION },
     });
-    if let Some(text) = door.instructions.or_else(T::instructions) {
+    if let Some(text) = door.instructs(T::instructions()) {
         result["instructions"] = json!(text);
     }
     result

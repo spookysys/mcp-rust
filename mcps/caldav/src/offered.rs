@@ -1,21 +1,21 @@
 //! What the calendar door offers: the switches for the tools that change something, and whether the
 //! task tools are there at all.
 //!
-//! A consent switch has three positions. `hidden` removes its tools from the calendar door: a call
-//! then answers `no such tool`, the same as for a tool that never existed. `enforced` offers the tools
-//! and marks each one `anthropic/requiresUserInteraction`, so the client must put every call to the
-//! person; Claude Code enforces that, and other clients ignore it today. `soft` offers the tools and
-//! leaves the asking to each tool's own description. One value per action, so there is no impossible
-//! combination to guard against.
+//! A consent switch has four positions. `hidden` removes its tools from the calendar door: a call
+//! then answers `no such tool`, the same as for a tool that never existed. `free` offers the tools,
+//! and nothing tells the agent to ask the person first. `soft` offers the tools, and each tool's
+//! description and the door's instructions tell the agent to get a yes. `enforced` does the same and
+//! also marks each tool `anthropic/requiresUserInteraction`, so the client must put every call to the
+//! person; Claude Code enforces that, and other clients ignore it today. One value per action, so
+//! there is no impossible combination to guard against.
 //!
 //! The switches are settings, so they live in the config directory through [`mcp::store`]. The admin
 //! door's `offer_tools` changes them, and the status card reports them under the same names, so the
 //! Cockpit page shows a dropdown each with no page code. `mcps/imap` does the same, and the two are
 //! deliberately alike: a person who has learned one has learned the other.
 //!
-//! `writing` starts at `soft`, because an entry in the person's own calendar reaches nobody and can be
-//! changed back, and each tool's own description already asks for a yes. `deleting` starts at
-//! `enforced`, because a removed entry is gone from the server.
+//! `writing` starts at `free`, because an entry in the person's own calendar reaches nobody and can
+//! be changed back. `deleting` starts at `enforced`, because a removed entry is gone from the server.
 //!
 //! `tasks` is a different kind of choice: whether this daemon serves tasks at all, for somebody who
 //! keeps a calendar here and their tasks elsewhere. It lives in the same file because forgetting the
@@ -41,6 +41,8 @@ pub enum Switch {
     Enforced,
     /// The tools are offered, and the asking is left to each tool's own description.
     Soft,
+    /// The tools are offered, and nothing tells the agent to ask the person first.
+    Free,
 }
 
 impl Switch {
@@ -49,8 +51,9 @@ impl Switch {
             "hidden" => Ok(Switch::Hidden),
             "enforced" => Ok(Switch::Enforced),
             "soft" => Ok(Switch::Soft),
+            "free" => Ok(Switch::Free),
             other => Err(format!(
-                "`{other}` is not a switch position; use hidden, soft, or enforced"
+                "`{other}` is not a switch position; use hidden, free, soft, or enforced"
             )),
         }
     }
@@ -60,7 +63,14 @@ impl Switch {
             Switch::Hidden => "hidden",
             Switch::Enforced => "enforced",
             Switch::Soft => "soft",
+            Switch::Free => "free",
         }
+    }
+
+    /// Whether the agent is told to get a yes from the person. The door uses this to decide if a
+    /// tool's description and the door's instructions carry the consent wording.
+    pub fn asks(self) -> bool {
+        matches!(self, Switch::Soft | Switch::Enforced)
     }
 }
 
@@ -109,7 +119,7 @@ fn from_saved(saved: &Value) -> Offered {
     };
     Offered {
         tasks: saved.get("tasks").and_then(Value::as_bool).unwrap_or(true),
-        writing: position("writing", Switch::Soft),
+        writing: position("writing", Switch::Free),
         deleting: position("deleting", Switch::Enforced),
     }
 }

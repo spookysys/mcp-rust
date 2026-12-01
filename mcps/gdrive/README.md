@@ -18,7 +18,7 @@ The drive door, `mcp-gdrive.sock`:
 | `search_files` | Find files by name and by the text in them | Always offered |
 | `read_file` | Read a file as text: a Doc as Markdown, a Sheet as CSV, slides as plain text | Always offered |
 | `read_sheet` | Read the cells of one sheet as rows | Always offered |
-| `download_file` | Copy a file to this machine and return the path | Soft consent |
+| `download_file` | Copy a file to this machine and return the path | No consent |
 | `upload_file` | Copy a file from this machine to Drive | Enforced consent |
 | `update_cell` | Write one cell of a spreadsheet | Enforced consent |
 | `create_folder`, `rename_file`, `move_file` | Organise files | Disabled |
@@ -115,9 +115,9 @@ Google, and the daemon stores the new token.
 ## Configuration
 
 `offer_tools` has five switches: `writing`, `organising`, `trashing`, `downloading`, and
-`uploading`. The table at the top shows where each one starts. The [main README](../../README.md#safety) explains the three positions.
+`uploading`. The table at the top shows where each one starts. The [main README](../../README.md#safety) explains the four positions.
 
-Each tool that changes something tells the agent to get one yes from you first. One yes is
+A tool at soft consent or enforced consent tells the agent to get one yes from you first. One yes is
 sufficient, because this server cannot share a file, invite a person, or send anything.
 
 | Data | Place |

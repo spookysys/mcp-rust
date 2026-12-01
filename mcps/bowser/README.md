@@ -128,12 +128,14 @@ it starts signed in. If you do not, the app gets a directory of its own, and you
 ## Configuration
 
 The window is signed in as you. A click there is your click: it can send, buy, or delete. Thus each
-acting tool tells the agent to get a yes from you first, and a second yes before it sends, posts,
-buys, or deletes.
+tool that clicks, types, or runs a script tells the agent to show you an action that sends, posts,
+buys, or deletes, and to get one yes from you first. An action that reaches nobody needs no yes.
+You can tell the agent to act without showing. The agent then keeps to the scope that you named
+and reports what it did.
 
 `offer_tools` has two switches. `acting` starts at soft consent. `scripting` starts at enforced
 consent, because `evaluate` can do everything that the page can do. Set `acting` to disabled to give
-an agent a browser that it can read and not touch. The [main README](../../README.md#safety) explains the three positions.
+an agent a browser that it can read and not touch. The [main README](../../README.md#safety) explains the four positions.
 
 | Data | Place |
 |---|---|

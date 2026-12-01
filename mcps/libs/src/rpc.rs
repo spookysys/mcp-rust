@@ -203,7 +203,7 @@ fn discover<T: Mcp>(door: &Door) -> Value {
         "supportedVersions": [PROTOCOL],
         "capabilities": feature::capabilities(door),
     });
-    if let Some(text) = door.instructions.or_else(T::instructions) {
+    if let Some(text) = door.instructs(T::instructions()) {
         result["instructions"] = json!(text);
     }
     result

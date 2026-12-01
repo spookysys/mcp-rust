@@ -238,19 +238,28 @@ fn the_status_card_answers_without_starting_a_browser() {
     assert_eq!(status["width"], 1280, "{status}");
 }
 
-/// Every tool that acts on a page carries the consent rule in its own description, because that is
-/// what a client puts in front of the model on every listing.
+/// Every tool whose action can send, post, buy, or delete carries the consent rule in its own
+/// description, because that is what a client puts in front of the model on every listing.
 ///
-/// The wording asks twice, and it says why: this browser is signed in as the person, so a button on a
-/// page can send a message or place an order, and this daemon cannot know which button does what.
+/// The wording asks for one yes, to the action as shown, and only before such an action. A tool
+/// that only opens a page, moves the pointer, or manages tabs carries no rule, and no read does.
+///
+/// The wording follows the switches. In `free` no tool and no door instruction asks for a yes, and
+/// no tool is marked. A client reads the instructions when it connects, so each position is read on
+/// a new connection.
 #[test]
-fn every_acting_tool_carries_the_consent_rule_and_no_read_does() {
+fn the_tools_that_can_reach_somebody_carry_the_consent_rule_while_the_switch_asks() {
     let daemon = daemon();
-    let mut page = daemon.connect();
-    page.open();
-
-    let tools = page.list_all("tools/list", "tools");
-    let described = |name: &str| {
+    let mut admin = daemon.door("admin");
+    admin.open();
+    let listed = || {
+        let mut page = daemon.connect();
+        page.open();
+        let tools = page.list_all("tools/list", "tools");
+        let instructions = page.instructions().expect("instructions").to_owned();
+        (tools, instructions)
+    };
+    let described = |tools: &[mcp::Value], name: &str| {
         tools
             .iter()
             .find(|tool| tool["name"] == name)
@@ -259,37 +268,94 @@ fn every_acting_tool_carries_the_consent_rule_and_no_read_does() {
             .expect("a description")
             .to_owned()
     };
-
-    for acting in [
-        "navigate",
-        "navigate_back",
+    let reaching = [
         "click",
-        "hover",
         "type",
         "fill_form",
         "upload",
         "select_option",
         "press_key",
         "handle_dialog",
+        "remove_app",
+        "evaluate",
+    ];
+    let plain = [
+        "navigate",
+        "navigate_back",
+        "hover",
         "tabs",
         "apps",
         "set_app",
-        "remove_app",
         "resize",
-        "evaluate",
-    ] {
-        let text = described(acting);
-        assert!(text.contains("signed in as the person"), "{acting}: {text}");
-        assert!(text.contains("second yes"), "{acting}: {text}");
-        assert!(text.contains("not a yes"), "{acting}: {text}");
-    }
+        "snapshot",
+        "find",
+        "screenshot",
+        "console_messages",
+    ];
 
-    for reading in ["snapshot", "find", "screenshot", "console_messages"] {
+    // A fresh daemon: `acting` is `soft` and `scripting` is `enforced`, so both ask.
+    let (tools, instructions) = listed();
+    for name in reaching {
+        let text = described(&tools, name);
+        assert!(text.contains("signed in as the person"), "{name}: {text}");
         assert!(
-            !described(reading).contains("second yes"),
-            "a read must not ask permission: {reading}"
+            text.contains("If this action sends, posts, buys, or deletes"),
+            "{name}: {text}"
+        );
+        assert!(
+            text.contains("clear yes to what you showed"),
+            "{name}: {text}"
+        );
+        assert!(text.contains("blanket consent"), "{name}: {text}");
+        assert!(text.contains("not a yes"), "{name}: {text}");
+        assert!(!text.contains("second yes"), "{name}: {text}");
+    }
+    for name in plain {
+        let text = described(&tools, name);
+        assert!(!text.contains("clear yes"), "{name} asks: {text}");
+    }
+    assert!(
+        instructions.contains("act only after a clear yes to what you showed"),
+        "{instructions}"
+    );
+    assert!(!instructions.contains("second yes"), "{instructions}");
+
+    admin.text(
+        "offer_tools",
+        json!({ "acting": "free", "scripting": "free" }),
+    );
+    let (tools, instructions) = listed();
+    for name in reaching.iter().chain(&plain) {
+        let text = described(&tools, name);
+        assert!(!text.contains("clear yes"), "{name} still asks: {text}");
+    }
+    for tool in &tools {
+        assert!(
+            tool["_meta"]
+                .get("anthropic/requiresUserInteraction")
+                .is_none(),
+            "{tool}"
         );
     }
+    assert!(!instructions.contains("clear yes"), "{instructions}");
+    // These are not about one switch, so they stay.
+    assert!(
+        instructions.contains("signed in as the person"),
+        "{instructions}"
+    );
+    assert!(
+        instructions.contains("do not rephrase it and ask again"),
+        "{instructions}"
+    );
+    assert!(
+        instructions.contains("Do not reach this daemon by any other route"),
+        "{instructions}"
+    );
+
+    admin.text(
+        "offer_tools",
+        json!({ "acting": "soft", "scripting": "enforced" }),
+    );
 }
 
 /// `evaluate` runs whatever it is given as the signed-in person, so a fresh daemon tells the client to

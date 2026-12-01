@@ -167,6 +167,12 @@ pub struct Presence {
     pub timeout: std::time::Duration,
 }
 
+/// A door's instructions: a fixed text, or a function the lib calls each time a client connects.
+pub enum Says {
+    Fixed(&'static str),
+    Asked(fn() -> String),
+}
+
 pub struct Door {
     pub suffix: Option<&'static str>,
     /// What this door is for, in one line a person reads. `cargo xtask install` writes it into the
@@ -180,7 +186,9 @@ pub struct Door {
     /// This one goes on the wire, for the model, and it is per door because every other thing a door
     /// offers is: a door serving four settings tools should not be told to start by listing folders it
     /// does not have.
-    pub instructions: Option<&'static str>,
+    ///
+    /// [`Door::instructing`] sets a fixed text, and [`Door::asking_instructions`] sets a function.
+    pub instructions: Option<Says>,
     pub tools: Serves<Tool>,
     pub resources: Serves<Resource>,
     /// Templates have no `Serves`, because the protocol has no `templates/list_changed`: a template
@@ -247,7 +255,20 @@ impl Door {
     /// [`Mcp::instructions`] on this door and leaves the other doors with it.
     pub const fn instructing(self, instructions: &'static str) -> Door {
         Door {
-            instructions: Some(instructions),
+            instructions: Some(Says::Fixed(instructions)),
+            ..self
+        }
+    }
+
+    /// Ask for this door's instructions each time a client connects, rather than fixing them.
+    ///
+    /// For a door whose text depends on a setting. `mcps/imap` does this: the sentence that tells
+    /// the model to get a yes before it sends is there only while the person's switch asks for one.
+    /// A client reads the instructions once, when it connects, so a change reaches the next
+    /// connection and not the open ones.
+    pub const fn asking_instructions(self, instructions: fn() -> String) -> Door {
+        Door {
+            instructions: Some(Says::Asked(instructions)),
             ..self
         }
     }
@@ -286,6 +307,16 @@ impl Door {
         Door {
             prompts: Serves::Asked(prompts),
             ..self
+        }
+    }
+
+    /// What a client that connects to this door is told now: the door's own text, or `fallback`,
+    /// which is [`Mcp::instructions`], when the door has none.
+    pub(crate) fn instructs(&self, fallback: Option<&'static str>) -> Option<String> {
+        match self.instructions {
+            Some(Says::Fixed(text)) => Some(text.to_owned()),
+            Some(Says::Asked(ask)) => Some(ask()),
+            None => fallback.map(str::to_owned),
         }
     }
 
@@ -382,6 +413,11 @@ pub struct Tool {
     /// identifier a caller uses.
     pub title: Option<&'static str>,
     pub description: &'static str,
+    /// A paragraph the lib adds after `description` when it lists the tool, set with
+    /// [`Tool::consenting`]. It holds the backend's rule about asking the person first. It is a
+    /// field of its own so that a backend can remove it from a copy of the tool: a door that asks
+    /// for its tools on each request sets it to `None` where the person's settings want no question.
+    pub consent: Option<&'static str>,
     /// JSON Schema for the arguments, evaluated when the tool is listed. A client reads it to learn how
     /// to call the tool, and the Cockpit page builds its form from the same schema, so each argument is
     /// described once.
@@ -412,12 +448,31 @@ impl Tool {
             name,
             title: None,
             description,
+            consent: None,
             schema,
             output: None,
             hints: Hints::NONE,
             group: None,
             confirm: false,
             call,
+        }
+    }
+
+    /// Add the backend's rule about asking the person first. A client sees it as the last paragraph
+    /// of the description. The wording is the backend's own, because only the backend knows what
+    /// the action costs.
+    pub const fn consenting(self, consent: &'static str) -> Tool {
+        Tool {
+            consent: Some(consent),
+            ..self
+        }
+    }
+
+    /// The description a client is served: `description`, then `consent` as a paragraph of its own.
+    pub(crate) fn describes(&self) -> String {
+        match self.consent {
+            Some(consent) => format!("{}\n\n{consent}", self.description),
+            None => self.description.to_owned(),
         }
     }
 

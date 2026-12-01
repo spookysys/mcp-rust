@@ -143,7 +143,7 @@ pub(crate) fn tools_list(door: &Door, params: &Value) -> Result<Value, Fault> {
                 let mut entry = titled(
                     json!({
                         "name": t.name,
-                        "description": t.description,
+                        "description": t.describes(),
                         "inputSchema": (t.schema)(),
                         "annotations": {
                             "readOnlyHint": t.hints.read_only,

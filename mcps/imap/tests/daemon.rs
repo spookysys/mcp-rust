@@ -158,7 +158,7 @@ fn a_switch_takes_the_risky_tools_off_the_mail_door_and_puts_them_back() {
 }
 
 /// The risky tools carry the marker that makes a client put every call to the person, until the
-/// person moves a switch from `ask` to `on`. The marker rides in `_meta`.
+/// person moves a switch from `enforced` to `soft`. The marker rides in `_meta`.
 #[test]
 fn the_consent_switch_puts_the_ask_marker_on_and_takes_it_off() {
     let daemon = daemon();
@@ -187,6 +187,107 @@ fn the_consent_switch_puts_the_ask_marker_on_and_takes_it_off() {
 
     admin.text("offer_tools", json!({ "sending": "enforced" }));
     assert!(confirming(&mut mail, "send"), "send does not ask again");
+}
+
+/// The consent wording follows the switch. In `soft` and `enforced` the tool's description and the
+/// door's instructions tell the agent to show the message and get one yes. In `free` neither says
+/// so, and the marker is absent. A client reads the instructions when it connects, so each position
+/// is read on a new connection.
+#[test]
+fn the_consent_wording_is_there_only_while_the_switch_asks() {
+    let daemon = daemon();
+    let mut admin = daemon.door("admin");
+    admin.open();
+    let listed = |name: &str| {
+        let mut mail = daemon.connect();
+        mail.open();
+        let tool = mail
+            .list_all("tools/list", "tools")
+            .into_iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap_or_else(|| panic!("{name} is not listed"));
+        let instructions = mail.instructions().expect("instructions").to_owned();
+        (tool, instructions)
+    };
+    let description = |tool: &mcp::Value| tool["description"].as_str().unwrap_or("").to_owned();
+
+    for asking in ["soft", "enforced"] {
+        admin.text(
+            "offer_tools",
+            json!({ "sending": asking, "filing": asking }),
+        );
+        for sending in ["send", "reply", "forward"] {
+            let (tool, _) = listed(sending);
+            let text = description(&tool);
+            assert!(text.contains("clear yes to that shown message"), "{text}");
+            assert!(text.contains("recipients"), "{text}");
+            assert!(text.contains("dictated"), "{text}");
+            assert!(text.contains("blanket consent"), "{text}");
+            assert!(!text.contains("twice"), "{text}");
+            assert!(!text.contains("second"), "{text}");
+        }
+        let (delete, instructions) = listed("delete");
+        assert!(
+            description(&delete).contains("said yes to this exact action"),
+            "{delete}"
+        );
+        assert!(
+            instructions.contains("clear yes to that shown message"),
+            "{instructions}"
+        );
+        assert!(!instructions.contains("second"), "{instructions}");
+    }
+
+    admin.text(
+        "offer_tools",
+        json!({ "sending": "free", "filing": "free" }),
+    );
+    assert_eq!(admin.resource(mcp::STATUS)["sending"], "free");
+    for free in ["send", "reply", "forward", "delete", "move"] {
+        let (tool, instructions) = listed(free);
+        let text = description(&tool);
+        assert!(!text.contains("yes"), "{free} still asks: {text}");
+        assert!(
+            tool["_meta"]
+                .get("anthropic/requiresUserInteraction")
+                .is_none(),
+            "{free} is still marked: {tool}"
+        );
+        assert!(
+            !instructions.contains("clear yes"),
+            "the door still asks: {instructions}"
+        );
+        // These two sentences are not about one switch, so they stay.
+        assert!(
+            instructions.contains("do not rephrase it and ask again"),
+            "{instructions}"
+        );
+        assert!(
+            instructions.contains("Do not reach this daemon by any other route"),
+            "{instructions}"
+        );
+    }
+
+    // The sweeps on the admin door have no switch, so they always ask.
+    let sweep = admin
+        .list_all("tools/list", "tools")
+        .into_iter()
+        .find(|tool| tool["name"] == "delete_spam")
+        .expect("delete_spam");
+    assert!(
+        description(&sweep).contains("said yes to this exact action"),
+        "{sweep}"
+    );
+
+    // A settings file from before the names changed still says what the person chose.
+    for (old, new) in [("off", "hidden"), ("ask", "enforced"), ("on", "soft")] {
+        admin.text("offer_tools", json!({ "sending": old }));
+        assert_eq!(admin.resource(mcp::STATUS)["sending"], new);
+    }
+    admin.text(
+        "offer_tools",
+        json!({ "sending": "enforced", "filing": "enforced" }),
+    );
 }
 
 /// The split that makes the two doors worth having: an agent reading mail cannot change where the
@@ -641,9 +742,9 @@ fn the_mail_door_offers_the_slash_commands_and_the_admin_door_offers_none() {
     );
 }
 
-/// The rule the whole prompt exists to carry: it tells the model to write the answer and to leave the
-/// sending to a person who has said so twice. A reply drafted from this prompt must never go out on
-/// its own.
+/// The rule the whole prompt exists to carry: it tells the model to write the answer and to send
+/// nothing until the person says yes to the message as shown. A reply drafted from this prompt must
+/// never go out on its own.
 #[test]
 fn the_reply_prompt_tells_the_model_to_draft_and_never_to_send() {
     let daemon = daemon();
@@ -656,7 +757,10 @@ fn the_reply_prompt_tells_the_model_to_draft_and_never_to_send() {
         .unwrap_or_else(|| panic!("no prompt text: {reply}"));
 
     assert!(text.contains("Do not call `send`"), "{text}");
-    assert!(text.contains("two separate yeses"), "{text}");
+    assert!(
+        text.contains("yes to the message as you showed it"),
+        "{text}"
+    );
     // The safe alternative is named, so the model has somewhere to put the draft.
     assert!(text.contains("`save_draft`"), "{text}");
 }

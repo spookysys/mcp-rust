@@ -145,7 +145,7 @@ fn neither_door_can_call_the_other_ones_tools() {
 /// The two tools that change something can be hidden, offered with the question forced, or offered
 /// plainly, and the reads are never touched by any of it.
 ///
-/// Three positions rather than a switch, because `hidden` and `enforced` answer different worries:
+/// Separate positions rather than an on-off switch, because `hidden` and `enforced` answer different worries:
 /// one is "an agent should not have this at all", the other is "it may, if the person says so each
 /// time".
 #[test]
@@ -192,7 +192,7 @@ fn the_tools_that_change_something_can_be_hidden_forced_or_offered_plainly() {
         "no such tool: update_cell"
     );
 
-    // On offers them with nothing forced; ask offers them with every call put to the person.
+    // `soft` offers them with nothing forced; `enforced` puts every call to the person.
     admin.tool(
         "offer_tools",
         json!({ "writing": "soft", "downloading": "enforced" }),
@@ -217,7 +217,7 @@ fn the_tools_that_change_something_can_be_hidden_forced_or_offered_plainly() {
 
     admin.tool(
         "offer_tools",
-        json!({ "writing": "enforced", "downloading": "soft" }),
+        json!({ "writing": "enforced", "downloading": "free" }),
     );
 }
 
@@ -307,7 +307,7 @@ fn moving_and_binning_are_not_offered_until_they_are_switched_on() {
 
 /// Every tool behind an Active consent switch carries the consent rule in its own description.
 ///
-/// This is what the `on` position means. It is called soft consent because the asking is left to the
+/// This is what the `soft` position means. It is called soft consent because the asking is left to the
 /// tool's own words rather than forced by the client, so a switchable tool that says nothing offers
 /// no consent at all - the dropdown would promise something that does not exist. `download_file` was
 /// exactly that until this test was written.
@@ -321,7 +321,7 @@ fn every_tool_behind_a_consent_switch_says_to_ask_first() {
     admin.open();
     admin.tool(
         "offer_tools",
-        json!({ "trashing": "soft", "organising": "soft", "downloading": "soft", "writing": "soft" }),
+        json!({ "trashing": "soft", "organising": "soft", "downloading": "soft", "writing": "soft", "uploading": "soft" }),
     );
 
     let mut drive = daemon.connect();
@@ -359,10 +359,37 @@ fn every_tool_behind_a_consent_switch_says_to_ask_first() {
     for reading in ["search_files", "read_file", "read_sheet"] {
         assert!(!described(reading).contains("said yes"), "{reading}");
     }
+    // The door names the tools that ask, and says that one yes is enough.
+    let instructions = drive.instructions().expect("instructions").to_owned();
+    assert!(
+        instructions.contains("need the person to say yes"),
+        "{instructions}"
+    );
+    assert!(instructions.contains("`trash_file`"), "{instructions}");
+
+    // In `free` the tool is offered, and neither its description nor the door asks for a yes.
+    admin.tool(
+        "offer_tools",
+        json!({ "trashing": "free", "organising": "free", "downloading": "free", "writing": "free", "uploading": "free" }),
+    );
+    let mut drive = daemon.connect();
+    drive.open();
+    for tool in drive.list_all("tools/list", "tools") {
+        let text = tool["description"].as_str().expect("a description");
+        assert!(!text.contains("said yes"), "{tool}");
+        assert!(
+            tool["_meta"]
+                .get("anthropic/requiresUserInteraction")
+                .is_none(),
+            "{tool}"
+        );
+    }
+    let instructions = drive.instructions().expect("instructions").to_owned();
+    assert!(!instructions.contains("say yes"), "{instructions}");
 
     admin.tool(
         "offer_tools",
-        json!({ "trashing": "hidden", "organising": "hidden", "downloading": "soft", "writing": "enforced" }),
+        json!({ "trashing": "hidden", "organising": "hidden", "downloading": "free", "writing": "enforced", "uploading": "enforced" }),
     );
 }
 
@@ -375,7 +402,7 @@ fn a_switch_position_that_does_not_exist_is_refused_and_changes_nothing() {
 
     let said = failure(&admin.tool("offer_tools", json!({ "writing": "maybe" })));
     assert!(said.contains("`writing`"), "{said}");
-    assert!(said.contains("hidden, soft, or enforced"), "{said}");
+    assert!(said.contains("hidden, free, soft, or enforced"), "{said}");
 
     let status = admin.resource(mcp::STATUS);
     assert_eq!(

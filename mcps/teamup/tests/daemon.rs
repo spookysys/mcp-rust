@@ -285,13 +285,14 @@ fn forgetting_the_setup_is_marked_for_the_client_to_confirm() {
     assert_eq!(test["_meta"].get("anthropic/requiresUserInteraction"), None);
 }
 
-/// Every tool that changes a calendar carries the consent rule in its own description.
+/// The tool that removes an event carries the consent rule in its own description, and the tools
+/// that add or change one do not.
 ///
-/// The consent here is soft, one yes, because nothing on the calendar door reaches another person. The
-/// rule still has to be there: it is what tells a model to name the change and wait, and a write that
-/// says nothing about it offers no consent at all.
+/// An added or changed event reaches nobody and can be changed back, so a question there is one that
+/// people learn to click past. A removed event does not go to a bin, so `delete_event` asks for one
+/// yes, and the door's instructions say the same.
 #[test]
-fn every_tool_that_changes_something_says_to_ask_first() {
+fn only_the_tool_that_removes_something_says_to_ask_first() {
     let daemon = daemon();
     let mut calendar = daemon.connect();
     calendar.open();
@@ -306,19 +307,30 @@ fn every_tool_that_changes_something_says_to_ask_first() {
             .to_owned()
     };
 
-    for changing in ["create_event", "update_event", "delete_event"] {
-        let text = described(changing);
-        assert!(
-            text.contains("said yes to this exact action"),
-            "{changing} never asks: {text}"
-        );
-        assert!(text.contains("not a yes"), "{changing}: {text}");
+    let text = described("delete_event");
+    assert!(
+        text.contains("said yes to this exact action"),
+        "delete_event never asks: {text}"
+    );
+    assert!(text.contains("not a yes"), "{text}");
+    for free in [
+        "create_event",
+        "update_event",
+        "list_calendars",
+        "list_events",
+    ] {
+        assert!(!described(free).contains("said yes"), "{free}");
     }
-    // The reads are behind no switch, so they must not carry it. A rule on everything is a rule nobody
-    // reads.
-    for reading in ["list_calendars", "list_events"] {
-        assert!(!described(reading).contains("said yes"), "{reading}");
-    }
+
+    let instructions = calendar.instructions().expect("instructions");
+    assert!(
+        instructions.contains("`delete_event` needs the person to say yes"),
+        "{instructions}"
+    );
+    assert!(
+        instructions.contains("Adding or changing an event needs no yes"),
+        "{instructions}"
+    );
 }
 
 /// Each door tells a connecting model what that door is for. One text for the whole backend would send

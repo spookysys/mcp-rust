@@ -97,13 +97,20 @@ fn the_daemon_reports_the_doors_it_declares_and_serves_none() {
     assert_eq!(doors[1][0..2], ["admin", "mcp-caldav-admin"], "{said}");
 }
 
-/// A tool that writes to the server, or destroys something anywhere, says in its own description
-/// that the person must say yes first. The description is where the rule has to be, because a client
-/// puts it in front of the model on every listing. A setting of this daemon's own, such as the server
-/// address, is not in that class, which is why the admin door is checked for destroying only.
+/// With both consent switches at `soft`, a tool that writes to the server, or destroys something
+/// anywhere, says in its own description that the person must say yes first. The description is
+/// where the rule has to be, because a client puts it in front of the model on every listing. A
+/// setting of this daemon's own, such as the server address, is not in that class, which is why the
+/// admin door is checked for destroying only.
 #[test]
 fn every_tool_that_writes_to_the_server_or_destroys_asks_first_in_its_own_words() {
     let daemon = daemon();
+    let mut switches = daemon.door("admin");
+    switches.open();
+    switches.text(
+        "offer_tools",
+        json!({ "writing": "soft", "deleting": "soft" }),
+    );
     for door in [None, Some("admin")] {
         let mut conn = match door {
             None => daemon.connect(),
@@ -124,6 +131,92 @@ fn every_tool_that_writes_to_the_server_or_destroys_asks_first_in_its_own_words(
             );
         }
     }
+    switches.text(
+        "offer_tools",
+        json!({ "writing": "free", "deleting": "enforced" }),
+    );
+}
+
+/// The consent wording follows the switches. A fresh daemon leaves a write free: its description and
+/// the door's instructions ask for no yes, and it carries no marker. A delete still asks. A client
+/// reads the instructions when it connects, so each position is read on a new connection.
+#[test]
+fn the_consent_wording_is_there_only_while_the_switch_asks() {
+    let daemon = daemon();
+    let mut admin = daemon.door("admin");
+    admin.open();
+    let listed = |name: &str| {
+        let mut calendar = daemon.connect();
+        calendar.open();
+        let tool = calendar
+            .list_all("tools/list", "tools")
+            .into_iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap_or_else(|| panic!("{name} is not listed"));
+        let instructions = calendar.instructions().expect("instructions").to_owned();
+        (tool, instructions)
+    };
+    let asks = |tool: &mcp::Value| {
+        tool["description"]
+            .as_str()
+            .unwrap_or("")
+            .contains("said yes to this exact action")
+    };
+
+    // The start: writing is free, deleting asks.
+    let (create, instructions) = listed("create_event");
+    assert!(!asks(&create), "{create}");
+    assert!(
+        create["_meta"]
+            .get("anthropic/requiresUserInteraction")
+            .is_none(),
+        "{create}"
+    );
+    assert!(asks(&listed("delete_event").0));
+    assert!(
+        instructions.contains("Every tool that removes something needs the person to say yes"),
+        "{instructions}"
+    );
+
+    admin.text("offer_tools", json!({ "writing": "soft" }));
+    let (create, instructions) = listed("create_event");
+    assert!(asks(&create), "{create}");
+    assert!(
+        instructions.contains("Every tool that adds, changes or removes something"),
+        "{instructions}"
+    );
+
+    admin.text(
+        "offer_tools",
+        json!({ "writing": "free", "deleting": "free" }),
+    );
+    for free in ["create_event", "update_todo", "delete_event", "delete_todo"] {
+        let (tool, instructions) = listed(free);
+        assert!(!asks(&tool), "{free} still asks: {tool}");
+        assert!(
+            tool["_meta"]
+                .get("anthropic/requiresUserInteraction")
+                .is_none(),
+            "{free} is still marked: {tool}"
+        );
+        assert!(
+            !instructions.contains("say yes"),
+            "the door still asks: {instructions}"
+        );
+        assert!(
+            instructions.contains("do not rephrase it and ask again"),
+            "{instructions}"
+        );
+        assert!(
+            instructions.contains("Do not reach this daemon by any other route"),
+            "{instructions}"
+        );
+    }
+
+    admin.text(
+        "offer_tools",
+        json!({ "writing": "free", "deleting": "enforced" }),
+    );
 }
 
 /// Each door is its own MCP. A door that offered both sets would make the split pointless, and one
@@ -449,7 +542,7 @@ fn the_task_tools_can_be_switched_off_and_then_they_are_not_there() {
 
 /// The consent switches on the admin door take the tools that change something off the calendar
 /// door, or mark them so the client must put every call to the person. A fresh daemon asks for a
-/// delete and leaves a write to its own description, and the status reports the switches under the
+/// delete and asks nothing for a write, and the status reports the switches under the
 /// names `offer_tools` takes.
 ///
 /// This test puts the switches back where it found them, because every test in this file shares one
@@ -470,7 +563,7 @@ fn the_consent_switches_hide_the_changing_tools_or_mark_them_to_ask() {
     };
 
     let status = admin.resource(mcp::STATUS);
-    assert_eq!(status["writing"], "soft", "{status}");
+    assert_eq!(status["writing"], "free", "{status}");
     assert_eq!(status["deleting"], "enforced", "{status}");
     for asks in ["delete_event", "delete_todo"] {
         assert!(confirming(&mut calendar, asks), "{asks} does not ask");
@@ -504,7 +597,7 @@ fn the_consent_switches_hide_the_changing_tools_or_mark_them_to_ask() {
 
     admin.text(
         "offer_tools",
-        json!({ "writing": "soft", "deleting": "enforced" }),
+        json!({ "writing": "free", "deleting": "enforced" }),
     );
     assert_eq!(tool_names(&mut calendar).len(), 10);
     assert!(

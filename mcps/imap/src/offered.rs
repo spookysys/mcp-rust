@@ -1,14 +1,17 @@
 //! The switches for the mail tools that send mail and that move it about.
 //!
-//! Each switch has three positions. `hidden` removes its tools from the mail door: a call then answers
-//! `no such tool`, the same as for a tool that never existed. `enforced` offers the tools and marks each
-//! one `anthropic/requiresUserInteraction`, so the client must put every call to the person; Claude
-//! Code enforces that, and other clients ignore it today. `soft` offers the tools with no forced
-//! question. One value per action, so there is no impossible combination to guard against.
+//! Each switch has four positions. `hidden` removes its tools from the mail door: a call then answers
+//! `no such tool`, the same as for a tool that never existed. `free` offers the tools, and nothing
+//! tells the agent to ask the person first. `soft` offers the tools, and each tool's description and
+//! the door's instructions tell the agent to get a yes. `enforced` does the same and also marks each
+//! tool `anthropic/requiresUserInteraction`, so the client must put every call to the person; Claude
+//! Code enforces that, and other clients ignore it today. One value per action, so there is no
+//! impossible combination to guard against.
 //!
 //! The switches are settings, so they live in the config directory through [`mcp::store`]. They
-//! start at `enforced`. The admin door's `offer_tools` changes them, and the status card reports them
-//! under the same names, so the Cockpit page shows three dropdowns with no page code.
+//! start at `enforced`, because a sent mail reaches another person and a delete removes something.
+//! The admin door's `offer_tools` changes them, and the status card reports them under the same
+//! names, so the Cockpit page shows a dropdown each with no page code.
 
 use std::sync::Mutex;
 
@@ -28,6 +31,8 @@ pub enum Switch {
     Enforced,
     /// The tools are offered, and the asking is left to each tool's own description.
     Soft,
+    /// The tools are offered, and nothing tells the agent to ask the person first.
+    Free,
 }
 
 impl Switch {
@@ -38,8 +43,9 @@ impl Switch {
             "hidden" | "off" => Ok(Switch::Hidden),
             "enforced" | "ask" => Ok(Switch::Enforced),
             "soft" | "on" => Ok(Switch::Soft),
+            "free" => Ok(Switch::Free),
             other => Err(format!(
-                "`{other}` is not a switch position; use hidden, soft, or enforced"
+                "`{other}` is not a switch position; use hidden, free, soft, or enforced"
             )),
         }
     }
@@ -49,7 +55,14 @@ impl Switch {
             Switch::Hidden => "hidden",
             Switch::Enforced => "enforced",
             Switch::Soft => "soft",
+            Switch::Free => "free",
         }
+    }
+
+    /// Whether the agent is told to get a yes from the person. The door uses this to decide if a
+    /// tool's description and the door's instructions carry the consent wording.
+    pub fn asks(self) -> bool {
+        matches!(self, Switch::Soft | Switch::Enforced)
     }
 }
 
@@ -68,7 +81,7 @@ pub struct Offered {
 static CACHE: Mutex<Option<Offered>> = Mutex::new(None);
 
 /// The switches right now. The lib asks on every `tools/list` and `tools/call`, so this answers from
-/// memory after the first read. A file that will not parse answers all-`ask`, because losing tools
+/// memory after the first read. A file that will not parse answers all-`enforced`, because losing tools
 /// over a broken file would be a worse failure than offering them with the question forced.
 pub fn offered() -> Offered {
     let mut cached = mcp::lock(&CACHE, "the tool switches");

@@ -173,15 +173,17 @@ with an agent and let it call those tools for you.
 
 ### Safety
 
-Every tool that sends or deletes tells your agent, in its description, to show you what it is about to
-do and to wait for your yes. That is words, and a model can ignore words, so there are switches and
-guards enforced in code:
+The servers ask you only when an action reaches another person or destroys something, and they ask
+one time. A tool that sends or deletes tells your agent, in its description, to show you what it is
+about to do and to wait for your yes. That is words, and a model can ignore words, so there are
+switches and guards enforced in code:
 
 - `imap`, `caldav`, `gdrive`, and `bowser` have an "Active consent" card on their Cockpit page,
-  with one switch for each group of tools. Each switch has three positions. **Disabled** hides those
-  tools from your agent. **Enabled, soft consent** gives your agent the tools, and each tool's
+  with one switch for each group of tools. Each switch has four positions. **Disabled** hides those
+  tools from your agent. **Enabled, no consent** gives your agent the tools, and nothing tells it to
+  ask you first. **Enabled, soft consent** gives your agent the tools, and each tool's
   description tells it to show you what it will do and wait for your yes; agents usually obey that,
-  and nothing makes them. **Enabled, enforced consent** marks each tool
+  and nothing makes them. **Enabled, enforced consent** does the same and also marks each tool
   `anthropic/requiresUserInteraction`, so the client puts every call to you whatever the agent
   decides: Claude Code obeys the mark in every mode, with no way to allowlist past it, and other
   clients ignore it today. For OpenCode, `cargo xtask install` prints one rule per server that puts

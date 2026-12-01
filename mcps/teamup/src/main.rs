@@ -46,27 +46,18 @@ fn uid_arg() -> Value {
     })
 }
 
-/// The rule every tool that changes a calendar carries, after its own description.
+/// The rule a tool that removes something carries, as the last paragraph of its description.
 ///
-/// It goes in the description because that is what a client puts in front of the model on every
-/// `tools/list`. The model meets the rule at each listing rather than once when it connected, so a long
-/// conversation cannot drift away from it. The calendar door says it again in `instructing`.
+/// It goes with the tool because a client puts the description in front of the model on every
+/// `tools/list`. The model meets the rule at each listing, so a long conversation cannot drift away
+/// from it. The calendar door says it again in `instructing`.
 ///
-/// One yes, not the two that `mcps/imap` asks for before it sends. Nothing here reaches another person:
-/// this backend writes events to the person's own calendars, it sends no invitation, and Teamup tells
-/// nobody else about a change by itself. Asking twice to put an entry in your own calendar is a rule
-/// people learn to click past, and that habit would be paid for where it matters, which is a mail that
-/// cannot be recalled.
-macro_rules! ask_first {
-    ($what:literal) => {
-        concat!(
-            $what,
-            "\n\nDo not call this until the person has said yes to this exact action. Tell them what \
-             it changes and how much of it, then wait for a clear yes. \"ok\" or no objection is not \
-             a yes. If they say no, do not rephrase it and ask again."
-        )
-    };
-}
+/// One yes, and only before a removal. An added or changed event reaches nobody and can be changed
+/// back: this backend writes events to the person's own calendars, it sends no invitation, and
+/// Teamup tells nobody else about a change by itself. A removed event does not go to a bin.
+const ASK_FIRST: &str = "Do not call this until the person has said yes to this exact action. Tell \
+    them what it changes and how much of it, then wait for a clear yes. \"ok\" or no objection is \
+    not a yes. If they say no, do not rephrase it and ask again.";
 
 /// The calendar door: reads first, then the writes, then the one that removes. A door is sorted by what
 /// each tool does to the world, and this list has nothing behind a switch, so it is fixed.
@@ -102,10 +93,8 @@ const CALENDAR_TOOLS: &[Tool] = &[
     .doing(Hints::READS.networked()),
     Tool::new(
         "create_event",
-        ask_first!(
-            "Add an event, and return the `uid` that addresses it afterwards. Teamup puts every event \
-             in one of the calendar's sub-calendars; leave `subcalendar` out to use the first one."
-        ),
+        "Add an event, and return the `uid` that addresses it afterwards. Teamup puts every event \
+         in one of the calendar's sub-calendars; leave `subcalendar` out to use the first one.",
         || {
             json!({
                 "type": "object",
@@ -128,11 +117,9 @@ const CALENDAR_TOOLS: &[Tool] = &[
     .doing(Hints::WRITES.networked()),
     Tool::new(
         "update_event",
-        ask_first!(
-            "Change an event. Only the fields given are changed and the rest are left as they are. \
-             Passing empty text for `description`, `location`, or `who` clears it. To change one \
-             instance of a repeating event, pass that instance's id, the one carrying `-rid-`."
-        ),
+        "Change an event. Only the fields given are changed and the rest are left as they are. \
+         Passing empty text for `description`, `location`, or `who` clears it. To change one \
+         instance of a repeating event, pass that instance's id, the one carrying `-rid-`.",
         || {
             json!({
                 "type": "object",
@@ -156,10 +143,8 @@ const CALENDAR_TOOLS: &[Tool] = &[
     .doing(Hints::WRITES.networked()),
     Tool::new(
         "delete_event",
-        ask_first!(
-            "Remove an event by its `uid`. It does not go to a bin; Teamup has it or it does not. \
-             For a repeating event, the id of one instance removes only that instance."
-        ),
+        "Remove an event by its `uid`. It does not go to a bin; Teamup has it or it does not. \
+         For a repeating event, the id of one instance removes only that instance.",
         || {
             json!({
                 "type": "object",
@@ -169,6 +154,7 @@ const CALENDAR_TOOLS: &[Tool] = &[
         },
         tools::delete_event,
     )
+    .consenting(ASK_FIRST)
     .titled("Remove an event")
     .doing(Hints::DESTROYS.networked()),
 ];
@@ -248,14 +234,13 @@ const ADMIN_TOOLS: &[Tool] = &[
     .doing(Hints::READS.networked()),
     Tool::new(
         "forget",
-        ask_first!(
-            "Remove the calendar keys from the settings and delete the API key from the keyring. \
-             Nothing on Teamup changes; this daemon simply stops knowing about the calendars. The \
-             API key cannot be recovered from here afterwards."
-        ),
+        "Remove the calendar keys from the settings and delete the API key from the keyring. \
+         Nothing on Teamup changes; this daemon simply stops knowing about the calendars. The \
+         API key cannot be recovered from here afterwards.",
         || json!({ "type": "object", "additionalProperties": false }),
         tools::forget,
     )
+    .consenting(ASK_FIRST)
     .titled("Forget the setup")
     .doing(Hints::DESTROYS)
     .confirming(),
@@ -276,9 +261,9 @@ const DOORS: &[Door] = &[
              `end` is its last day, included: a one-day event on the 21st has `end` the same as \
              `start`. A repeating event comes back as its instances, each id shaped \
              `<event>-rid-<seconds>`, and one instance is changed or removed by passing that id back. \
-             Every tool that adds, changes or removes something needs the person to say yes to that \
-             exact action first: name what you are about to write, and wait. One yes is enough here, \
-             because nothing on this door reaches another person. If the person says no to a call, do \
+             `delete_event` needs the person to say yes to that exact removal first: name the event, \
+             and wait. Adding or changing an event needs no yes, because nothing on this door \
+             reaches another person. If the person says no to a call, do \
              not rephrase it and ask again; ask them what they want instead. Do not reach this daemon \
              by any other route, such as a script on its socket: that is the same act without the \
              person's yes.",

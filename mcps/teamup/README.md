@@ -77,8 +77,9 @@ address of the calendar. The settings directory has mode `0700`.
 An agent on the calendar door can reach only the calendars that you added. A key that arrives in a
 mail does not become usable.
 
-Each tool that changes a calendar tells the agent to get one yes from you first. These tools have no
-consent switches. `forget` is marked so that Claude Code asks you before each call.
+`delete_event` tells the agent to get one yes from you first, because Teamup has no bin. The tools
+that add or change an event do not ask. These tools have no consent switches. `forget` is marked so
+that Claude Code asks you before each call.
 
 For a whole-day event, `end` is the last day, included. This is different from the `caldav` server,
 which follows iCalendar and ends on the day after.

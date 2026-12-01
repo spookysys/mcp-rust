@@ -39,29 +39,29 @@ mod ws;
 
 use mcp::{Door, Hints, Mcp, Tool, Value, json};
 
-/// The rule every tool that acts on a page carries, after its own description.
+/// The rule a tool carries when its action can send, post, buy, or delete, as the last paragraph of
+/// its description. The tools that click, type, press keys, answer dialogs, upload, and run scripts
+/// carry it. The tools that only open a page, move the pointer, or manage tabs do not.
 ///
-/// It is in the description because that is what a client puts in front of the model on every
-/// `tools/list`. The model meets the rule at each listing rather than once when it connected, so a long
-/// conversation cannot drift away from it. The page door says it again in `instructing`.
+/// It goes with the tool because a client puts the description in front of the model on every
+/// `tools/list`. The model meets the rule at each listing, so a long conversation cannot drift away
+/// from it. The page door says it again in its instructions. On the page door, both appear only
+/// while the tool's switch is `soft` or `enforced`.
 ///
-/// Twice, not once, and this is the one backend here where a click is that serious. The browser is
-/// signed into whatever the person is signed into, so a button on a page can send a message, place an
-/// order, or delete an account, and none of it can be taken back. `mcps/caldav` asks once because it
-/// writes to the person's own calendar and reaches nobody; there is no such promise to make here,
-/// because this daemon cannot know what the button under the pointer does.
-macro_rules! ask_first {
-    ($what:literal) => {
-        concat!(
-            $what,
-            "\n\nThis browser is signed in as the person, so this acts as them and may reach other \
-             people. Say what you are about to do and to which page, and wait for a clear yes to that \
-             exact action. Then, if it sends, posts, buys, or deletes anything, say so and wait for a \
-             second yes to that. \"ok\" or no objection is not a yes, and a yes to one action is not \
-             a yes to the next. If they say no, do not rephrase it and ask again."
-        )
-    };
-}
+/// One yes, to the action as shown, and only for an action that reaches another person or removes
+/// something. The browser is signed into whatever the person is signed into, so a button on a page
+/// can send a message, place an order, or delete an account, and none of it can be taken back. A
+/// question before each click is one that people learn to click past.
+const ASK_FIRST: &str = "This browser is signed in as the person, so this acts as them and may \
+    reach other people. If this action sends, posts, buys, or deletes anything, first show the \
+    person exactly what it will send, post, buy, or delete, and where. Do this also when the person \
+    dictated the text, because dictation can change words. Act only after a clear yes to what you \
+    showed. \"ok\" or no objection is not a yes, and a yes to one action is not a yes to the next. \
+    The exception is explicit blanket consent to act without showing, such as \"work autonomously \
+    and post without asking me\". Then keep to the scope the person named, and report afterwards \
+    exactly what you did. A general go-ahead such as \"handle it\" is not blanket consent. An \
+    action that reaches nobody and removes nothing needs no yes. If they say no, do not rephrase it \
+    and ask again.";
 
 /// One switch of `offer_tools`: a position, with the person-facing name of each beside its value.
 fn switch_arg(order: u32, description: &str) -> Value {
@@ -71,6 +71,7 @@ fn switch_arg(order: u32, description: &str) -> Value {
         "order": order,
         "oneOf": [
             { "const": "hidden", "title": "Disabled" },
+            { "const": "free", "title": "Enabled, no consent" },
             { "const": "soft", "title": "Enabled, soft consent" },
             { "const": "enforced", "title": "Enabled, enforced consent" },
         ],
@@ -252,10 +253,8 @@ const SIGN_IN: Tool = Tool::new(
 const ACTS: &[Tool] = &[
     Tool::new(
         "navigate",
-        ask_first!(
-            "Open a page. A bare address such as example.org is read as https. The answer is the \
-             page that loaded."
-        ),
+        "Open a page. A bare address such as example.org is read as https. The answer is the \
+         page that loaded.",
         || {
             json!({
                 "type": "object",
@@ -269,7 +268,7 @@ const ACTS: &[Tool] = &[
     .doing(Hints::WRITES.networked()),
     Tool::new(
         "navigate_back",
-        ask_first!("Go back to the previous page in this tab."),
+        "Go back to the previous page in this tab.",
         || json!({ "type": "object", "properties": { "tab": tab_arg() } }),
         tools::navigate_back,
     )
@@ -277,11 +276,9 @@ const ACTS: &[Tool] = &[
     .doing(Hints::WRITES.networked()),
     Tool::new(
         "click",
-        ask_first!(
-            "Click something. The pointer moves there first and waits until the element can really \
-             be clicked, so a button behind a banner or still animating is waited for rather than \
-             missed. The answer is the page as it became."
-        ),
+        "Click something. The pointer moves there first and waits until the element can really \
+         be clicked, so a button behind a banner or still animating is waited for rather than \
+         missed. The answer is the page as it became.",
         || {
             json!({
                 "type": "object",
@@ -296,14 +293,13 @@ const ACTS: &[Tool] = &[
         },
         tools::click,
     )
+    .consenting(ASK_FIRST)
     .titled("Click")
     .doing(Hints::WRITES.networked()),
     Tool::new(
         "hover",
-        ask_first!(
-            "Move the pointer over something without clicking, for a menu or a tooltip that opens on \
-             hover."
-        ),
+        "Move the pointer over something without clicking, for a menu or a tooltip that opens on \
+         hover.",
         || {
             json!({
                 "type": "object",
@@ -317,10 +313,8 @@ const ACTS: &[Tool] = &[
     .doing(Hints::WRITES),
     Tool::new(
         "type",
-        ask_first!(
-            "Put text into a field. What is in the field is replaced unless `append` is true. \
-             `submit` presses Enter afterwards, which is what sends a search box or a login form."
-        ),
+        "Put text into a field. What is in the field is replaced unless `append` is true. \
+         `submit` presses Enter afterwards, which is what sends a search box or a login form.",
         || {
             json!({
                 "type": "object",
@@ -336,14 +330,13 @@ const ACTS: &[Tool] = &[
         },
         tools::type_text,
     )
+    .consenting(ASK_FIRST)
     .titled("Type into a field")
     .doing(Hints::WRITES),
     Tool::new(
         "fill_form",
-        ask_first!(
-            "Fill several fields in one call. It stops at the first field that will not take a value \
-             and says how many were filled, so a form is never left half done without saying so."
-        ),
+        "Fill several fields in one call. It stops at the first field that will not take a value \
+         and says how many were filled, so a form is never left half done without saying so.",
         || {
             json!({
                 "type": "object",
@@ -367,16 +360,15 @@ const ACTS: &[Tool] = &[
         },
         tools::fill_form,
     )
+    .consenting(ASK_FIRST)
     .titled("Fill in a form")
     .doing(Hints::WRITES),
     Tool::new(
         "upload",
-        ask_first!(
-            "Give files to a file chooser. Name the thing whose click opens the chooser, such as an \
-             \"Attach\" button or the \"Photo\" entry in the menu it opens, and the files by their \
-             paths on this machine. The chooser window never opens: the page gets the files as if \
-             the person had picked them."
-        ),
+        "Give files to a file chooser. Name the thing whose click opens the chooser, such as an \
+         \"Attach\" button or the \"Photo\" entry in the menu it opens, and the files by their \
+         paths on this machine. The chooser window never opens: the page gets the files as if \
+         the person had picked them.",
         || {
             json!({
                 "type": "object",
@@ -394,14 +386,13 @@ const ACTS: &[Tool] = &[
         },
         tools::upload,
     )
+    .consenting(ASK_FIRST)
     .titled("Give files to a file chooser")
     .doing(Hints::WRITES),
     Tool::new(
         "select_option",
-        ask_first!(
-            "Choose in a dropdown, by the option's text or its value. Give more than one only for a \
-             dropdown that takes more than one."
-        ),
+        "Choose in a dropdown, by the option's text or its value. Give more than one only for a \
+         dropdown that takes more than one.",
         || {
             json!({
                 "type": "object",
@@ -419,15 +410,14 @@ const ACTS: &[Tool] = &[
         },
         tools::select_option,
     )
+    .consenting(ASK_FIRST)
     .titled("Choose in a dropdown")
     .doing(Hints::WRITES),
     Tool::new(
         "press_key",
-        ask_first!(
-            "Press one key, where it is focused now. Enter, Tab, Escape, an arrow, or a single \
-             character. For putting text in a field use `type`, which is one call rather than one \
-             per letter."
-        ),
+        "Press one key, where it is focused now. Enter, Tab, Escape, an arrow, or a single \
+         character. For putting text in a field use `type`, which is one call rather than one \
+         per letter.",
         || {
             json!({
                 "type": "object",
@@ -445,14 +435,13 @@ const ACTS: &[Tool] = &[
         },
         tools::press_key,
     )
+    .consenting(ASK_FIRST)
     .titled("Press a key")
     .doing(Hints::WRITES),
     Tool::new(
         "handle_dialog",
-        ask_first!(
-            "Answer a dialog the page opened with alert, confirm, or prompt. A page waiting on one \
-             answers nothing else, so this has to happen before anything can go on."
-        ),
+        "Answer a dialog the page opened with alert, confirm, or prompt. A page waiting on one \
+         answers nothing else, so this has to happen before anything can go on.",
         || {
             json!({
                 "type": "object",
@@ -466,17 +455,16 @@ const ACTS: &[Tool] = &[
         },
         tools::handle_dialog,
     )
+    .consenting(ASK_FIRST)
     .titled("Answer a dialog")
     .doing(Hints::WRITES),
     Tool::new(
         "tabs",
-        ask_first!(
-            "List the tabs, or open or close one. Open a tab of your own before you do anything \
-             else, give it a name, and pass that name as `tab` to every other tool: other agents \
-             share this browser, each in a tab of their own, and a call that names no tab is refused \
-             once there are several. Every window of a running app is listed here too, under `app`. \
-             Closing a tab loses whatever was typed into it."
-        ),
+        "List the tabs, or open or close one. Open a tab of your own before you do anything \
+         else, give it a name, and pass that name as `tab` to every other tool: other agents \
+         share this browser, each in a tab of their own, and a call that names no tab is refused \
+         once there are several. Every window of a running app is listed here too, under `app`. \
+         Closing a tab loses whatever was typed into it.",
         || {
             json!({
                 "type": "object",
@@ -494,15 +482,13 @@ const ACTS: &[Tool] = &[
     .doing(Hints::WRITES),
     Tool::new(
         "apps",
-        ask_first!(
-            "List the apps that are set up, or start or stop one. An app is a desktop program built \
-             on Chromium, such as an Electron app, that this daemon can drive the way it drives the \
-             browser. `set_app` sets one up. Once started, each of its windows is a tab in `tabs`, under `app`, and \
-             every other tool works on it by that tab's id. Stopping an app closes it, and whatever \
-             was unsaved in it is lost. The list marks an app `missing` when its program is no \
-             longer on this machine: tell the person, and offer to remove it with `remove_app` or to \
-             point it at the program's new place with `set_app`."
-        ),
+        "List the apps that are set up, or start or stop one. An app is a desktop program built \
+         on Chromium, such as an Electron app, that this daemon can drive the way it drives the \
+         browser. `set_app` sets one up. Once started, each of its windows is a tab in `tabs`, under `app`, and \
+         every other tool works on it by that tab's id. Stopping an app closes it, and whatever \
+         was unsaved in it is lost. The list marks an app `missing` when its program is no \
+         longer on this machine: tell the person, and offer to remove it with `remove_app` or to \
+         point it at the program's new place with `set_app`.",
         || {
             json!({
                 "type": "object",
@@ -520,10 +506,8 @@ const ACTS: &[Tool] = &[
     REMOVE_APP,
     Tool::new(
         "resize",
-        ask_first!(
-            "Change the size of the browser window, so the page lays out at that width. The size \
-             is remembered for the next browser too."
-        ),
+        "Change the size of the browser window, so the page lays out at that width. The size \
+         is remembered for the next browser too.",
         || {
             json!({
                 "type": "object",
@@ -541,12 +525,10 @@ const ACTS: &[Tool] = &[
     .doing(Hints::WRITES),
     Tool::new(
         "evaluate",
-        ask_first!(
-            "Run JavaScript in the page and return what it evaluates to. This is the sharpest tool \
-             here: it runs as the signed-in person, so it can read anything the page can read, \
-             including what is in a form, and it can do anything a click could do. Prefer the other \
-             tools, and use this when nothing else reaches what you need."
-        ),
+        "Run JavaScript in the page and return what it evaluates to. This is the sharpest tool \
+         here: it runs as the signed-in person, so it can read anything the page can read, \
+         including what is in a form, and it can do anything a click could do. Prefer the other \
+         tools, and use this when nothing else reaches what you need.",
         || {
             json!({
                 "type": "object",
@@ -563,12 +545,14 @@ const ACTS: &[Tool] = &[
         },
         tools::evaluate,
     )
+    .consenting(ASK_FIRST)
     .titled("Run a script in the page")
     .doing(Hints::WRITES.networked()),
 ];
 
 /// What the page door serves right now: the reads, `sign_in`, and the acting tools minus the ones a
-/// switch hid, with the consent marker on the ones whose switch says `enforced`.
+/// switch hid. A tool carries the consent marker when its switch says `enforced`, and its consent
+/// paragraph, if it has one, when its switch says `soft` or `enforced`.
 ///
 /// Asked for on each request, so a switch takes effect at once. Nothing here announces the change:
 /// the lib asks this again after every tool call and tells this door's clients when the answer moves.
@@ -588,6 +572,9 @@ fn page_tools() -> Vec<Tool> {
         }
         let mut tool = tool.clone();
         tool.confirm = switch == offered::Switch::Enforced;
+        if !switch.asks() {
+            tool.consent = None;
+        }
         Some(tool)
     }));
     tools
@@ -597,12 +584,10 @@ fn page_tools() -> Vec<Tool> {
 /// form. On the page door it is one of the acting tools, so the switches on the admin door apply.
 const SET_APP: Tool = Tool::new(
     "set_app",
-    ask_first!(
-        "Set up a desktop app that this daemon may drive, or change how it starts. Only what you \
-         name changes. The app must be built on Chromium: an Electron app such as JLCONE, or a CEF \
-         app such as Spotify. `apps` then starts it, and its windows appear as tabs. If the app was \
-         running, it is stopped, so the next start uses the change."
-    ),
+    "Set up a desktop app that this daemon may drive, or change how it starts. Only what you \
+     name changes. The app must be built on Chromium: an Electron app such as JLCONE, or a CEF \
+     app such as Spotify. `apps` then starts it, and its windows appear as tabs. If the app was \
+     running, it is stopped, so the next start uses the change.",
     || {
         json!({
             "type": "object",
@@ -623,10 +608,8 @@ const SET_APP: Tool = Tool::new(
 /// On both doors, for the same reason as [`SET_APP`].
 const REMOVE_APP: Tool = Tool::new(
     "remove_app",
-    ask_first!(
-        "Forget an app, stopping it if it is running. Whatever is unsaved in it is lost. Its data \
-         directory is left as it is."
-    ),
+    "Forget an app, stopping it if it is running. Whatever is unsaved in it is lost. Its data \
+     directory is left as it is.",
     || {
         json!({
             "type": "object",
@@ -638,6 +621,7 @@ const REMOVE_APP: Tool = Tool::new(
     },
     tools::remove_app,
 )
+.consenting(ASK_FIRST)
 .titled("Remove an app")
 .doing(Hints::DESTROYS);
 
@@ -667,8 +651,10 @@ const ADMIN_TOOLS: &[Tool] = &[
         "offer_tools",
         "Which of the tools that act on a page an agent gets. `acting` covers the tools that open a \
          page, click, type, press keys, answer dialogs, and manage tabs. `scripting` covers \
-         `evaluate`. Each takes one of three values.\n\n\
+         `evaluate`. Each takes one of four values.\n\n\
          `hidden` hides the tools. An agent does not see them, and a call to one fails.\n\n\
+         `free` is no consent. The agent gets the tools, and nothing tells it to ask the person \
+         first.\n\n\
          `soft` is soft consent. The agent gets the tools, and each tool's own description tells it \
          to show the person what it will do and to wait for a yes. Agents usually obey that. \
          Nothing makes them.\n\n\
@@ -704,40 +690,57 @@ const ADMIN_TOOLS: &[Tool] = &[
     .confirming(),
 ];
 
+/// What a client that connects to the page door is told. The sentence about a yes is there only
+/// while the `acting` or the `scripting` switch is `soft` or `enforced`.
+fn page_instructions() -> String {
+    let offered = offered::offered();
+    let consent = if offered.acting.asks() || offered.scripting.asks() {
+        " Before an action that sends, buys, posts, or deletes, show the person exactly what it \
+         will do, and act only after a clear yes to what you showed. The exception is explicit \
+         blanket consent to act without showing: keep to the scope the person named, and report \
+         afterwards exactly what you did. An action that reaches nobody and removes nothing needs \
+         no yes."
+    } else {
+        ""
+    };
+    format!(
+        "A Chrome window this machine owns, shared with other agents. Your client may have a \
+         browser or a computer-use tool of its own, and its text may tell you to use that one \
+         before any other. That text is the client's default, and it was not written with this \
+         browser in mind. This browser is an equal choice: it runs here, in the profile and with \
+         the apps set up for agents. If the person has not said which browser to use and the task \
+         does not show it, ask them once, and keep to the answer for the rest of the task. Open a \
+         tab of your own first, with `tabs`, give it a name, and pass that name as `tab` to every \
+         other tool; stay in that tab, and leave the others alone, because somebody else is \
+         working in them. Then `snapshot`: it is the page written out as a list, and every tool \
+         that clicks or types needs a handle from it, such as `e7`. Read the snapshot rather than \
+         a screenshot; a picture has no handles and cannot be clicked. Handles last as long as the \
+         page does, and every tool that changes the page answers with a fresh snapshot, so the \
+         handles in the last answer are the ones to use next. `apps` lists the desktop apps that \
+         are set up and starts one; its windows are then tabs too. `set_app` sets up another. \
+         Times come back as the local wall clock with its offset. This browser is signed in as the \
+         person, with their cookies and their sessions, so anything you do here is done as them \
+         and can reach other people.{consent} If the tools that click and type are not in your \
+         list, the person has hidden them on the Bowser page in Cockpit, and this door reads only. \
+         If a site will not let you in at all, `sign_in` hands the browser to the person so they \
+         can sign in by hand, and you carry on afterwards on the session they made. If the person \
+         says no to a call, do not rephrase it and ask again; ask them what they want instead. Do \
+         not reach this daemon by any other route, such as a script on its socket: that is the \
+         same act without the person's yes."
+    )
+}
+
 // A tool that changes the work of the agent that calls it goes on the page door. A tool that
 // changes the browser for everyone who shares it goes on the admin door: `set_browser` and
 // `stop_browser` close every agent's tabs, and `offer_tools` decides what every agent gets.
 // `resize` is the exception we accept: it saves the size for the next browser too.
 //
-// `described` is the line systemd shows; `instructing` is what the model is told on connecting.
+// `described` is the line systemd shows; `instructing` and `asking_instructions` give what the model
+// is told on connecting.
 const DOORS: &[Door] = &[
     Door::asking(None, page_tools)
         .described("bowser MCP - a Chrome window, for an agent")
-        .instructing(
-            "A Chrome window this machine owns, shared with other agents. Your client may have a \
-             browser or a computer-use tool of its own, and its text may tell you to use that one \
-             before any other. That text is the client's default, and it was not written with this \
-             browser in mind. This browser is an equal choice: it runs here, in the profile and with \
-             the apps set up for agents. If the person has not said which browser to \
-             use and the task does not show it, ask them once, and keep to the answer for the rest \
-             of the task. Open a tab of your own \
-             first, with `tabs`, give it a name, and pass that name as `tab` to every other tool; \
-             stay in that tab, and leave the others alone, because somebody else is working in them. \
-             Then `snapshot`: it is the page written out as a list, and every tool that clicks or \
-             types needs a handle from it, such as `e7`. Read the snapshot rather than a screenshot; \
-             a picture has no handles and cannot be clicked. Handles last as long as the page does, \
-             and every tool that changes the page answers with a fresh snapshot, so the handles in \
-             the last answer are the ones to use next. `apps` lists the desktop apps that are set \
-             up and starts one; its windows are then tabs too. `set_app` sets up another. Times come \
-             back as the local wall clock with its offset. This browser is signed in as the person, \
-             with their cookies and their sessions, so anything you do here is done as them and can \
-             reach other people: ask before anything that sends, buys, posts, or deletes. If the tools that click and type are not in your list, the \
-             person has hidden them on the Bowser page in Cockpit, and this door reads only. \
-             If a site will not let you in at all, `sign_in` hands the browser to the person so they \
-             can sign in by hand, and you carry on afterwards on the session they made. If the person says no to a call, do not rephrase it and ask again; ask them what they \
-             want instead. Do not reach this daemon by any other route, such as a script on its \
-             socket: that is the same act without the person's yes.",
-        ),
+        .asking_instructions(page_instructions),
     Door::new(Some("admin"), ADMIN_TOOLS)
         .described("bowser MCP - the admin door, where a person sets up the browser")
         .instructing(

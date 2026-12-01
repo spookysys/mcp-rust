@@ -34,25 +34,17 @@ mod tools;
 
 use mcp::{Door, Hints, Mcp, Tool, Value, json};
 
-/// The rule every tool that changes something carries, after its own description.
+/// The rule a tool that changes something carries, as the last paragraph of its description.
 ///
-/// It is in the description because that is what a client puts in front of the model on every
-/// `tools/list`. The model meets the rule at each listing rather than once when it connected, so a long
-/// conversation cannot drift away from it. The drive door says it again in `instructing`.
+/// It goes with the tool because a client puts the description in front of the model on every
+/// `tools/list`. The model meets the rule at each listing, so a long conversation cannot drift away
+/// from it. The drive door says it again in its instructions. On the drive door, both appear only
+/// while the tool's switch is `soft` or `enforced`.
 ///
-/// One yes, not the two `mcps/imap` asks for before it sends. Nothing here reaches another person: this
-/// backend writes one cell in the person's own spreadsheet and has no way to share a file, invite
-/// anybody, or send anything. Asking twice to edit your own spreadsheet is a rule people learn to click
-/// past, and that habit would be paid for where it matters, which is a mail that cannot be recalled.
-macro_rules! ask_first {
-    ($what:literal) => {
-        concat!(
-            $what,
-            "\n\nDo not call this until the person has said yes to this exact action. Tell them what \
-             it changes and where, then wait for a clear yes. \"ok\" or no objection is not a yes."
-        )
-    };
-}
+/// One yes. Nothing here reaches another person: this backend has no way to share a file, invite
+/// anybody, or send anything.
+const ASK_FIRST: &str = "Do not call this until the person has said yes to this exact action. Tell \
+    them what it changes and where, then wait for a clear yes. \"ok\" or no objection is not a yes.";
 
 /// One switch of `offer_tools`: a position, with the person-facing name of each beside its value.
 fn switch_arg(order: u32, description: &str) -> Value {
@@ -62,10 +54,56 @@ fn switch_arg(order: u32, description: &str) -> Value {
         "order": order,
         "oneOf": [
             { "const": "hidden", "title": "Disabled" },
+            { "const": "free", "title": "Enabled, no consent" },
             { "const": "soft", "title": "Enabled, soft consent" },
             { "const": "enforced", "title": "Enabled, enforced consent" },
         ],
     })
+}
+
+/// The switch a drive tool is behind, or `None` for a tool that only reads.
+fn switch_of(tool: &str, offered: offered::Offered) -> Option<offered::Switch> {
+    match tool {
+        "update_cell" => Some(offered.writing),
+        "rename_file" | "move_file" | "create_folder" => Some(offered.organising),
+        "trash_file" | "restore_file" => Some(offered.trashing),
+        "download_file" => Some(offered.downloading),
+        "upload_file" => Some(offered.uploading),
+        _ => None,
+    }
+}
+
+/// What a client that connects to the drive door is told. The sentence about a yes names the tools
+/// whose switch is `soft` or `enforced`, and it is absent when there is none.
+fn drive_instructions() -> String {
+    let offered = offered::offered();
+    let asking: Vec<String> = DRIVE_TOOLS
+        .iter()
+        .filter(|tool| switch_of(tool.name, offered).is_some_and(offered::Switch::asks))
+        .map(|tool| format!("`{}`", tool.name))
+        .collect();
+    let consent = if asking.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "These tools need the person to say yes to that exact action first: {}. One yes is \
+             enough, because nothing here can share a file, invite anybody, or send anything; an \
+             upload lands only in the person's own Drive. ",
+            asking.join(", ")
+        )
+    };
+    format!(
+        "Files on Google Drive and the cells in a Google spreadsheet, read live rather than from \
+         a local copy. Call `search_files` first: every other tool needs a `file_id` from it, and \
+         it also reports this machine's clock and zone. A search matches the text inside a file as \
+         well as its name, so search for what the document says, not only for what it is called. \
+         Times come back as the local wall clock with its offset, such as \
+         2026-08-21T16:30:00+02:00. `read_file` returns text and says so when a file has none; \
+         `download_file` puts anything on disk and returns the path, which is also the way to \
+         handle a file too big to read into the conversation. {consent}When a call says the token \
+         has expired, call `authorise` and open the address it answers with; the person says yes \
+         to Google there."
+    )
 }
 
 /// What the drive door serves right now.
@@ -78,19 +116,17 @@ fn drive_tools() -> Vec<Tool> {
     let mut tools: Vec<Tool> = DRIVE_TOOLS
         .iter()
         .filter_map(|tool| {
-            let switch = match tool.name {
-                "update_cell" => offered.writing,
-                "rename_file" | "move_file" | "create_folder" => offered.organising,
-                "trash_file" | "restore_file" => offered.trashing,
-                "download_file" => offered.downloading,
-                "upload_file" => offered.uploading,
-                _ => offered::Switch::Soft,
+            let Some(switch) = switch_of(tool.name, offered) else {
+                return Some(tool.clone());
             };
             if switch == offered::Switch::Hidden {
                 return None;
             }
             let mut tool = tool.clone();
             tool.confirm = switch == offered::Switch::Enforced;
+            if !switch.asks() {
+                tool.consent = None;
+            }
             Some(tool)
         })
         .collect();
@@ -211,13 +247,11 @@ const DRIVE_TOOLS: &[Tool] = &[
     .doing(Hints::READS.networked()),
     Tool::new(
         "download_file",
-        ask_first!(
-            "Put a file on this machine's disk and return the path to it. This is how to get at \
-             anything `read_file` cannot return: a PDF, a picture, an archive. A file made in \
-             Google's editors is converted on the way out, a Doc to PDF and a Sheet to .xlsx. An \
-             existing file is never overwritten; a second copy gets a number. Say which file you are \
-             about to copy and where it will land."
-        ),
+        "Put a file on this machine's disk and return the path to it. This is how to get at \
+         anything `read_file` cannot return: a PDF, a picture, an archive. A file made in \
+         Google's editors is converted on the way out, a Doc to PDF and a Sheet to .xlsx. An \
+         existing file is never overwritten; a second copy gets a number. Say which file you are \
+         about to copy and where it will land.",
         || {
             json!({
                 "type": "object",
@@ -233,16 +267,15 @@ const DRIVE_TOOLS: &[Tool] = &[
         },
         tools::download_file,
     )
+    .consenting(ASK_FIRST)
     .titled("Download a file")
     .doing(Hints::WRITES.networked()),
     Tool::new(
         "upload_file",
-        ask_first!(
-            "Put a file from this machine into Drive. The file leaves this machine, and anyone the \
-             folder is shared with can see it. Say which file and which folder before you call this. \
-             A file bigger than 5 MB is refused, because Google needs a resumable session for one and \
-             this daemon does not open one."
-        ),
+        "Put a file from this machine into Drive. The file leaves this machine, and anyone the \
+         folder is shared with can see it. Say which file and which folder before you call this. \
+         A file bigger than 5 MB is refused, because Google needs a resumable session for one and \
+         this daemon does not open one.",
         || {
             json!({
                 "type": "object",
@@ -265,16 +298,15 @@ const DRIVE_TOOLS: &[Tool] = &[
         },
         tools::upload_file,
     )
+    .consenting(ASK_FIRST)
     .titled("Upload a file")
     .doing(Hints::WRITES.networked()),
     Tool::new(
         "update_cell",
-        ask_first!(
-            "Write one cell of a spreadsheet. The value replaces whatever is in that cell, and the \
-             old one is not kept anywhere this daemon can reach. By default Google reads the value \
-             the way it reads something a person types into the cell, so a number becomes a number \
-             and text beginning with = becomes a formula; `raw` stores it as text exactly as given."
-        ),
+        "Write one cell of a spreadsheet. The value replaces whatever is in that cell, and the \
+         old one is not kept anywhere this daemon can reach. By default Google reads the value \
+         the way it reads something a person types into the cell, so a number becomes a number \
+         and text beginning with = becomes a formula; `raw` stores it as text exactly as given.",
         || {
             json!({
                 "type": "object",
@@ -295,11 +327,12 @@ const DRIVE_TOOLS: &[Tool] = &[
         },
         tools::update_cell,
     )
+    .consenting(ASK_FIRST)
     .titled("Write a cell")
     .doing(Hints::WRITES.networked()),
     Tool::new(
         "create_folder",
-        ask_first!("Make a folder, at the top of the drive or inside another one."),
+        "Make a folder, at the top of the drive or inside another one.",
         || {
             json!({
                 "type": "object",
@@ -312,14 +345,13 @@ const DRIVE_TOOLS: &[Tool] = &[
         },
         tools::create_folder,
     )
+    .consenting(ASK_FIRST)
     .titled("Make a folder")
     .doing(Hints::WRITES.networked()),
     Tool::new(
         "rename_file",
-        ask_first!(
-            "Give a file another name. The file itself is untouched, but anybody looking for it \
-             under the old name will not find it."
-        ),
+        "Give a file another name. The file itself is untouched, but anybody looking for it \
+         under the old name will not find it.",
         || {
             json!({
                 "type": "object",
@@ -332,14 +364,13 @@ const DRIVE_TOOLS: &[Tool] = &[
         },
         tools::rename_file,
     )
+    .consenting(ASK_FIRST)
     .titled("Rename a file")
     .doing(Hints::WRITES.networked()),
     Tool::new(
         "move_file",
-        ask_first!(
-            "Move a file into another folder. It leaves every folder it was in. The file is \
-             unchanged, and the person who goes looking where they left it is the one who notices."
-        ),
+        "Move a file into another folder. It leaves every folder it was in. The file is \
+         unchanged, and the person who goes looking where they left it is the one who notices.",
         || {
             json!({
                 "type": "object",
@@ -352,11 +383,12 @@ const DRIVE_TOOLS: &[Tool] = &[
         },
         tools::move_file,
     )
+    .consenting(ASK_FIRST)
     .titled("Move a file")
     .doing(Hints::WRITES.networked()),
     Tool::new(
         "restore_file",
-        ask_first!("Take a file back out of the bin, to where it was."),
+        "Take a file back out of the bin, to where it was.",
         || {
             json!({
                 "type": "object",
@@ -366,16 +398,15 @@ const DRIVE_TOOLS: &[Tool] = &[
         },
         tools::restore_file,
     )
+    .consenting(ASK_FIRST)
     .titled("Restore from the bin")
     .doing(Hints::WRITES.networked()),
     Tool::new(
         "trash_file",
-        ask_first!(
-            "Put a file in Drive's bin. It stays there for thirty days and `restore_file` brings it \
-             back; after that Google removes it and nothing here can. This is the nearest thing to \
-             deleting that this daemon has, and that is deliberate: there is no tool that deletes \
-             for good."
-        ),
+        "Put a file in Drive's bin. It stays there for thirty days and `restore_file` brings it \
+         back; after that Google removes it and nothing here can. This is the nearest thing to \
+         deleting that this daemon has, and that is deliberate: there is no tool that deletes \
+         for good.",
         || {
             json!({
                 "type": "object",
@@ -385,6 +416,7 @@ const DRIVE_TOOLS: &[Tool] = &[
         },
         tools::trash_file,
     )
+    .consenting(ASK_FIRST)
     .titled("Put a file in the bin")
     .doing(Hints::DESTROYS.networked()),
 ];
@@ -404,8 +436,10 @@ const ADMIN_TOOLS: &[Tool] = &[
         "offer_tools",
         "Which of the Drive tools that change something an agent gets. `writing` covers \
          `update_cell`; `organising` covers renaming, moving and making folders; `trashing` covers \
-         the bin; `downloading` covers `download_file`. Each takes one of three values.\n\n\
+         the bin; `downloading` covers `download_file`. Each takes one of four values.\n\n\
          `hidden` hides the tool. An agent does not see it, and a call to it fails.\n\n\
+         `free` is no consent. The agent gets the tool, and nothing tells it to ask the person \
+         first.\n\n\
          `soft` is soft consent. The agent gets the tool, and the tool's own description tells it to \
          show the person what it will do and to wait for a yes. Agents usually obey that. Nothing \
          makes them.\n\n\
@@ -462,41 +496,27 @@ const ADMIN_TOOLS: &[Tool] = &[
     .doing(Hints::WRITES),
     Tool::new(
         "forget",
-        ask_first!(
-            "Remove the account and the OAuth client from this machine, and delete both secrets from \
-             the keyring. Nothing on Drive changes; this daemon simply stops being able to reach it. \
-             Neither secret can be recovered from here afterwards."
-        ),
+        "Remove the account and the OAuth client from this machine, and delete both secrets from \
+         the keyring. Nothing on Drive changes; this daemon simply stops being able to reach it. \
+         Neither secret can be recovered from here afterwards.",
         || json!({ "type": "object", "additionalProperties": false }),
         tools::forget,
     )
+    .consenting(ASK_FIRST)
     .titled("Forget the account")
     .doing(Hints::DESTROYS)
     .confirming()
     .grouped("Other tools"),
 ];
 
-// `described` is the line systemd shows; `instructing` is what the model is told on connecting. They
+// `described` is the line systemd shows; `instructing` and `asking_instructions` give what the model
+// is told on connecting. They
 // are different audiences, and each door says its own, because a client that arrived at the admin door
 // should not be told to begin by searching files it cannot reach from there.
 const DOORS: &[Door] = &[
     Door::asking(None, drive_tools)
         .described("gdrive MCP - files on Google Drive, for an agent")
-        .instructing(
-            "Files on Google Drive and the cells in a Google spreadsheet, read live rather than from \
-             a local copy. Call `search_files` first: every other tool needs a `file_id` from it, and \
-             it also reports this machine's clock and zone. A search matches the text inside a file as \
-             well as its name, so search for what the document says, not only for what it is called. \
-             Times come back as the local wall clock with its offset, such as \
-             2026-08-21T16:30:00+02:00. `read_file` returns text and says so when a file has none; \
-             `download_file` puts anything on disk and returns the path, which is also the way to \
-             handle a file too big to read into the conversation. `update_cell` and `upload_file` are \
-             the tools that change something: each needs the person to say yes first, and \
-             `upload_file` to that exact file and that exact folder. One yes is enough, because \
-             nothing here can share a file, invite anybody, or send anything; an upload lands only in \
-             the person's own Drive. When a call says the token has expired, call `authorise` and open \
-             the address it answers with; the person says yes to Google there.",
-        ),
+        .asking_instructions(drive_instructions),
     Door::new(Some("admin"), ADMIN_TOOLS)
         .described("gdrive MCP - the admin door, where a person sets the Google account")
         .instructing(

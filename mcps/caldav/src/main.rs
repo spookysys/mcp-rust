@@ -70,27 +70,19 @@ fn repeats_arg() -> Value {
     })
 }
 
-/// The rule every tool that changes a calendar carries, after its own description.
+/// The rule a tool that changes a calendar carries, as the last paragraph of its description.
 ///
-/// It goes in the description because that is what a client puts in front of the model on every
-/// `tools/list`. The model meets the rule at each listing rather than once when it connected, so a
-/// long conversation cannot drift away from it. The calendar door says it again in `instructing`.
+/// It goes with the tool because a client puts the description in front of the model on every
+/// `tools/list`. The model meets the rule at each listing, so a long conversation cannot drift away
+/// from it. The calendar door says it again in its instructions. On the calendar door, both appear
+/// only while the tool's switch is `soft` or `enforced`.
 ///
-/// One yes, not the two that `mcps/imap` asks for before it sends. Nothing here reaches another
-/// person: this backend writes VEVENTs and VTODOs to the person's own server, it handles no
-/// ATTENDEE, and it speaks no scheduling, so no invitation is ever dispatched. Asking twice to put
-/// an entry in your own calendar is a rule people learn to click past, and that habit would be paid
-/// for where it matters, which is a mail that cannot be recalled.
-macro_rules! ask_first {
-    ($what:literal) => {
-        concat!(
-            $what,
-            "\n\nDo not call this until the person has said yes to this exact action. Tell them what \
-             it changes and how much of it, then wait for a clear yes. \"ok\" or no objection is not \
-             a yes. If they say no, do not rephrase it and ask again."
-        )
-    };
-}
+/// One yes. Nothing here reaches another person: this backend writes VEVENTs and VTODOs to the
+/// person's own server, it handles no ATTENDEE, and it speaks no scheduling, so no invitation is
+/// ever dispatched.
+const ASK_FIRST: &str = "Do not call this until the person has said yes to this exact action. Tell \
+    them what it changes and how much of it, then wait for a clear yes. \"ok\" or no objection is \
+    not a yes. If they say no, do not rephrase it and ask again.";
 
 /// One switch of `offer_tools`: a position, with the person-facing name of each beside its value.
 fn switch_arg(order: u32, description: &str) -> Value {
@@ -100,6 +92,7 @@ fn switch_arg(order: u32, description: &str) -> Value {
         "order": order,
         "oneOf": [
             { "const": "hidden", "title": "Disabled" },
+            { "const": "free", "title": "Enabled, no consent" },
             { "const": "soft", "title": "Enabled, soft consent" },
             { "const": "enforced", "title": "Enabled, enforced consent" },
         ],
@@ -140,11 +133,9 @@ const EVENT_TOOLS: &[Tool] = &[
     .doing(Hints::READS.networked()),
     Tool::new(
         "create_event",
-        ask_first!(
-            "Add an appointment, and return the `uid` that addresses it afterwards. For a whole-day \
-             event give `start` and `end` as bare dates, with `end` the day after the last one, \
-             which is how iCalendar counts."
-        ),
+        "Add an appointment, and return the `uid` that addresses it afterwards. For a whole-day \
+         event give `start` and `end` as bare dates, with `end` the day after the last one, \
+         which is how iCalendar counts.",
         || {
             json!({
                 "type": "object",
@@ -162,15 +153,14 @@ const EVENT_TOOLS: &[Tool] = &[
         },
         tools::create_event,
     )
+    .consenting(ASK_FIRST)
     .titled("Add an appointment")
     .doing(Hints::WRITES.networked()),
     Tool::new(
         "update_event",
-        ask_first!(
-            "Change an appointment. Only the fields given are changed and the rest are left as they \
-             are. Passing empty text for `description` or `location` clears it. Refused if somebody \
-             else changed the event since it was read."
-        ),
+        "Change an appointment. Only the fields given are changed and the rest are left as they \
+         are. Passing empty text for `description` or `location` clears it. Refused if somebody \
+         else changed the event since it was read.",
         || {
             json!({
                 "type": "object",
@@ -189,13 +179,12 @@ const EVENT_TOOLS: &[Tool] = &[
         },
         tools::update_event,
     )
+    .consenting(ASK_FIRST)
     .titled("Change an appointment")
     .doing(Hints::WRITES.networked()),
     Tool::new(
         "delete_event",
-        ask_first!(
-            "Remove an appointment. It does not go to a bin; the server has it or it does not."
-        ),
+        "Remove an appointment. It does not go to a bin; the server has it or it does not.",
         || {
             json!({
                 "type": "object",
@@ -205,6 +194,7 @@ const EVENT_TOOLS: &[Tool] = &[
         },
         tools::delete_event,
     )
+    .consenting(ASK_FIRST)
     .titled("Remove an appointment")
     .doing(Hints::DESTROYS.networked()),
 ];
@@ -239,10 +229,8 @@ const TASK_TOOLS: &[Tool] = &[
     .doing(Hints::READS.networked()),
     Tool::new(
         "create_todo",
-        ask_first!(
-            "Add a task. Only `summary` is needed: a task may have no dates at all. `due` is the \
-             deadline and `start` is when work on it should begin."
-        ),
+        "Add a task. Only `summary` is needed: a task may have no dates at all. `due` is the \
+         deadline and `start` is when work on it should begin.",
         || {
             json!({
                 "type": "object",
@@ -264,14 +252,13 @@ const TASK_TOOLS: &[Tool] = &[
         },
         tools::create_todo,
     )
+    .consenting(ASK_FIRST)
     .titled("Add a task")
     .doing(Hints::WRITES.networked()),
     Tool::new(
         "update_todo",
-        ask_first!(
-            "Change a task. Only the fields given are changed. To mark one done, `complete_todo` is \
-             shorter and records the completion time for you."
-        ),
+        "Change a task. Only the fields given are changed. To mark one done, `complete_todo` is \
+         shorter and records the completion time for you.",
         || {
             json!({
                 "type": "object",
@@ -293,14 +280,13 @@ const TASK_TOOLS: &[Tool] = &[
         },
         tools::update_todo,
     )
+    .consenting(ASK_FIRST)
     .titled("Change a task")
     .doing(Hints::WRITES.networked()),
     Tool::new(
         "complete_todo",
-        ask_first!(
-            "Mark a task done, and record the moment. This is what to call when somebody says a \
-             task is finished."
-        ),
+        "Mark a task done, and record the moment. This is what to call when somebody says a \
+         task is finished.",
         || {
             json!({
                 "type": "object",
@@ -310,14 +296,13 @@ const TASK_TOOLS: &[Tool] = &[
         },
         tools::complete_todo,
     )
+    .consenting(ASK_FIRST)
     .titled("Finish a task")
     .doing(Hints::WRITES.networked()),
     Tool::new(
         "delete_todo",
-        ask_first!(
-            "Remove a task. To keep it but stop it showing as open, set its status to CANCELLED \
-             instead."
-        ),
+        "Remove a task. To keep it but stop it showing as open, set its status to CANCELLED \
+         instead.",
         || {
             json!({
                 "type": "object",
@@ -327,13 +312,14 @@ const TASK_TOOLS: &[Tool] = &[
         },
         tools::delete_todo,
     )
+    .consenting(ASK_FIRST)
     .titled("Remove a task")
     .doing(Hints::DESTROYS.networked()),
 ];
 
 /// What the calendar door serves right now: the event tools, the task tools while they are offered,
-/// minus the ones a consent switch hid, and with the consent marker on the ones whose switch says
-/// `enforced`.
+/// minus the ones a consent switch hid. A tool carries the consent marker when its switch says
+/// `enforced`, and its consent paragraph when its switch says `soft` or `enforced`.
 ///
 /// Asked for on each request, so a switch takes effect at once. Nothing here announces the change:
 /// the lib asks this again after every tool call and tells the calendar door's clients when the
@@ -356,6 +342,9 @@ fn calendar_tools() -> Vec<Tool> {
             }
             let mut tool = tool.clone();
             tool.confirm = switch == offered::Switch::Enforced;
+            if !switch.asks() {
+                tool.consent = None;
+            }
             Some(tool)
         })
         .collect()
@@ -417,8 +406,10 @@ const ADMIN_TOOLS: &[Tool] = &[
         "offer_tools",
         "Which of the calendar tools that change something an agent gets. `writing` covers the tools \
          that add an entry or change one, including finishing a task. `deleting` covers the tools \
-         that remove one. Each takes one of three values.\n\n\
+         that remove one. Each takes one of four values.\n\n\
          `hidden` hides the tools. An agent does not see them, and a call to one fails.\n\n\
+         `free` is no consent. The agent gets the tools, and nothing tells it to ask the person \
+         first.\n\n\
          `soft` is soft consent. The agent gets the tools, and each tool's own description tells it \
          to show the person what it will do and to wait for a yes. Agents usually obey that. \
          Nothing makes them.\n\n\
@@ -460,14 +451,13 @@ const ADMIN_TOOLS: &[Tool] = &[
     .doing(Hints::WRITES),
     Tool::new(
         "forget",
-        ask_first!(
-            "Remove the account and delete its password from the keyring. The calendars on the \
-             server are untouched; this daemon simply stops knowing about them. The password cannot \
-             be recovered from here afterwards."
-        ),
+        "Remove the account and delete its password from the keyring. The calendars on the \
+         server are untouched; this daemon simply stops knowing about them. The password cannot \
+         be recovered from here afterwards.",
         || json!({ "type": "object", "additionalProperties": false }),
         tools::forget,
     )
+    .consenting(ASK_FIRST)
     .titled("Forget the account")
     .doing(Hints::DESTROYS)
     .confirming(),
@@ -541,27 +531,46 @@ const PROMPTS: &[Prompt] = &[
     .titled("What clashes"),
 ];
 
-// `described` is the line systemd shows; `instructing` is what the model is told on connecting. They
+/// What a client that connects to the calendar door is told. The sentence about a yes names only
+/// the kinds of change whose switch is `soft` or `enforced`, and it is absent when neither is.
+fn calendar_instructions() -> String {
+    let offered = offered::offered();
+    let changes = match (offered.writing.asks(), offered.deleting.asks()) {
+        (true, true) => Some("adds, changes or removes"),
+        (true, false) => Some("adds or changes"),
+        (false, true) => Some("removes"),
+        (false, false) => None,
+    };
+    let consent = match changes {
+        Some(changes) => format!(
+            "Every tool that {changes} something needs the person to say yes to that exact action \
+             first: name what you are about to do, and wait. One yes is enough here, because \
+             nothing on this door reaches another person. "
+        ),
+        None => String::new(),
+    };
+    format!(
+        "Calendars and tasks on a CalDAV server, read live rather than from a local copy. Call \
+         `list_calendars` first: every other tool needs a calendar URL from it, and it also \
+         reports this machine's clock and zone. Times come back as the local wall clock with its \
+         offset, such as 2026-08-21T16:30:00+02:00. Write one the same way, or with a Z, or with \
+         no zone at all, which is read as local. A whole-day event has bare dates instead, such \
+         as 2026-08-21, and it ends on the day after the last one, which is how iCalendar \
+         counts. {consent}There is no invitation and no attendee; a change lands on the person's \
+         own server and nobody else is told. If the person says no to a call, do not rephrase it \
+         and ask again; ask them what they want instead. Do not reach this daemon by any other \
+         route, such as a script on its socket: that is the same act without the person's yes."
+    )
+}
+
+// `described` is the line systemd shows; `instructing` and `asking_instructions` give what the model
+// is told on connecting. They
 // are different audiences, and each door says its own, because a client that arrived at the admin door
 // should not be told to start by listing calendars it cannot reach from there.
 const DOORS: &[Door] = &[
     Door::asking(None, calendar_tools)
         .described("caldav MCP - calendars and tasks, for an agent")
-        .instructing(
-            "Calendars and tasks on a CalDAV server, read live rather than from a local copy. Call \
-             `list_calendars` first: every other tool needs a calendar URL from it, and it also \
-             reports this machine's clock and zone. Times come back as the local wall clock with its \
-             offset, such as 2026-08-21T16:30:00+02:00. Write one the same way, or with a Z, or with \
-             no zone at all, which is read as local. A whole-day event has bare dates instead, such \
-             as 2026-08-21, and it ends on the day after the last one, which is how iCalendar \
-             counts. Every tool that adds, changes or removes something \
-             needs the person to say yes to that exact action first: name what you are about to \
-             write, and wait. One yes is enough here, because nothing on this door reaches another \
-             person. There is no invitation and no attendee; a change lands on the person's own \
-             server and nobody else is told. If the person says no to a call, do not rephrase it and ask again; ask them what they \
-             want instead. Do not reach this daemon by any other route, such as a script on its \
-             socket: that is the same act without the person's yes.",
-        )
+        .asking_instructions(calendar_instructions)
         .prompts(PROMPTS),
     Door::new(Some("admin"), ADMIN_TOOLS)
         .described("caldav MCP - the admin door, where a person sets the server and the password")
