@@ -17,12 +17,14 @@ The commands use the default installation directory. Change the path if you inst
     "SessionStart": [{"hooks": [{"type": "command", "command": "python3 \"$HOME/.local/libexec/mcp/botparty-claude.py\"", "timeout": 3}]}],
     "SessionEnd": [{"hooks": [{"type": "command", "command": "python3 \"$HOME/.local/libexec/mcp/botparty-claude.py\"", "timeout": 3}]}],
     "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "python3 \"$HOME/.local/libexec/mcp/botparty-claude.py\"", "timeout": 3}]}],
-    "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "python3 \"$HOME/.local/libexec/mcp/botparty-claude.py\"", "timeout": 3}]}],
     "PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "python3 \"$HOME/.local/libexec/mcp/botparty-claude.py\"", "timeout": 3}]}],
     "Stop": [{"hooks": [{"type": "command", "command": "python3 \"$HOME/.local/libexec/mcp/botparty-claude.py\"", "timeout": 3}]}]
   }
 }
 ```
+
+The setup has no `PreToolUse` hook. The session is already busy when a tool starts, so that hook would only write the same state again.
+If your settings have a `PreToolUse` entry for this helper from an older setup, remove it.
 
 Start each participating interactive session with:
 

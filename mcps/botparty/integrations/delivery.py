@@ -9,7 +9,8 @@ import sqlite3
 import sys
 import time
 
-import websocket
+# The Claude Code hook loads this file after every tool call and uses only `Party`.
+# `websocket` takes about 90 ms to import, so only the Codex code imports it.
 
 
 class RpcError(RuntimeError):
@@ -81,6 +82,7 @@ class Codex:
     harness = "codex"
 
     def __init__(self, path, include_ephemeral=False):
+        import websocket
         self.include_ephemeral = include_ephemeral
         self.announced = {}
         self.admitted = set()
@@ -144,6 +146,7 @@ class Codex:
         args["turnTrigger"] = "botparty"
         self.rpc.call("turn/start", args)
         self.announced[session] = seat
+        import websocket
         # The integration must not keep a conversation open after its user closes it.
         try:
             self.rpc.call("thread/unsubscribe", {"threadId": session})
@@ -221,6 +224,7 @@ def parent_closed(delay):
 
 
 def main():
+    import websocket
     runtime = Path(os.environ["XDG_RUNTIME_DIR"])
     home = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex")))
     native_path = home / "app-server-control/app-server-control.sock"

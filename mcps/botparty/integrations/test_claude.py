@@ -3,6 +3,8 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -76,6 +78,31 @@ class Hooks(unittest.TestCase):
             self.assertTrue(json.loads(marker.read_text())["eligible"])
             claude.run(dict(event, session_id="another-session"))
             self.assertFalse(json.loads(marker.read_text())["eligible"])
+
+    def test_compaction_keeps_a_running_turn_busy_and_another_start_clears_it(self):
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, XDG_RUNTIME_DIR=root, XDG_STATE_HOME=root), \
+                patch.object(claude, "parent_session", return_value=(123, "99", True)):
+            event = {"session_id": "synthetic", "hook_event_name": "SessionStart"}
+            marker = Path(root) / "botparty-claude/123.json"
+            claude.run(dict(event, source="compact"))
+            self.assertFalse(json.loads(marker.read_text())["busy"])
+            claude.run(dict(event, hook_event_name="UserPromptSubmit", prompt="Check the synthetic fixture"))
+            claude.run(dict(event, source="compact"))
+            self.assertTrue(json.loads(marker.read_text())["busy"])
+            claude.run(dict(event, source="compact", session_id="another-session"))
+            self.assertFalse(json.loads(marker.read_text())["busy"])
+            claude.run(dict(event, hook_event_name="UserPromptSubmit", prompt="Check the synthetic fixture"))
+            claude.run(dict(event, source="resume"))
+            self.assertFalse(json.loads(marker.read_text())["busy"])
+
+    def test_hook_loads_delivery_without_the_websocket_client(self):
+        code = ("import importlib.util, sys\n"
+                "spec = importlib.util.spec_from_file_location('delivery', sys.argv[1])\n"
+                "module = importlib.util.module_from_spec(spec)\n"
+                "spec.loader.exec_module(module)\n"
+                "module.Party\n"
+                "sys.exit('websocket' in sys.modules)\n")
+        subprocess.run([sys.executable, "-c", code, str(Path(__file__).with_name("delivery.py"))], check=True, timeout=30)
 
     def test_skill_submission_can_start_user_work(self):
         self.assertTrue(claude.task_started({"hook_event_name": "UserPromptSubmit", "prompt": "/skill check fixture"}))

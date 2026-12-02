@@ -82,6 +82,14 @@ def eligible(event):
     return path.is_file()
 
 
+def turn_running(path, session, started):
+    try:
+        marker = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return False
+    return marker.get("session_id") == session and marker.get("started") == started and marker.get("busy") is True
+
+
 def run(event):
     parent = parent_session()
     if parent is None:
@@ -101,7 +109,11 @@ def run(event):
         return {}
     if not enabled:
         return {}
+    # The setup registers no PreToolUse hook. A session that started with an older setup still sends it.
     busy = kind in ("UserPromptSubmit", "PreToolUse", "PostToolUse")
+    if kind == "SessionStart" and event.get("source") == "compact":
+        # A compaction can occur in the middle of a turn, and that turn continues.
+        busy = turn_running(path, session, started)
     # Drain before clearing busy, so the channel poll cannot also deliver these messages.
     text = ""
     if kind in ("PostToolUse", "Stop"):
